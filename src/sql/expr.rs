@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode, Zero};
@@ -209,6 +210,29 @@ pub(crate) enum Function {
     ArrayLower,
     /// The items of two arrays. One that is null has none, unless both are.
     ArrayConcat,
+    /// `@>`: whether the first array has all items of the second one.
+    ArrayContains,
+    /// `&&`: whether two arrays have an item in common.
+    ArraysOverlap,
+    /// The items of an array from one position to another one.
+    Slice,
+    /// The array without so many items at its end.
+    TrimArray,
+    /// 1, or null for an array without items.
+    ArrayDimensions,
+    /// `array_position(array, item, start)`: where the array has an item first, which can be null.
+    ArrayPosition,
+    /// The same for all places.
+    ArrayPositions,
+    ArrayRemove,
+    ArrayReplace,
+    /// `SET a[1] = 5`: the array, the number of the item and its new value.
+    PutItem,
+    /// `SET a[1:2] = b`: the array, both ends and the array with the new items. It says which ends were given.
+    PutSlice(bool, bool),
+    /// `SET j['a'][1] = b`: the JSON, the new value and the path. If there is no JSON, it says whether that begins with an
+    /// array.
+    PutJson(bool),
     /// `array_to_string(array, delimiter, null)`. Nulls are left out if there is nothing to show for them. The type is
     /// that of the items.
     ArrayToText,
@@ -898,10 +922,7 @@ fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
             let result = match op {
                 ArithOp::Add => add(a, b),
                 ArithOp::Subtract => add(a, -b),
-                ArithOp::Multiply => {
-                    let scale = a.fractional_digit_count() + b.fractional_digit_count();
-                    (a * b).with_scale_round(scale.min(MAX_SCALE), RoundingMode::HalfUp)
-                }
+                ArithOp::Multiply => multiply(a, b),
                 ArithOp::Divide => divide(&a, &b),
                 // Not by way of `/`, which rounds to 100 digits.
                 ArithOp::Modulo => {
@@ -966,6 +987,12 @@ fn float_limits(op: ArithOp, a: f64, b: f64) -> (bool, bool) {
 pub(crate) fn add(a: BigDecimal, b: BigDecimal) -> BigDecimal {
     let scale = a.fractional_digit_count().max(b.fractional_digit_count());
     (a + b).with_scale(scale)
+}
+
+/// Multiplies and keeps the decimal places of both. The library drops them when one side is one.
+pub(crate) fn multiply(a: BigDecimal, b: BigDecimal) -> BigDecimal {
+    let scale = a.fractional_digit_count() + b.fractional_digit_count();
+    (a * b).with_scale_round(scale.min(MAX_SCALE), RoundingMode::HalfUp)
 }
 
 /// Divides with as many decimal places as Postgres, which wants at least 16 significant digits.
@@ -1055,10 +1082,144 @@ fn json_of_parts(form: JsonForm, parts: &[Value]) -> Result<Value, SqlError> {
     Ok(Value::Text(text))
 }
 
+fn subscript(value: &Value) -> Result<i64, SqlError> {
+    match value {
+        Value::Int(n) => Ok(*n),
+        _ => {
+            let message = "array subscript in assignment must not be null";
+            Err(SqlError::new(code::NULL_NOT_ALLOWED, message))
+        }
+    }
+}
+
+/// Puts new items into an array, from one position to another one. What is between its end and them becomes null.
+fn put_items(array: &Value, [first, last]: [i64; 2], new: &[Value]) -> Result<Value, SqlError> {
+    let old = match array {
+        Value::Array(items) => &items[..],
+        _ => &[],
+    };
+    let refuse = |message: &str| Err(SqlError::new(code::BAD_SUBSCRIPT, message));
+    if old.is_empty() && last == first - 1 {
+        return Ok(Value::Array([].into()));
+    }
+    if last < first {
+        return refuse("upper bound cannot be less than lower bound");
+    }
+    if first < 1 || old.is_empty() && first != 1 {
+        return Err(SqlError::unsupported(
+            "an array whose first item doesn't have the number 1",
+        ));
+    }
+    let (start, end) = (first as usize - 1, last as usize);
+    let Some(new) = new.get(..end - start) else {
+        return refuse("source array too small");
+    };
+    super::value::check_array_size(end.max(old.len()) * size_of::<Value>())?;
+    let mut items = old.to_vec();
+    if items.len() < end {
+        items.resize(end, Value::Null);
+    }
+    items[start..end].clone_from_slice(new);
+    Value::array(items)
+}
+
+/// The functions that look for an item in an array. Unlike elsewhere, a null is the same as another one.
+fn search(
+    function: Function,
+    items: &[Value],
+    item: &Value,
+    more: &[Value],
+) -> Result<Value, SqlError> {
+    let places = items.iter().enumerate().filter(|(_, own)| *own == item);
+    let mut places = places.map(|(index, _)| index as i64 + 1);
+    match function {
+        Function::ArrayPosition => {
+            // Like in Postgres, there is nothing to look for then.
+            if items.is_empty() || item.is_null() && !items.contains(item) {
+                return Ok(Value::Null);
+            }
+            let first = match more {
+                [] => 1,
+                [Value::Int(first)] => *first,
+                _ => {
+                    let message = "initial position must not be null";
+                    return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+                }
+            };
+            Ok(places
+                .find(|place| *place >= first)
+                .map_or(Value::Null, Value::Int))
+        }
+        Function::ArrayPositions => Value::array(places.map(Value::Int).collect()),
+        Function::ArrayRemove => {
+            Value::array(items.iter().filter(|own| *own != item).cloned().collect())
+        }
+        _ => {
+            let new = more.first().unwrap_or(&Value::Null);
+            let items = items.iter().map(|own| if own == item { new } else { own });
+            Value::array(items.cloned().collect())
+        }
+    }
+}
+
 fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
     match (function, args.as_mut_slice()) {
         (Function::ArrayConcat, [Value::Null, array] | [array, Value::Null]) => {
             return Ok(std::mem::replace(array, Value::Null));
+        }
+        (
+            Function::ArrayPosition
+            | Function::ArrayPositions
+            | Function::ArrayRemove
+            | Function::ArrayReplace,
+            [array, item, more @ ..],
+        ) => {
+            let Value::Array(items) = array else {
+                return Ok(Value::Null);
+            };
+            return search(function, items, item, more);
+        }
+        (Function::PutItem, [array, index, value]) => {
+            let index = [subscript(index)?, subscript(index)?];
+            return put_items(array, index, std::slice::from_ref(value));
+        }
+        (Function::PutSlice(has_first, has_last), [array, first, last, new]) => {
+            // The subscripts are checked even if nothing changes.
+            let first = has_first.then(|| subscript(first)).transpose()?;
+            let last = has_last.then(|| subscript(last)).transpose()?;
+            let Value::Array(new) = new else {
+                return Ok(match std::mem::replace(array, Value::Null) {
+                    Value::Null => Value::Array([].into()),
+                    array => array,
+                });
+            };
+            let count = match array {
+                Value::Array(items) => items.len() as i64,
+                _ => 0,
+            };
+            if count == 0 && !(has_first && has_last) {
+                let message = "array slice subscript must provide both boundaries";
+                return Err(SqlError::new(code::BAD_SUBSCRIPT, message));
+            }
+            let ends = [first.unwrap_or(1), last.unwrap_or(count)];
+            return put_items(array, ends, new);
+        }
+        (Function::PutJson(begins_with_number), [json, new, path @ ..]) => {
+            if path.iter().any(Value::is_null) {
+                let message = "jsonb subscript in assignment must not be null";
+                return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+            }
+            let null = json::Jsonb::from_stored("null");
+            let new = match new {
+                Value::Jsonb(new) => new,
+                _ => &null,
+            };
+            let empty = json::Jsonb::from_stored(if begins_with_number { "[]" } else { "{}" });
+            let old = match json {
+                Value::Jsonb(old) => old,
+                _ => &empty,
+            };
+            return old.with_put(path, new).map(Value::Jsonb);
         }
         // Nothing to show for nulls is not the same as nothing to show at all.
         (Function::ArrayToText, [_, _, Value::Null]) => {
@@ -1204,6 +1365,26 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             let item = index.and_then(|index| items.get(index));
             item.cloned().unwrap_or(Value::Null)
         }
+        (Function::Slice, [Value::Array(items), Value::Int(first), Value::Int(last)]) => {
+            let first = usize::try_from(first.saturating_sub(1)).unwrap_or(0);
+            let last = usize::try_from(*last).unwrap_or(0).min(items.len());
+            Value::Array(items.get(first..last).unwrap_or_default().into())
+        }
+        (Function::TrimArray, [Value::Array(items), Value::Int(n)]) => {
+            let kept = usize::try_from(*n)
+                .ok()
+                .and_then(|n| items.len().checked_sub(n));
+            let Some(kept) = kept else {
+                let len = items.len();
+                let message = format!("number of elements to trim must be between 0 and {len}");
+                return Err(SqlError::new(code::BAD_SUBSCRIPT, message));
+            };
+            Value::Array(items[..kept].into())
+        }
+        (Function::ArrayDimensions, [Value::Array(items)]) => match items.is_empty() {
+            true => Value::Null,
+            false => Value::Int(1),
+        },
         (Function::Setting, [Value::Text(name), rest @ ..]) => {
             let name = name.to_lowercase();
             match setting(&name) {
@@ -1234,6 +1415,15 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         }
         (Function::ArrayConcat, [Value::Array(a), Value::Array(b)]) => {
             Value::array(a.iter().chain(&**b).cloned().collect())?
+        }
+        // A null is never the same as another one.
+        (Function::ArrayContains, [Value::Array(all), Value::Array(some)]) => {
+            let all: HashSet<_> = all.iter().filter(|item| !item.is_null()).collect();
+            Value::Bool(some.iter().all(|item| all.contains(item)))
+        }
+        (Function::ArraysOverlap, [Value::Array(a), Value::Array(b)]) => {
+            let a: HashSet<_> = a.iter().filter(|item| !item.is_null()).collect();
+            Value::Bool(b.iter().any(|item| a.contains(item)))
         }
         (Function::ArrayToText, [Value::Array(items), Value::Text(delimiter), null @ ..]) => {
             let mut text = String::new();

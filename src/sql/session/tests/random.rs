@@ -3,11 +3,11 @@
 use super::*;
 use crate::sim::Rng;
 
-const COLUMNS: [&str; 17] = [
-    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y", "l", "j",
+const COLUMNS: [&str; 18] = [
+    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y", "l", "j", "u",
 ];
 /// What each column but the first can be set to in most cases, besides sums.
-const LITERALS: [&str; 47] = [
+const LITERALS: [&str; 49] = [
     "1",
     "2",
     "3",
@@ -53,6 +53,8 @@ const LITERALS: [&str; 47] = [
     "'{\"a\": [1.0]}'",
     "'{\"a\":[1]}'",
     "'[1,'",
+    "'{1,2}'",
+    "ARRAY[3, NULL]",
     "true",
     "NULL",
 ];
@@ -148,6 +150,7 @@ impl Generator {
                     "timestamp(0)",
                     "interval",
                     "jsonb",
+                    "int[]",
                 ];
                 format!("CAST({a} AS {})", self.pick(&types))
             }
@@ -197,6 +200,10 @@ impl Generator {
             return format!("id = {}", 1 + self.below(8));
         }
         let column = self.pick(&COLUMNS[1..]);
+        if column == "u" && self.below(3) == 0 {
+            let item = self.pick(&["1", "2", "1:2", "id", "0"]);
+            return format!("u[{item}] = {}", self.pick(&["5", "i", "u", "'{8,9}'"]));
+        }
         let value = match (column, self.below(6)) {
             (_, 0) => self.expression(2),
             ("o", _) => self.pick(&["1", "2", "9", "NULL"]).into(),
@@ -210,6 +217,7 @@ impl Generator {
                 ])
                 .into(),
             ("tm", 1..4) => self.pick(&["'10:00:00.125'", "ts::time"]).into(),
+            ("u", 1..4) => (self.pick(&["u || 7", "array_prepend(i, u)", "'{4,NULL}'"])).into(),
             ("y", 1..4) => self.pick(&["'\\x01'", "y || '\\xff'"]).into(),
             ("s" | "i" | "b" | "n" | "p" | "r" | "f", 1..3) => {
                 format!("{column} + {}", self.below(4))
@@ -274,7 +282,7 @@ fn quick_ways_do_the_same_as_the_slow_one() {
                 "CREATE TABLE {table} (id int PRIMARY KEY, s smallint, i int CHECK (i > -100), b bigint, n numeric, \
                  p numeric(8, 2), v varchar(5), t text, d date, o int {limit}, \
                  r real, f double precision, ts timestamp(1), tm time, y bytea, \
-                 l interval(1), j jsonb)"
+                 l interval(1), j jsonb, u int[])"
             ));
         }
         client.ok("CREATE INDEX ON a (i)");
@@ -303,12 +311,7 @@ fn quick_ways_do_the_same_as_the_slow_one() {
             let expected = answers(&mut slow, &format!("BEGIN; {sql}; COMMIT -- slow"));
             slow.ok("ROLLBACK");
             let expected = expected.map(|list| list[1..list.len() - 1].to_vec());
-            // In a transaction, the client hears how many rows there are before anybody knows which are skipped.
-            let is_unsure = sql.contains("DO NOTHING") && answer.is_ok() && expected.is_ok();
-            assert!(
-                answer == expected || is_unsure,
-                "seed {seed}: {sql}\n{answer:?}\n{expected:?}"
-            );
+            assert_eq!(answer, expected, "seed {seed}: {sql}");
             succeeded += u64::from(answer.is_ok());
             for table in ["a", "c"] {
                 let rows = format!("SELECT * FROM {table} ORDER BY id");

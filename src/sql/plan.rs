@@ -31,6 +31,9 @@ pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use user::{UserChange, UserPlan};
 use user::{plan_alter_user, plan_create_user};
+pub(crate) use view::ViewPlan;
+use view::plan_create_view;
+pub(super) use view::{check_view, parse_view};
 pub(crate) use window::Windowed;
 pub(crate) use with::{Kept, Named, Reader, Tables, With};
 use with::{plan_with, uses};
@@ -64,6 +67,7 @@ mod reference;
 mod settings;
 mod subquery;
 mod user;
+mod view;
 mod window;
 mod with;
 mod with_changes;
@@ -89,6 +93,7 @@ pub(crate) enum Plan {
     Drop(DropPlan),
     User(UserPlan),
     Alter(AlterPlan),
+    CreateView(ViewPlan),
     Begin {
         read_only: bool,
     },
@@ -438,6 +443,7 @@ pub(crate) fn plan(
         }
         Sql::CreateTable(create) => plan_create_table(create),
         Sql::CreateIndex(create) => plan_create_index(create),
+        Sql::CreateView(create) => plan_create_view(sql, create),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => plan_drop(sql),
         Sql::CreateRole(create) => plan_create_user(create),

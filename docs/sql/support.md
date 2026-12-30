@@ -9,12 +9,13 @@ into the box to search this page.
 | --- | --- | --- |
 | `CREATE TABLE`, `IF NOT EXISTS` | Yes | Every table needs a primary key. See [Design your tables](../guides/design-tables.md) |
 | `ALTER TABLE` | Mostly | Add, drop, rename and widen columns, and constraints. See [Change tables in use](../guides/change-tables.md) |
-| `DROP TABLE`, `DROP INDEX`, `CASCADE` | Yes | |
+| `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, `CASCADE` | Yes | |
 | `CREATE INDEX` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions, and no `CREATE UNIQUE INDEX`. See [Indexes](indexes.md) |
 | `CREATE INDEX CONCURRENTLY` | No | Leave the word out. An index never keeps anybody from writing |
 | `CREATE TABLE … AS`, temporary tables | No | Create the table, then use `INSERT … SELECT` |
 | `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
-| Views, materialized views | No | `WITH` gives a name to a query within one statement |
+| `CREATE VIEW`, `OR REPLACE`, `ALTER VIEW … RENAME` | Mostly | For reading, not for changing rows. See [Views](views.md) |
+| Materialized and temporary views | No | |
 | Triggers, functions, procedures, `DO` | No | |
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
 | `nextval`, `currval`, `lastval`, `setval` | Yes | For the sequence of a column |
@@ -59,12 +60,12 @@ into the box to search this page.
 | `text`, `varchar`, `uuid`, `bytea` | Yes | |
 | `date`, `timestamptz`, `timestamp`, `time`, `interval` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
 | `time with time zone`, `interval day to second` | No | Use `time` and `interval` |
-| `json`, `jsonb` | Mostly | No indexes, JSON paths or changes such as `SET d['a'] = …`. See [JSON](types.md#json) |
+| `json`, `jsonb` | Mostly | No indexes or JSON paths. `SET d['a'] = …` is for `jsonb`. See [JSON](types.md#json) |
 | `char`, enums, ranges | No | Use `text`, with a `CHECK` for enums |
-| Arrays | Partly | In queries and parameters, not as columns |
+| Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
-| `to_char`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
+| `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | Prepared statements of the protocol | Yes | The statements `PREPARE` and `EXECUTE` don't exist |
 | Cursors, `LISTEN`, `NOTIFY` | No | |
 | `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |

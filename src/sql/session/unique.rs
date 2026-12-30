@@ -478,17 +478,6 @@ impl Open {
             for row in select::rows_with_keys(db, other, values, &self.own)? {
                 wanted.remove(&other.row_key(&row));
             }
-            // Only the commit knows which of its rows `ON CONFLICT DO NOTHING` inserts, but one of them will be there.
-            if !wanted.is_empty() && self.written.contains(&other.number) {
-                for write in self.writes.writes.iter() {
-                    // It knows about its other rows, and those that it has deleted are missing.
-                    if let Key::Row(key) = write.key()
-                        && self.own.get(&key).is_none()
-                    {
-                        wanted.remove(&key);
-                    }
-                }
-            }
             if let Some(key) = wanted.into_values().next() {
                 let row = insert::describe_key(other, &row_with(other, &key));
                 return Err(row_missing(&row, &(table.clone(), reference.name.clone())));

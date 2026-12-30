@@ -1,13 +1,13 @@
 //! INSERT, UPDATE and DELETE.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
 use super::from::{plan_from_and, plan_table};
-use super::parse::parse;
+use super::parse::{PUT, parse};
 use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
@@ -200,7 +200,7 @@ pub(super) fn plan_insert(
                 ast::OnConflictAction::DoUpdate(update) => {
                     binder.scope = conflict_scope(&alias, &table)?;
                     let before = binder.subqueries.len();
-                    let set = bind_assignments(&mut binder, &table, &update.assignments)?;
+                    let set = bind_assignments(&mut binder, &table, 0, &update.assignments)?;
                     let filter = update.selection.as_ref();
                     let filter = filter.map(|e| binder.bind_condition(e, "WHERE"));
                     refuse_dependent(&binder, before, "ON CONFLICT")?;
@@ -249,13 +249,41 @@ fn conflict_scope(name: &str, table: &Arc<Table>) -> Result<Scope, SqlError> {
     Ok(scope)
 }
 
-/// Resolves what comes after `SET`.
+/// The value and the column with its subscripts in `SET a[1] = 5`, which the parser gets as a call of [`PUT`].
+fn put_into_item(value: &Ast) -> Option<(&Ast, &[ast::AccessExpr])> {
+    let Ast::Function(call) = value else {
+        return None;
+    };
+    let ast::FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    let is_put =
+        matches!(&call.name.0[..], [ast::ObjectNamePart::Identifier(name)] if name.value == PUT);
+    match &list.args[..] {
+        [
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)),
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Ast::CompoundFieldAccess {
+                access_chain,
+                ..
+            })),
+        ] if is_put => Some((value, access_chain)),
+        _ => None,
+    }
+}
+
+/// How many items of one column a statement can set. Each is a part around the one before, which takes stack space.
+const MAX_ITEMS: usize = 1_000;
+
+/// Resolves what comes after `SET`. The columns of the table begin with the one of this number.
 fn bind_assignments(
     binder: &mut Binder,
     table: &Table,
+    first: usize,
     assignments: &[ast::Assignment],
 ) -> Result<Vec<(usize, Expr)>, SqlError> {
     let mut set: Vec<(usize, Expr)> = Vec::new();
+    // Those of which only items are set, which can be several.
+    let mut with_items: HashMap<usize, usize> = HashMap::new();
     for assignment in assignments {
         let targets = match &assignment.target {
             ast::AssignmentTarget::ColumnName(column) => std::slice::from_ref(column),
@@ -270,6 +298,35 @@ fn bind_assignments(
         };
         for (index, value) in targets.into_iter().zip(values) {
             let column = &table.columns[index];
+            if let NewValue::Alone(e) = value
+                && let Some((value, items)) = put_into_item(e)
+            {
+                let known = set.iter().position(|(target, _)| *target == index);
+                if known.is_none() || with_items.contains_key(&index) {
+                    if is_default(value) {
+                        let message = "cannot set an array element to DEFAULT";
+                        return Err(SqlError::new(code::UNSUPPORTED, message));
+                    }
+                    let count = with_items.entry(index).or_default();
+                    *count += 1;
+                    if *count > MAX_ITEMS {
+                        let message = format!(
+                            "an UPDATE sets more than {MAX_ITEMS} items of the column \"{}\"",
+                            column.name
+                        );
+                        return Err(SqlError::new(code::TOO_COMPLEX, message)
+                            .hint("Set a slice such as a[1:2000], or the whole column."));
+                    }
+                    let place = known.unwrap_or(set.len());
+                    if known.is_none() {
+                        set.push((index, Expr::Column(first + index)));
+                    }
+                    let old = std::mem::replace(&mut set[place].1, Expr::Const(Value::Null));
+                    let old = Typed::new(old, column.ty);
+                    set[place].1 = binder.bind_put(old, items, value)?;
+                    continue;
+                }
+            }
             if set.iter().any(|(target, _)| *target == index) {
                 let message = format!("multiple assignments to same column \"{}\"", column.name);
                 return Err(SqlError::new(code::SYNTAX, message));
@@ -501,7 +558,7 @@ fn plan_change(
     }
     let count = table.columns.len();
     let mut output: Vec<Expr> = (first..=first + count).map(Expr::Column).collect();
-    let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));
+    let set = set.map(|assignments| bind_assignments(&mut binder, &table, first, assignments));
     let set = set.transpose()?;
     output.extend(set.iter().flatten().map(|(_, value)| value.clone()));
     let filter = condition.map(|e| binder.bind_condition(e, "WHERE"));

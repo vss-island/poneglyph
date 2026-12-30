@@ -149,3 +149,34 @@ query ?
 SELECT a FROM log_a ORDER BY a DESC LIMIT 1
 ----
 9
+
+# What ON CONFLICT DO NOTHING does is known at once
+statement ok
+CREATE TABLE skipped (id integer PRIMARY KEY, n integer)
+
+statement ok
+INSERT INTO skipped VALUES (1, 1)
+
+statement ok
+BEGIN
+
+query ?
+INSERT INTO skipped VALUES (1, 2), (2, 2), (2, 3) ON CONFLICT DO NOTHING RETURNING *
+----
+2 2
+
+statement ok
+INSERT INTO skipped VALUES (2, 4), (3, 4) ON CONFLICT (id) DO NOTHING
+
+statement ok
+UPDATE skipped SET n = n + 10 WHERE id > 1
+
+query ?
+SELECT * FROM skipped ORDER BY id
+----
+1 1
+2 12
+3 14
+
+statement ok
+COMMIT

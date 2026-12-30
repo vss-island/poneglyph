@@ -43,15 +43,20 @@ impl Open {
         needs: Vec<KnownTable>,
     ) -> Result<(), SqlError> {
         let name: Arc<str> = match &source {
-            Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
-                name.as_str().into()
-            }
+            Source::Table(name)
+            | Source::Index(name)
+            | Source::Sequence(name)
+            | Source::View(name) => name.as_str().into(),
             Source::User(name) => user::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
         let catalog = self.own.catalog(db);
         let catalog = catalog.with(name.clone(), definition.clone(), next_view());
-        let catalog = Arc::new(catalog.map_err(ledger_error)?);
+        let catalog = catalog.map_err(|e| match e {
+            Error::Rejected(Reject::TablesChanged(_)) => tables_changed(),
+            e => ledger_error(e),
+        });
+        let catalog = Arc::new(catalog?);
         if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
             let sequences = catalog.all_sequences();
             let made = sequences.map(|sequence| sequence.number).max();
@@ -94,6 +99,7 @@ impl Open {
             _ if definition.is_empty() => Source::Tables,
             Source::Table(_) => Source::Table(name.to_string()),
             Source::Sequence(_) => Source::Sequence(name.to_string()),
+            Source::View(_) => Source::View(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
@@ -105,6 +111,17 @@ impl Open {
             // If the transaction changes one, the commit fails anyway if somebody else has changed any table.
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
+        }
+        if let Some(view) = catalog.view(Some("public"), &name) {
+            let others = view.new.reads.iter();
+            for other in others.filter_map(|read| views::known(catalog, &read.table)) {
+                if let Some(place) = catalog.place_among_new(other.0) {
+                    let write = self.write_that_makes(place);
+                    self.writes.must_be_new.insert(write);
+                } else if !pending.redefined.contains_key(&other.0) {
+                    needed.push(other);
+                }
+            }
         }
         let Some(Write::CreateTable {
             name: old_name,

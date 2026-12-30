@@ -48,6 +48,7 @@ pub enum Type {
     Oid,
     /// The same, but shown and written as a name.
     Named(Named),
+    /// Columns can have it, but none of `oid`.
     Array(Element),
     /// `int2vector` and `oidvector`: lists in the system tables that are arrays, but look like `1 2` and are numbered
     /// from 0.
@@ -858,9 +859,9 @@ impl Value {
             Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
             Type::Numeric | Type::Real | Type::Double | Type::Interval => false,
             // No index has these.
-            Type::Json | Type::Jsonb => false,
+            Type::Json | Type::Jsonb | Type::Array(_) => false,
             // No column of a table has these.
-            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) => false,
+            Type::Oid | Type::Named(_) | Type::Vector(_) => false,
         }
     }
 

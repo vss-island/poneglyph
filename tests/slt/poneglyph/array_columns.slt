@@ -1,0 +1,41 @@
+# What Postgres accepts for arrays, but not Poneglyph
+
+statement error (0A000)
+CREATE TABLE lists (a integer[] PRIMARY KEY)
+
+statement error (0A000)
+CREATE TABLE lists (id integer PRIMARY KEY, a integer[][])
+
+statement error (0A000)
+CREATE TABLE lists (id integer PRIMARY KEY, a oid[])
+
+statement ok
+CREATE TABLE lists (id integer PRIMARY KEY, a integer[])
+
+statement error (0A000)
+CREATE INDEX ON lists (a)
+
+statement ok
+INSERT INTO lists VALUES (1, null)
+
+statement error (0A000)
+UPDATE lists SET a[2] = 1
+
+statement error (0A000)
+UPDATE lists SET a[0] = 1
+
+statement error (0A000)
+SELECT a[1][1] FROM lists
+
+statement error (0A000)
+UPDATE lists SET a[1:3:2] = ARRAY[7, 8, 9]
+
+# Each of the arrays would be short enough, but not all of them together.
+statement ok
+CREATE TABLE docs (id integer PRIMARY KEY, d jsonb)
+
+statement ok
+INSERT INTO docs VALUES (1, '{}')
+
+statement error (54000)
+UPDATE docs SET d['x'][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000][2000000] = '1'

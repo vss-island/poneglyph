@@ -61,8 +61,8 @@ An `UPDATE` alone has no such protection. It would do its work a second time.
 
 An error that depends on other transactions comes from the `COMMIT`, not from the statement:
 
-- **A duplicate key** inside `BEGIN` is an error of the `COMMIT`. `ON CONFLICT DO NOTHING` counts its rows before it knows which
-  ones will be skipped.
+- **A duplicate key** inside `BEGIN` is an error of the `COMMIT`. `ON CONFLICT DO NOTHING` looks at once, and tells you how many rows
+  it has inserted. If somebody else inserts one of them before the `COMMIT`, that fails with 40001.
 - **An `UPDATE` or `DELETE` runs twice.** First it tells you how many rows it has found. At the `COMMIT`, each of these rows is
   changed again, as it is then. So others can change the same rows in between, and nobody waits. `ON CONFLICT DO UPDATE` does the
   same, and also decides again whether to insert or to change the row.
@@ -151,8 +151,6 @@ SELECT note FROM payments ORDER BY note;
 
 - While there is a savepoint, each `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken, and whether the row
   that a `REFERENCES` asks for is there. The `COMMIT` checks it again, because others can be faster.
-- Only the `COMMIT` can tell whether a row is missing that an `INSERT … ON CONFLICT DO NOTHING` from before the first savepoint may
-  have made.
 - That is one more read per statement. The savepoint itself costs little, however long the transaction is: 10,000 rows took 1.7
   seconds with a savepoint for each and 0.5 without, and 1.4 and 0.6 in Postgres.
 - As long as there is a savepoint, the transaction keeps in memory what its rows were before each change. After about 100,000
@@ -162,8 +160,7 @@ SELECT note FROM payments ORDER BY note;
 
 - **Each statement sees its own instant,** as with `READ COMMITTED` in Postgres, which is the only level. Ask in one statement what
   has to fit together.
-- **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same transaction is an error,
-  unless the transaction has created that table.
+- **A transaction sees its own changes.**
 - **Several statements in one message are one transaction,** as in Postgres. But a `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
   `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a later one fails. With `BEGIN` it doesn't. Statements
   that a driver sends in a pipeline without `BEGIN` commit one by one.

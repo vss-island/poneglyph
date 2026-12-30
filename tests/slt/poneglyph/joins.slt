@@ -1,4 +1,4 @@
-# Joins with the list of tables, and those that a transaction can't answer yet.
+# Joins with the list of tables.
 statement ok
 CREATE TABLE owners (account uuid PRIMARY KEY, name text)
 
@@ -10,28 +10,3 @@ SELECT t.table_name, count(*) FROM information_schema.tables t JOIN information_
 ----
 orders 2
 owners 2
-
-# After ON CONFLICT DO NOTHING, a transaction doesn't know yet what is in the table.
-statement ok
-BEGIN
-
-statement ok
-INSERT INTO orders VALUES (4, NULL) ON CONFLICT DO NOTHING
-
-statement error (0A000)
-SELECT count(*) FROM owners, orders
-
-statement ok
-ROLLBACK
-
-statement ok
-BEGIN
-
-statement ok
-INSERT INTO orders VALUES (4, NULL) ON CONFLICT DO NOTHING
-
-statement error (0A000)
-UPDATE orders SET id = 5
-
-statement ok
-ROLLBACK

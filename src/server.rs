@@ -50,9 +50,11 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
+use connection::{Place, Waiting, serve_client};
 use sign_in::{Access, SignIn, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
+mod connection;
 mod sign_in;
 
 /// How many connections for each CPU get a thread of their own. All others share one thread for each CPU.
@@ -96,13 +98,12 @@ pub fn serve_with(
         .build()?;
     let accept = async {
         let listener = tokio::net::TcpListener::from_std(listener)?;
+        let waiting = Arc::new(Waiting::default());
         loop {
-            let socket = match listener.accept().await {
-                Ok((socket, _)) => socket.into_std(),
-                Err(e) => Err(e),
-            };
-            let socket = match socket {
-                Ok(socket) => socket,
+            let accepted = listener.accept().await;
+            let accepted = accepted.and_then(|(socket, address)| Ok((socket.into_std()?, address)));
+            let (socket, address) = match accepted {
+                Ok(accepted) => accepted,
                 Err(e) => {
                     // Such as too many open files. Others may close theirs in a moment.
                     eprintln!("can't accept a connection: {e}");
@@ -113,9 +114,12 @@ pub fn serve_with(
             let (shared, own) = threads.split_at(cpus);
             let free = own.iter().find(|t| t.connections() == 0);
             let least_busy = free.or(shared.iter().min_by_key(|t| t.connections()));
-            least_busy
-                .expect("there is a CPU")
-                .serve(socket, &database, &access);
+            least_busy.expect("there is a CPU").serve(
+                socket,
+                waiting.enter(address),
+                &database,
+                &access,
+            );
         }
     };
     runtime.block_on(async {
@@ -153,7 +157,13 @@ impl Thread {
         Arc::strong_count(&self.open) - 1
     }
 
-    fn serve(&self, socket: TcpStream, database: &Arc<Database>, access: &Arc<Access>) {
+    fn serve(
+        &self,
+        socket: TcpStream,
+        place: Option<Place>,
+        database: &Arc<Database>,
+        access: &Arc<Access>,
+    ) {
         let session = Session::new(database.clone()).beside(self.open.clone());
         let handlers = Handlers(Arc::new(Connection::new(session, database, access)));
         let tls = access.options.tls.as_ref();
@@ -161,7 +171,7 @@ impl Thread {
         self.runtime.spawn(async move {
             // An error here means that the client went away.
             let socket = tokio::net::TcpStream::from_std(socket)?;
-            pgwire::tokio::process_socket(socket, tls, handlers).await
+            serve_client(socket, tls, handlers, place).await
         });
     }
 }

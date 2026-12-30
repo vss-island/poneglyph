@@ -48,6 +48,8 @@ pub(crate) enum SubqueryKind {
 pub(crate) struct Derived {
     /// What the query around it calls this. It is only for messages.
     pub name: String,
+    /// Then it has a schema.
+    pub is_view: bool,
     pub columns: Vec<Column>,
     pub select: Select,
 }
@@ -92,6 +94,7 @@ impl Derived {
         let column = |c: &OutputColumn| Column::new(&names.next().unwrap_or(c.name.clone()), c.ty);
         Ok(Self {
             name,
+            is_view: false,
             columns: select.columns.iter().map(column).collect(),
             select,
         })

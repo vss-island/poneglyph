@@ -24,6 +24,7 @@
 - [Insert, update and delete](sql/changes.md)
 - [Constraints](sql/constraints.md)
 - [Indexes](sql/indexes.md)
+- [Views](sql/views.md)
 - [Error codes](sql/errors.md)
 - [Limits](sql/limits.md)
 

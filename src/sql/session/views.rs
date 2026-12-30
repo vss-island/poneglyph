@@ -1,0 +1,188 @@
+//! Running `CREATE VIEW`, and what becomes of views when their tables change.
+
+use super::{KnownTable, Open, Source, table_exists};
+use crate::sql::Database;
+use crate::sql::catalog::{Catalog, Pending, Table};
+use crate::sql::error::{SqlError, code};
+use crate::sql::plan::{ViewPlan, check_view};
+use crate::sql::view::{Forbidden, View, view_needed};
+
+impl Open {
+    /// Returns `false` if nothing changes.
+    pub(super) fn create_view(&mut self, db: &Database, plan: &ViewPlan) -> Result<bool, SqlError> {
+        let catalog = self.own.catalog(db);
+        let name = &plan.name;
+        if catalog.has(name) {
+            if !plan.or_replace {
+                return Err(table_exists(name));
+            }
+            let Some(old) = catalog.view(Some("public"), name) else {
+                let message = format!("\"{name}\" is not a view");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            };
+            let new = plan.resolve(&catalog)?;
+            plan.check_replaces(old, &new, &catalog)?;
+            if new == old.new {
+                return Ok(false);
+            }
+            let new = (name.as_str().into(), new.encode()?);
+            let pending = Pending {
+                redefined: [(old.number, new)].into(),
+                ..Pending::default()
+            };
+            let is_changed = self.change_tables(db, &catalog, pending)?;
+            self.check_new_view(db, name)?;
+            return Ok(is_changed);
+        }
+        let new = plan.resolve(&catalog)?;
+        let definition = new.encode()?;
+        let mut needs = Vec::new();
+        for read in &new.reads {
+            needs.extend(self.needed_by_view(&catalog, &read.table));
+        }
+        self.writes.must_be_new.insert(self.writes.len());
+        self.make(db, Source::View(name.clone()), definition, needs)?;
+        self.check_new_view(db, name)?;
+        Ok(true)
+    }
+
+    /// Fails if a view that was just made can't be read. It can have too many others within it.
+    fn check_new_view(&self, db: &Database, name: &str) -> Result<(), SqlError> {
+        let catalog = self.own.catalog(db);
+        let view = catalog.view(Some("public"), name);
+        let view = view.ok_or_else(|| {
+            let message = format!("the name \"{name}\" is taken by a table of the system");
+            SqlError::new(code::RESERVED_NAME, message)
+        })?;
+        check_view(view, &catalog, None)
+    }
+
+    /// What the commit has to find as it is now, unless the transaction makes it.
+    fn needed_by_view(&mut self, catalog: &Catalog, name: &str) -> Option<KnownTable> {
+        let known = known(catalog, name)?;
+        if let Some(place) = catalog.place_among_new(known.0) {
+            // See [`Self::table`].
+            let write = self.write_that_makes(place);
+            self.writes.must_be_new.insert(write);
+            return None;
+        }
+        // If the transaction changes it, the commit fails anyway if somebody else has changed any table.
+        let pending = self.own.pending();
+        (!pending.redefined.contains_key(&known.0)).then_some(known)
+    }
+}
+
+/// The number and the version of a table or view.
+pub(super) fn known(catalog: &Catalog, name: &str) -> Option<KnownTable> {
+    let table = catalog.table(name).map(|t| (t.number, t.version));
+    let view = || {
+        catalog
+            .view(Some("public"), name)
+            .map(|v| (v.number, v.version))
+    };
+    table.or_else(view)
+}
+
+/// Gives new versions to the tables of views that change. Otherwise another node, which hasn't heard of the change, could
+/// go on with the old query for ever, because only what it says about tables is checked.
+pub(super) fn renew_tables_of_views(before: &Catalog, change: &mut Pending) {
+    let is_changed =
+        |number| change.dropped.contains(&number) || change.redefined.contains_key(&number);
+    // No other node knows those that the transaction makes.
+    let is_lasting = |number| before.place_among_new(number).is_none();
+    let views = before
+        .all_views()
+        .filter(|view| is_changed(view.number) && is_lasting(view.number));
+    let tables = views.flat_map(|view| before.tables_of_view(view));
+    let tables = tables.filter(|t| !t.is_new && !is_changed(t.number));
+    let new = tables.map(|t| (t.number, (t.name.as_str().into(), t.encode())));
+    let new: Vec<_> = new.collect();
+    change.redefined.extend(new);
+}
+
+/// Fails if a view would not work any more, or not mean the same, after some tables or views have changed.
+pub(super) fn check_views(
+    before: &Catalog,
+    after: &Catalog,
+    changed: &Pending,
+) -> Result<(), SqlError> {
+    if after.all_views().next().is_none() {
+        return Ok(());
+    }
+    for number in changed.redefined.keys() {
+        let new = after.table_with(*number);
+        let name = new.map(|table| &table.name);
+        let view = || after.all_views().find(|view| view.number == *number);
+        let Some(name) = name.or_else(|| view().map(|view| &view.name)) else {
+            continue; // Something that no view reads.
+        };
+        let views = after.views_of(&[name]);
+        if views.is_empty() {
+            continue;
+        }
+        let old = before.table_with(*number);
+        let (dropped, converted) = match (old, new) {
+            (Some(old), Some(new)) => different_columns(old, new),
+            _ => Default::default(),
+        };
+        for view in views {
+            let forbidden = Forbidden {
+                table: *number,
+                columns: converted.clone(),
+            };
+            let result = check_view(view, after, None);
+            if let (Err(_), Some(column)) = (&result, dropped.first()) {
+                return Err(view_needed(
+                    &format!("column {column} of table {name}"),
+                    view,
+                ));
+            }
+            if !converted.is_empty() && check_view(view, after, Some(&forbidden)).is_err() {
+                let message = "cannot alter type of a column used by a view or rule";
+                return Err(SqlError::new(code::UNSUPPORTED, message)
+                    .hint(format!("The view {} depends on it.", view.name)));
+            }
+            if let Err(e) = result {
+                let message = format!("the view {} doesn't fit the change: {e}", view.name);
+                return Err(SqlError::new(code::UNSUPPORTED, message));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names of the columns that are gone, and the places of those that have another type.
+fn different_columns(old: &Table, new: &Table) -> (Vec<String>, Vec<usize>) {
+    let (mut dropped, mut converted) = (Vec::new(), Vec::new());
+    for (index, (old, new)) in old.columns.iter().zip(&new.columns).enumerate() {
+        if new.is_dropped() && !old.is_dropped() {
+            dropped.push(old.name.clone());
+        } else if (old.ty, old.limit) != (new.ty, new.limit) {
+            converted.push(index);
+        }
+    }
+    (dropped, converted)
+}
+
+/// Fails if a view that is not dropped itself reads one of these. With `cascade`, returns the numbers of all such views.
+pub(super) fn views_to_drop<'a>(
+    catalog: &'a Catalog,
+    names: &[&str],
+    is_view: bool,
+    cascade: bool,
+) -> Result<Vec<&'a View>, SqlError> {
+    let views = catalog.views_of(names).into_iter();
+    let views = views.filter(|view| !names.contains(&view.name.as_str()));
+    let views: Vec<_> = views.map(|view| &**view).collect();
+    match views.first() {
+        Some(view) if !cascade => {
+            let read = names.iter().find(|name| view.new.reads(name));
+            let what = if is_view { "view" } else { "table" };
+            Err(view_needed(
+                &format!("{what} {}", read.unwrap_or(&names[0])),
+                view,
+            ))
+        }
+        _ => Ok(views),
+    }
+}

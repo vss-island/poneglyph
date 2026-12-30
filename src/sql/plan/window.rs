@@ -275,6 +275,7 @@ impl Derived {
             divided_by: (0..count).collect(),
         }))];
         Self {
+            is_view: false,
             name: function.name.clone(),
             columns: select
                 .columns

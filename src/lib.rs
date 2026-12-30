@@ -1,3 +1,5 @@
+// The statements of a view are in what a connection keeps, and their types are deep.
+#![recursion_limit = "256"]
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 

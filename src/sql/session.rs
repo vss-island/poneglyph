@@ -46,6 +46,7 @@ use cascade::{Events, Followed, Gone};
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
 use unique::{not_unique, values_of};
+use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
@@ -86,11 +87,9 @@ struct Open {
     writes: Writes,
     /// What each write is for, for error messages.
     sources: Undo<Vec<Source>>,
-    /// The tables that it can't read any more, because the result of its writes isn't known yet.
-    written: HashSet<TableNumber>,
     /// The rows that it changes without having read them, with the place of their write.
     unread: HashMap<RowKey, usize>,
-    /// The tables of these. They are among `written` too, but no other statement has put them there.
+    /// The tables of these. It can't read them any more, because the result isn't known yet.
     unread_tables: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
@@ -154,8 +153,6 @@ struct Savepoint {
     unreferenced: Unreferenced,
     versions: Versions,
     sources: usize,
-    written: HashSet<TableNumber>,
-    unread_tables: HashSet<TableNumber>,
     own: OwnMark,
     fixed: usize,
     expects_free: usize,
@@ -191,6 +188,8 @@ enum Source {
     Index(String),
     /// The same for a sequence.
     Sequence(String),
+    /// The same for a view.
+    View(String),
     /// The same for a user.
     User(String),
     /// The last number of a new sequence.
@@ -222,6 +221,7 @@ impl Source {
             Self::Table(name)
             | Self::Index(name)
             | Self::Sequence(name)
+            | Self::View(name)
             | Self::Numbers(name)
             | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
@@ -232,9 +232,11 @@ impl Source {
     fn describe(&self) -> String {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
-            Self::Table(name) | Self::Index(name) | Self::Sequence(name) | Self::Numbers(name) => {
-                format!("\"{name}\"")
-            }
+            Self::Table(name)
+            | Self::Index(name)
+            | Self::Sequence(name)
+            | Self::View(name)
+            | Self::Numbers(name) => format!("\"{name}\""),
             Self::User(name) => format!("role \"{name}\""),
             Self::Tables => "a table".into(),
             Self::Unique { values, .. } => values.clone(),
@@ -375,7 +377,6 @@ impl Open {
             started_at: Value::from_time(now()),
             writes: Writes::default(),
             sources: Undo::default(),
-            written: HashSet::new(),
             unread: HashMap::new(),
             unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
@@ -428,8 +429,6 @@ impl Open {
             unreferenced: self.writes.unreferenced.clone(),
             versions: self.writes.versions.clone(),
             sources: self.sources.mark(),
-            written: self.written.clone(),
-            unread_tables: self.unread_tables.clone(),
             own: self.own.mark(),
             fixed: self.fixed.mark(),
             expects_free: self.expects_free.mark(),
@@ -449,8 +448,7 @@ impl Open {
         // These have no order.
         let expects_free: BTreeMap<_, _> = self.expects_free.iter().collect();
         let holders: BTreeMap<_, _> = self.holders.iter().collect();
-        let tables =
-            [&self.written, &self.unread_tables].map(|all| all.iter().collect::<BTreeSet<_>>());
+        let tables: BTreeSet<_> = self.unread_tables.iter().collect();
         let parts = [
             format!(
                 "{:?} {:?} {:?}",
@@ -514,8 +512,6 @@ impl Open {
         self.writes.unreferenced = to.unreferenced.clone();
         self.writes.versions = to.versions.clone();
         self.sources.go_back(to.sources);
-        self.written = to.written.clone();
-        self.unread_tables = to.unread_tables.clone();
         self.own.go_back(&to.own);
         self.fixed.go_back(to.fixed);
         self.expects_free.go_back(to.expects_free);
@@ -863,6 +859,7 @@ impl Session {
                     | Plan::Alter(_)
                     | Plan::User(_)
                     | Plan::CreateTable { .. }
+                    | Plan::CreateView(_)
                     | Plan::CreateIndex(_) => error,
                     _ => tables_changed(),
                 });
@@ -986,10 +983,16 @@ impl Session {
                 let tag = match drop.kind {
                     DropKind::Table => "DROP TABLE",
                     DropKind::Index => "DROP INDEX",
+                    DropKind::View => "DROP VIEW",
                 };
                 self.change_tables(tag, |open, db| open.drop_tables(db, drop))
                     .await?;
                 Ok(Outcome::Done(tag))
+            }
+            Plan::CreateView(plan) => {
+                self.change_tables("CREATE VIEW", |open, db| open.create_view(db, plan))
+                    .await?;
+                Ok(Outcome::Done("CREATE VIEW"))
             }
             Plan::User(plan) => {
                 self.change_users(plan).await?;
@@ -997,6 +1000,7 @@ impl Session {
             }
             Plan::Alter(alter) => {
                 let tag = match alter {
+                    AlterPlan::Table { is_view: true, .. } => "ALTER VIEW",
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
@@ -1532,33 +1536,18 @@ impl Session {
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         self.check_not_altered(&insert.table)?;
-        // With a savepoint, the checks need to know which rows are new. That can't be found out if an earlier
-        // statement has left it to the commit.
-        let open = self.transaction.as_ref();
-        // The same goes for a client that wants to know them now.
-        let must_look = insert.returning.is_some();
-        let looks = open.is_some_and(|open| {
-            (open.has_savepoints() || open.parts.is_some() || must_look)
-                && !open.written.contains(&insert.table.number)
-        });
+        // In a transaction, the client may do something else if a row is there already, so it has to know it now.
+        let alone = self.transaction.is_none();
         let has_uniques = insert.table.uniques().next().is_some();
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            // The transaction knows all rows of a table that it makes.
-            OnConflict::Skip(_) if !has_uniques && !looks && !insert.table.is_new => true,
+            OnConflict::Skip(_) if alone && !has_uniques => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 return self.insert_or_look(insert, params).await;
             }
         };
         let now = self.now();
         let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
-        let alone = self.transaction.is_none();
-        if !alone && skips && insert.returning.is_some() {
-            // The rows that will be skipped are only known at COMMIT.
-            return Err(SqlError::unsupported(
-                "ON CONFLICT DO NOTHING with RETURNING in a transaction",
-            ));
-        }
         // Before anything is written, because an error has to mean that nothing was. It isn't known
         // yet which rows ON CONFLICT will skip, so theirs count too.
         let mut output = match &insert.returning {
@@ -1572,7 +1561,7 @@ impl Session {
         let open = self
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
-        let mut count = rows.len();
+        let count = rows.len();
         let mut changed = Vec::new();
         for NewRow {
             key,
@@ -1587,21 +1576,10 @@ impl Session {
             if open.unread.contains_key(&key) {
                 return Err(row_changed(&source.describe()));
             }
-            let own = open.own.get(&key);
-            let is_there = match own {
-                Some(own) => own.value.is_some(),
-                None => open.fixed.contains_key(&key),
-            };
-            if skips && is_there {
-                count -= 1;
-                continue;
-            }
-            if own.is_some() || !skips {
+            if !skips {
                 open.insert_row(key, stored, source)?;
                 continue;
             }
-            open.written.insert(insert.table.number);
-            open.unread_tables.remove(&insert.table.number);
             open.writes
                 .writes
                 .push(Write::InsertRow { key, value: stored });
@@ -1863,9 +1841,10 @@ impl Session {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
-                Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
-                    table_exists(name)
-                }
+                Source::Table(name)
+                | Source::Index(name)
+                | Source::Sequence(name)
+                | Source::View(name) => table_exists(name),
                 // Two clients have given the built-in user a password.
                 Source::User(name) if name == USER => tables_changed(),
                 Source::User(name) => user::user_exists(name),
@@ -1919,8 +1898,11 @@ impl Session {
             false => e,
         });
         let is_change = |source: &Source| {
-            use Source::{Index, Sequence, Table, Tables, User};
-            matches!(source, Table(_) | Index(_) | Sequence(_) | User(_) | Tables)
+            use Source::{Index, Sequence, Table, Tables, User, View};
+            matches!(
+                source,
+                Table(_) | Index(_) | Sequence(_) | View(_) | User(_) | Tables
+            )
         };
         if result.is_ok() {
             self.numbers.keep_new(used_sequences.into_iter());
@@ -2039,11 +2021,13 @@ impl Open {
         let mut numbers = BTreeSet::new();
         for name in &drop.names {
             let (table, index) = (catalog.table(name), catalog.index(name));
-            let (what, wrong, found) = match drop.kind {
-                DropKind::Table => ("table", index.is_some(), table.is_some()),
-                DropKind::Index => ("index", table.is_some(), index.is_some()),
+            let view = catalog.view(Some("public"), name);
+            let (what, found) = match drop.kind {
+                DropKind::Table => ("table", table.is_some()),
+                DropKind::Index => ("index", index.is_some()),
+                DropKind::View => ("view", view.is_some()),
             };
-            if wrong || (!found && catalog.has_sequence(name)) {
+            if !found && catalog.has(name) {
                 let message = format!("\"{name}\" is not {}", article(what));
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             }
@@ -2052,7 +2036,7 @@ impl Open {
                     continue;
                 }
                 let code = match drop.kind {
-                    DropKind::Table => code::NO_TABLE,
+                    DropKind::Table | DropKind::View => code::NO_TABLE,
                     DropKind::Index => code::NO_SETTING,
                 };
                 let message = format!("{what} \"{name}\" does not exist");
@@ -2064,6 +2048,10 @@ impl Open {
                     numbers.extend(table.indexes.iter().map(|index| index.number));
                     numbers.extend(table.sequences.iter().map(|sequence| sequence.number));
                     tables.insert(name, table);
+                }
+                (DropKind::View, ..) => {
+                    let view = view.expect("it was found");
+                    numbers.insert(view.number);
                 }
                 (_, _, Some((_, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
@@ -2079,6 +2067,10 @@ impl Open {
             }
         }
         let mut change = Pending::default();
+        let names: Vec<_> = drop.names.iter().map(String::as_str).collect();
+        let is_view = drop.kind == DropKind::View;
+        let views = views_to_drop(&catalog, &names, is_view, drop.cascade)?;
+        numbers.extend(views.iter().map(|view| view.number));
         for name in tables.keys() {
             for (other, reference) in catalog.referrers(name) {
                 if tables.contains_key(&other.name) {
@@ -2172,16 +2164,14 @@ impl Open {
     /// Whether it can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
         self.check_not_altered(table)?;
-        if !self.written.contains(&table.number) {
+        if !self.unread_tables.contains(&table.number) {
             return Ok(());
         }
+        // Whoever gets this runs the statements again, one by one.
         let what = format!("reading \"{}\" after writing to it", table.name);
-        Err(
-            SqlError::unsupported(format!("{what} in the same transaction")).hint(
-                "Which rows ON CONFLICT DO NOTHING skips is only known at COMMIT. Read before it, or \
-                 after COMMIT.",
-            ),
-        )
+        Err(SqlError::unsupported(format!(
+            "{what} in the same transaction"
+        )))
     }
 
     /// See [`Session::check_not_altered`].
@@ -2201,10 +2191,13 @@ impl Open {
         &mut self,
         db: &Database,
         before: &Catalog,
-        new: Pending,
+        mut new: Pending,
     ) -> Result<bool, SqlError> {
         if new.dropped.is_empty() && new.redefined.is_empty() {
             return Ok(false);
+        }
+        if db.has_other_nodes {
+            renew_tables_of_views(before, &mut new);
         }
         // The shards refuse rows for a definition that isn't there any more, whatever comes first in the transaction.
         for source in self
@@ -2224,6 +2217,7 @@ impl Open {
             }
         }
         let catalog = before.after(&new, next_view()).map_err(ledger_error)?;
+        check_views(before, &catalog, &new)?;
         let mut pending = self.own.pending();
         let is_old = |number: &TableNumber| before.place_among_new(*number).is_none();
         let changes_old = new.dropped.iter().chain(new.redefined.keys()).any(is_old);
@@ -2669,6 +2663,7 @@ impl Open {
         }
         // Nobody knows how much work long values are for the shard.
         let is_long = |column: &Column| match column.limit {
+            _ if column.ty.element().is_some() => true,
             Limit::None => matches!(
                 column.ty,
                 Type::Text | Type::Numeric | Type::Bytea | Type::Json | Type::Jsonb
@@ -2696,7 +2691,6 @@ impl Open {
         }
         let number = self.next_step();
         self.writes.steps.insert(number, Arc::new(step));
-        self.written.insert(table.number);
         self.unread_tables.insert(table.number);
         let count = rows.len();
         for (key, values) in rows {
@@ -3079,6 +3073,7 @@ mod deferred;
 mod new_tables;
 mod unique;
 mod users;
+mod views;
 mod with_changes;
 
 #[cfg(test)]

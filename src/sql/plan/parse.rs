@@ -99,6 +99,13 @@ pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
     })
 }
 
+/// How many parts of a statement are within each other at most, and how many queries it has.
+pub(super) fn size_of(sql: &str) -> Result<(usize, usize), SqlError> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize();
+    let tokens = tokens.map_err(|e| SqlError::new(code::SYNTAX, e.to_string()))?;
+    check_depth(tokens.iter())
+}
+
 /// How deep the parser goes. An expression in parentheses is one level, and a query in one is about two. Each takes
 /// stack space, here and for whatever reads the result. The most that was measured for any kind of nesting is about a
 /// fifth of [`STACK_SIZE`].
@@ -116,8 +123,11 @@ fn parse_with<T: VisitMut>(
         .tokenize_with_location()
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
+    let tokens = with_signs(tokens);
+    let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
-    let tokens = with_users(with_sequences(with_constraints(tokens)));
+    let tokens = with_views(with_sequences(with_constraints(tokens)));
+    let tokens = with_items(with_users(tokens));
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(MAX_NESTED)
         .with_tokens_with_locations(tokens);
@@ -134,7 +144,86 @@ fn parse_with<T: VisitMut>(
             ControlFlow::<()>::Continue(())
         });
     }
+    if has_power {
+        let _ = visit_expressions_mut(&mut found, |e| {
+            put_sign_into_power(e);
+            ControlFlow::<()>::Continue(())
+        });
+    }
     Ok(found)
+}
+
+/// Reads `>=-1` as `>= -1`. Like in Postgres, an operator only ends with a sign if it has one of some characters.
+fn with_signs(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let split = |token: &Token| {
+        let Token::CustomBinaryOperator(name) = token else {
+            return None;
+        };
+        let len = name.trim_end_matches(['+', '-']).len().max(1);
+        let rest = name.get(..len)?;
+        if len == name.len() || name.contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?']) {
+            return None;
+        }
+        let mut found = Tokenizer::new(&PostgreSqlDialect {}, rest)
+            .tokenize()
+            .ok()?;
+        found.extend(name[rest.len()..].chars().map(|sign| match sign {
+            '+' => Token::Plus,
+            _ => Token::Minus,
+        }));
+        Some(found)
+    };
+    if !tokens.iter().any(|t| split(&t.token).is_some()) {
+        return tokens;
+    }
+    let tokens = tokens.into_iter().flat_map(|t| match split(&t.token) {
+        Some(parts) => {
+            let with_place = |token| TokenWithSpan::new(token, t.span);
+            parts.into_iter().map(with_place).collect()
+        }
+        None => vec![t],
+    });
+    tokens.collect()
+}
+
+/// For Postgres, `-a ^ b ^ c` is `((-a) ^ b) ^ c`, but the parser reads `-((a ^ b) ^ c)`, also after another `^`. This
+/// makes the first out of the second.
+fn put_sign_into_power(e: &mut Ast) {
+    const POWER: BinaryOperator = BinaryOperator::PGExp;
+    /// What the first `^` of several is applied to. `None` if there is none.
+    fn first(mut e: &mut Ast) -> Option<&mut Ast> {
+        let mut found = false;
+        while matches!(e, Ast::BinaryOp { op: POWER, .. }) {
+            let Ast::BinaryOp { left, .. } = e else {
+                unreachable!("it was one above");
+            };
+            (e, found) = (left, true);
+        }
+        found.then_some(e)
+    }
+    let nothing = || Ast::value(ast::Value::Null);
+    let last = match e {
+        Ast::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: last,
+        }
+        | Ast::BinaryOp {
+            op: POWER,
+            right: last,
+            ..
+        } => last,
+        _ => return,
+    };
+    if first(last).is_none() {
+        return;
+    }
+    let mut all = std::mem::replace(&mut **last, nothing());
+    let inner = first(&mut all).expect("it was found above");
+    std::mem::swap(&mut **last, inner);
+    // Now the last operand is what it applies to, and what is left of the others goes around it.
+    let whole = std::mem::replace(e, nothing());
+    *inner = whole;
+    *e = all;
 }
 
 /// For Postgres, `~a + b` is `~(a + b)`, but the parser reads `(~a) + b`. This makes the first out of the second.
@@ -289,6 +378,116 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     tokens
 }
 
+/// `SET a[1] = 5` becomes `SET a = put(5, a[1])` with this as the name of the function. No text can have such a character.
+pub(super) const PUT: &str = "\0put";
+
+/// Whether these tokens end with `UPDATE` and nothing but the name of a table after it. `set` can also be the name of a
+/// column in a query.
+fn is_update(tokens: &[TokenWithSpan]) -> bool {
+    // `UPDATE ONLY public.items * AS i` has 7.
+    const MOST: usize = 8;
+    let tokens = tokens.iter().rev().map(|t| &t.token);
+    let mut tokens = tokens.filter(|token| !matches!(token, Token::Whitespace(_)));
+    let is_part = |token: &&Token| matches!(token, Token::Word(_) | Token::Period | Token::Mul);
+    let mut tokens = tokens.by_ref().take(MOST).take_while(is_part);
+    tokens.any(|token| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::UPDATE))
+}
+
+/// Makes something out of each item after `SET` that the parser knows, see [`PUT`].
+fn with_items(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !tokens.iter().any(|t| t.token == Token::LBracket) {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len());
+    // How many of the tokens are in the result already.
+    let mut done = 0;
+    let mut start = 0;
+    while start < tokens.len() {
+        start += 1;
+        let mut has_more = is(&tokens[start - 1], Keyword::SET) && is_update(&tokens[..start - 1]);
+        while has_more {
+            // One assignment, up to the comma or whatever comes after the last one.
+            let (mut depth, mut last, mut equals, mut end) = (0, None, None, start);
+            let (mut name, mut bracket) = (None, None);
+            while let Some(token) = tokens.get(end) {
+                match &token.token {
+                    Token::Whitespace(_) => {
+                        end += 1;
+                        continue;
+                    }
+                    Token::Comma | Token::RParen | Token::SemiColon if depth == 0 => break,
+                    Token::LParen | Token::LBracket => depth += 1,
+                    Token::RParen | Token::RBracket => depth -= 1,
+                    Token::Eq if depth == 0 && equals.is_none() => equals = Some(end),
+                    _ if depth == 0 => {
+                        let is_operator = last.is_some_and(|i| is(&tokens[i], Keyword::DISTINCT));
+                        let is_from = is(token, Keyword::FROM) && !is_operator;
+                        let ends = [Keyword::WHERE, Keyword::RETURNING];
+                        if is_from || ends.into_iter().any(|word| is(token, word)) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if last.is_none() {
+                    name = matches!(token.token, Token::Word(_)).then_some(end);
+                } else if last == name && token.token == Token::LBracket {
+                    bracket = Some(end);
+                }
+                last = Some(end);
+                end += 1;
+            }
+            has_more = tokens.get(end).is_some_and(|t| t.token == Token::Comma);
+            if let (Some(name), Some(_), Some(equals)) = (name, bracket, equals) {
+                let put = Word {
+                    value: PUT.into(),
+                    quote_style: Some('"'),
+                    keyword: Keyword::NoKeyword,
+                };
+                let wrap = |token| TokenWithSpan::new(token, tokens[name].span);
+                result.extend_from_slice(&tokens[done..=name]);
+                result.push(tokens[equals].clone());
+                result.extend([Token::Word(put), Token::LParen].map(wrap));
+                result.extend_from_slice(&tokens[equals + 1..end]);
+                result.push(wrap(Token::Comma));
+                result.extend_from_slice(&tokens[name..equals]);
+                result.push(wrap(Token::RParen));
+                done = end;
+            }
+            start = end + 1;
+        }
+    }
+    result.extend_from_slice(&tokens[done..]);
+    result
+}
+
+/// Makes `ALTER ICEBERG TABLE …` out of each `ALTER VIEW … RENAME …`, which the parser doesn't know. There are such tables
+/// only in other databases, so this stands for views here.
+fn with_views(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &Token, word: Keyword| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !tokens.iter().any(|t| is(&t.token, Keyword::VIEW)) {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len() + 1);
+    for statement in tokens.split_inclusive(|t| t.token == Token::SemiColon) {
+        let words = statement.iter().enumerate();
+        let mut words = words.filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+        let start = result.len();
+        result.extend_from_slice(statement);
+        if let (Some((_, alter)), Some((place, view))) = (words.next(), words.next())
+            && is(&alter.token, Keyword::ALTER)
+            && is(&view.token, Keyword::VIEW)
+            && words.any(|(_, t)| is(&t.token, Keyword::RENAME))
+        {
+            let new = ["ICEBERG", "TABLE"].map(Token::make_keyword);
+            let new = new.map(|token| TokenWithSpan::new(token, view.span));
+            result.splice(start + place..=start + place, new);
+        }
+    }
+    result
+}
+
 /// Makes a `CREATE ROLE … LOGIN` out of each `CREATE USER`, and `ALTER ROLE` out of `ALTER USER`. The parser only knows
 /// `USER` from other databases. It also doesn't know `ENCRYPTED PASSWORD`, which says nothing more.
 fn with_users(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -354,7 +553,9 @@ fn with_users(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 ///
 /// The parser nests each term in the next. Handling one takes stack space for every level, and
 /// running out would end the whole process. [`MAX_NESTED`] is for parentheses, but not for this.
-fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlError> {
+///
+/// Returns how many parts are within each other at most, and how many queries the last statement has.
+fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(usize, usize), SqlError> {
     const MAX_DEPTH: usize = 2_000;
     // One level of these takes far more stack space.
     // `SELECT 1, 1 UNION SELECT 1, 1 UNION …` nests too, and commas don't end that.
@@ -371,6 +572,7 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlErr
     let mut open = vec![List::default()];
     let mut depth = 0; // The sum of the items that are being read.
     let mut selects = 0;
+    let mut deepest = 0;
     for token in tokens {
         let mut levels = 1;
         match token {
@@ -396,6 +598,7 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlErr
         }
         open.last_mut().expect("never empty").item += levels;
         depth += levels;
+        deepest = deepest.max(depth);
         if selects > MAX_SELECTS {
             let message = format!("a statement has more than {MAX_SELECTS} queries");
             return Err(SqlError::new(code::TOO_COMPLEX, message));
@@ -406,5 +609,5 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlErr
                 .hint("Use IN with a list instead of many conditions with OR."));
         }
     }
-    Ok(())
+    Ok((deepest, selects))
 }

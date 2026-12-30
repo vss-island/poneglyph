@@ -1,0 +1,503 @@
+# Views. All answers are from Postgres 16.
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, name text NOT NULL, kind varchar(10) DEFAULT 'asset', note text)
+
+statement ok
+CREATE TABLE postings (id bigint PRIMARY KEY, account int REFERENCES accounts, amount numeric(12, 2) NOT NULL, day date)
+
+statement ok
+INSERT INTO accounts VALUES (1, 'cash', 'asset', 'x'), (2, 'sales', 'income', NULL), (3, 'rent', 'cost', 'z')
+
+statement ok
+INSERT INTO postings VALUES (1, 1, 100, '2026-01-01'), (2, 2, -100, '2026-01-01'), (3, 1, -30.5, '2026-02-01'), (4, 3, 30.5, '2026-02-01')
+
+statement ok
+CREATE VIEW balances AS SELECT a.id, a.name, sum(p.amount) AS balance, count(*) AS n FROM accounts a JOIN postings p ON p.account = a.id GROUP BY a.id
+
+query ?
+SELECT * FROM balances ORDER BY id
+----
+1 cash 69.50 2
+2 sales -100.00 1
+3 rent 30.50 1
+
+query ?
+SELECT name, balance FROM balances WHERE balance > 0 ORDER BY 1
+----
+cash 69.50
+rent 30.50
+
+query ?
+SELECT b.name, a.note, b.n FROM balances b JOIN accounts a USING (id) ORDER BY 1
+----
+cash x 2
+rent z 1
+sales NULL 1
+
+query ?
+SELECT name FROM accounts a WHERE EXISTS (SELECT 1 FROM balances WHERE balances.id = a.id AND balance < 0)
+----
+sales
+
+# It knows none of the names around it.
+query ?
+WITH accounts AS (SELECT 1 AS id, 'other' AS name) SELECT b.name, accounts.name FROM balances b JOIN accounts ON accounts.id = b.id
+----
+cash other
+
+# A view of a view, with names of its own.
+statement ok
+CREATE VIEW positive (account, "how much") AS SELECT name, balance, n FROM balances WHERE balance > 0 ORDER BY balance DESC
+
+query ?
+SELECT * FROM positive
+----
+cash 69.50 2
+rent 30.50 1
+
+query ?
+SELECT account, "how much" * 2, n FROM positive p WHERE p.account LIKE 'r%'
+----
+rent 61.00 1
+
+# Its star stays what it was.
+statement ok
+CREATE VIEW everything AS SELECT * FROM accounts
+
+statement ok
+ALTER TABLE accounts ADD COLUMN later int DEFAULT 7
+
+query ?
+SELECT * FROM everything ORDER BY id
+----
+1 cash asset x
+2 sales income NULL
+3 rent cost z
+
+query ?
+SELECT * FROM accounts ORDER BY id
+----
+1 cash asset x 7
+2 sales income NULL 7
+3 rent cost z 7
+
+statement error (42703)
+SELECT later FROM everything
+
+# New names of what it reads change nothing.
+statement ok
+ALTER TABLE accounts RENAME COLUMN name TO title
+
+statement ok
+ALTER TABLE accounts RENAME TO ledgers
+
+query ?
+SELECT * FROM everything ORDER BY id
+----
+1 cash asset x
+2 sales income NULL
+3 rent cost z
+
+query ?
+SELECT * FROM balances ORDER BY id
+----
+1 cash 69.50 2
+2 sales -100.00 1
+3 rent 30.50 1
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY)
+
+query ?
+SELECT count(*) FROM everything
+----
+3
+
+statement ok
+DROP TABLE accounts
+
+# What a view needs can't go away.
+statement error (2BP01)
+DROP TABLE ledgers
+
+statement error (2BP01)
+ALTER TABLE ledgers DROP COLUMN title
+
+statement error (0A000)
+ALTER TABLE ledgers ALTER COLUMN title TYPE varchar(20)
+
+statement error (2BP01)
+DROP VIEW balances
+
+statement error (42809)
+DROP TABLE balances
+
+statement error (42809)
+DROP VIEW ledgers
+
+statement error (42P01)
+DROP VIEW nothing
+
+statement ok
+DROP VIEW IF EXISTS nothing
+
+# Nothing reads this one.
+statement ok
+ALTER TABLE ledgers DROP COLUMN later
+
+query ?
+SELECT * FROM everything ORDER BY id
+----
+1 cash asset x
+2 sales income NULL
+3 rent cost z
+
+# Nor this one, by name.
+statement ok
+CREATE VIEW names AS SELECT id FROM ledgers WHERE title <> 'x'
+
+statement ok
+ALTER TABLE postings DROP COLUMN day
+
+query ?
+SELECT * FROM balances ORDER BY id
+----
+1 cash 69.50 2
+2 sales -100.00 1
+3 rent 30.50 1
+
+# A new query in place of the old one.
+statement ok
+CREATE OR REPLACE VIEW names AS SELECT id FROM ledgers WHERE title < 'd'
+
+query ?
+SELECT * FROM names
+----
+1
+
+statement ok
+CREATE VIEW more AS SELECT * FROM names
+
+statement ok
+CREATE OR REPLACE VIEW names AS SELECT id, title, 5 AS five FROM ledgers WHERE title < 'd'
+
+query ?
+SELECT * FROM names
+----
+1 cash 5
+
+query ?
+SELECT * FROM more
+----
+1
+
+statement error (42P16)
+CREATE OR REPLACE VIEW names AS SELECT id FROM ledgers
+
+statement error (42P16)
+CREATE OR REPLACE VIEW names AS SELECT id, title AS name, 5 AS five FROM ledgers
+
+statement error (42P16)
+CREATE OR REPLACE VIEW names AS SELECT id, title, 'five' AS five FROM ledgers
+
+statement error (42809)
+CREATE OR REPLACE VIEW ledgers AS SELECT 1 AS id
+
+statement error (42P07)
+CREATE VIEW names AS SELECT 1 AS id
+
+statement error (42P07)
+CREATE TABLE names (id int PRIMARY KEY)
+
+statement error (42P07)
+CREATE VIEW ledgers AS SELECT 1 AS id
+
+statement error (42P01)
+CREATE VIEW self AS SELECT * FROM self
+
+statement error (42701)
+CREATE VIEW twice AS SELECT 1 AS a, 2 AS a
+
+statement error (42601)
+CREATE VIEW few (a, b) AS SELECT 1
+
+statement error (42P02)
+CREATE VIEW param AS SELECT $1::int AS a
+
+statement ok
+CREATE VIEW nameless AS SELECT 'x', NULL AS nothing, 1.50 AS n, now() > '2020-01-01' AS late
+
+query ?
+SELECT * FROM nameless
+----
+x NULL 1.50 t
+
+query ?
+SELECT pg_typeof(nothing), pg_typeof("?column?"), pg_typeof(n) FROM nameless
+----
+text text numeric
+
+# Another name for a view.
+statement ok
+ALTER VIEW names RENAME TO people
+
+statement ok
+ALTER TABLE more RENAME TO still_more
+
+query ?
+SELECT * FROM still_more
+----
+1
+
+statement error (42P01)
+SELECT * FROM names
+
+statement error (42P07)
+ALTER VIEW people RENAME TO ledgers
+
+statement error (42809)
+ALTER VIEW ledgers RENAME TO tables
+
+statement error (42P01)
+ALTER VIEW missing RENAME TO tables
+
+# A table can get the name of one of the system.
+statement ok
+CREATE TABLE plain (id int PRIMARY KEY)
+
+statement ok
+CREATE VIEW count_of_plain AS SELECT count(*) AS n FROM plain
+
+statement ok
+ALTER TABLE plain RENAME TO pg_index
+
+query ?
+SELECT n FROM count_of_plain
+----
+0
+
+query ?
+SELECT pg_get_viewdef('count_of_plain'::text) IS NULL
+----
+f
+
+statement ok
+DROP VIEW count_of_plain
+
+# Kinds of queries.
+statement ok
+CREATE VIEW both_kinds AS SELECT title FROM ledgers UNION ALL SELECT 'total' ORDER BY 1
+
+query ?
+SELECT * FROM both_kinds
+----
+cash
+rent
+sales
+total
+
+query ?
+SELECT count(*) FROM both_kinds WHERE title > 'r'
+----
+3
+
+statement ok
+CREATE VIEW numbers AS WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n, n * n AS square FROM t
+
+query ?
+SELECT sum(n), sum(square) FROM numbers
+----
+15 55
+
+query ?
+SELECT a.n FROM numbers a, numbers b WHERE a.n = b.square ORDER BY 1
+----
+1
+4
+
+statement ok
+CREATE VIEW ranked AS SELECT title, rank() OVER (ORDER BY balance) AS place FROM balances JOIN ledgers USING (id)
+
+query ?
+SELECT * FROM ranked ORDER BY place
+----
+sales 1
+rent 2
+cash 3
+
+query ?
+SELECT title FROM ranked WHERE place = 2
+----
+rent
+
+# Views read what is there now, also in a transaction.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO postings VALUES (5, 3, 1000)
+
+query ?
+SELECT name, balance FROM balances ORDER BY id
+----
+cash 69.50
+sales -100.00
+rent 1030.50
+
+statement ok
+CREATE VIEW short AS SELECT id FROM balances WHERE n = 1
+
+query ?
+SELECT * FROM short ORDER BY id
+----
+2
+
+statement ok
+DROP VIEW short
+
+statement ok
+CREATE TABLE fresh (id int PRIMARY KEY, a int)
+
+statement ok
+CREATE VIEW of_fresh AS SELECT a, id FROM fresh
+
+statement ok
+INSERT INTO fresh VALUES (1, 2)
+
+query ?
+SELECT * FROM of_fresh
+----
+2 1
+
+statement ok
+ROLLBACK
+
+statement error (42P01)
+SELECT * FROM of_fresh
+
+query ?
+SELECT name, balance FROM balances ORDER BY id
+----
+cash 69.50
+sales -100.00
+rent 30.50
+
+# Rows from a view.
+statement ok
+CREATE TABLE saved (id int PRIMARY KEY, balance numeric)
+
+statement ok
+INSERT INTO saved SELECT id, balance FROM balances
+
+query ?
+UPDATE saved SET balance = b.balance + 1 FROM balances b WHERE b.id = saved.id AND b.n = 1 RETURNING saved.id, saved.balance
+----
+2 -99.00
+3 31.50
+
+query ?
+SELECT * FROM saved ORDER BY id
+----
+1 69.50
+2 -99.00
+3 31.50
+
+statement error (42809)
+CREATE INDEX i ON balances (id)
+
+statement error (42809)
+CREATE TABLE referring (id int PRIMARY KEY REFERENCES balances)
+
+# The system tables.
+query ?
+SELECT relname, relkind, relnatts, relhasrules, relchecks FROM pg_class WHERE relname IN ('balances', 'positive', 'ledgers') ORDER BY 1
+----
+balances v 4 t 0
+ledgers r 5 f 0
+positive v 3 t 0
+
+query ?
+SELECT attname, format_type(atttypid, atttypmod), attnum, attnotnull FROM pg_attribute WHERE attrelid = 'positive'::regclass AND attnum > 0 ORDER BY attnum
+----
+account text 1 f
+"how much" numeric 2 f
+n bigint 3 f
+
+query ?
+SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('balances', 'positive', 'everything', 'people', 'still_more', 'nameless', 'both_kinds', 'numbers', 'ranked', 'ledgers') ORDER BY 1
+----
+balances VIEW
+both_kinds VIEW
+everything VIEW
+ledgers "BASE TABLE"
+nameless VIEW
+numbers VIEW
+people VIEW
+positive VIEW
+ranked VIEW
+still_more VIEW
+
+query ?
+SELECT column_name, ordinal_position, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_name = 'balances' ORDER BY 2
+----
+id 1 integer int4 YES
+name 2 text text YES
+balance 3 numeric numeric YES
+n 4 bigint int8 YES
+
+query ?
+SELECT viewname FROM pg_views WHERE viewname IN ('balances', 'positive', 'everything', 'people', 'still_more', 'nameless', 'both_kinds', 'numbers', 'ranked', 'ledgers') ORDER BY 1
+----
+balances
+both_kinds
+everything
+nameless
+numbers
+people
+positive
+ranked
+still_more
+
+query ?
+SELECT table_name FROM information_schema.views WHERE table_name IN ('balances', 'positive', 'everything', 'people', 'still_more', 'nameless', 'both_kinds', 'numbers', 'ranked', 'ledgers') ORDER BY 1
+----
+balances
+both_kinds
+everything
+nameless
+numbers
+people
+positive
+ranked
+still_more
+
+query ?
+SELECT pg_get_viewdef('ledgers'::regclass), length(pg_get_viewdef('people'::regclass)) > 10, length(pg_get_viewdef('people', true)) > 10
+----
+NULL t t
+
+# Dropping also what needs it.
+statement ok
+DROP VIEW balances CASCADE
+
+query ?
+SELECT viewname FROM pg_views WHERE viewname IN ('balances', 'positive', 'everything', 'people', 'still_more', 'nameless', 'both_kinds', 'numbers', 'ranked', 'ledgers') ORDER BY 1
+----
+both_kinds
+everything
+nameless
+numbers
+people
+still_more
+
+statement ok
+DROP VIEW numbers, both_kinds
+
+statement ok
+DROP TABLE ledgers CASCADE
+
+query ?
+SELECT viewname FROM pg_views WHERE viewname IN ('balances', 'positive', 'everything', 'people', 'still_more', 'nameless', 'both_kinds', 'numbers', 'ranked', 'ledgers') ORDER BY 1
+----
+nameless

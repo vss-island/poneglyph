@@ -1,0 +1,256 @@
+# Arrays in the columns of tables
+
+statement ok
+CREATE TABLE lists (id integer PRIMARY KEY, a integer[], t varchar(3)[] DEFAULT '{}', n numeric(6,2) ARRAY NOT NULL DEFAULT ARRAY[1.005, 2], at timestamp(0)[], j jsonb[], CHECK (cardinality(a) < 6))
+
+statement ok
+INSERT INTO lists (id, a) VALUES (1, '{1,2,null}'), (2, null), (3, '{}')
+
+statement ok
+INSERT INTO lists VALUES (4, ARRAY[3,4], ARRAY['abc  ', 'x', null], '{1.555,2}', ARRAY['2024-01-01 10:00:00.5'::timestamp], ARRAY['{"a": 1}'::jsonb])
+
+statement error (22001)
+INSERT INTO lists (id, t) VALUES (5, ARRAY['abcd'])
+
+statement error (22003)
+INSERT INTO lists (id, n) VALUES (5, ARRAY[123456.0])
+
+statement error (23514)
+INSERT INTO lists (id, a) VALUES (5, ARRAY[1,2,3,4,5,6])
+
+statement error (42804)
+INSERT INTO lists (id, a) VALUES (5, ARRAY['x'])
+
+statement error (22P02)
+INSERT INTO lists (id, a) VALUES (5, '{1,x}')
+
+statement error (23502)
+INSERT INTO lists (id, n) VALUES (5, null)
+
+# Integers of another size, rounded numbers and shortened texts
+statement ok
+INSERT INTO lists (id, a, t) VALUES (5, ARRAY[1.5, 7]::bigint[], ARRAY['abcd']::varchar(3)[])
+
+query ?
+SELECT * FROM lists ORDER BY id
+----
+1 {1,2,NULL} {} {1.01,2.00} NULL NULL
+2 NULL {} {1.01,2.00} NULL NULL
+3 {} {} {1.01,2.00} NULL NULL
+4 {3,4} {abc,x,NULL} {1.56,2.00} "{\"2024-01-01 10:00:01\"}" "{\"{\\\"a\\\": 1}\"}"
+5 {2,7} {abc} {1.01,2.00} NULL NULL
+
+query ?
+SELECT id FROM lists WHERE a = '{1,2,null}' OR 4 = ANY (a) OR a @> ARRAY[7] ORDER BY id
+----
+1
+4
+5
+
+query ?
+SELECT id, a[1], a[9], cardinality(a), a || 9, t[1:2] FROM lists ORDER BY lists.a DESC, id
+----
+2 NULL NULL NULL {9} {}
+4 3 NULL 2 {3,4,9} {abc,x}
+5 2 NULL 2 {2,7,9} {abc}
+1 1 NULL 3 {1,2,NULL,9} {}
+3 NULL NULL 0 {9} {}
+
+query ?
+SELECT a, count(*) FROM lists GROUP BY a ORDER BY a
+----
+{} 1
+{1,2,NULL} 1
+{2,7} 1
+{3,4} 1
+NULL 1
+
+query ?
+SELECT id, item, place FROM lists, unnest(a) WITH ORDINALITY u (item, place) ORDER BY id, place
+----
+1 1 1
+1 2 2
+1 NULL 3
+4 3 1
+4 4 2
+5 2 1
+5 7 2
+
+query ?
+SELECT max(a), min(a) FROM lists
+----
+{3,4} {}
+
+query ?
+UPDATE lists SET a = array_append(a, 8), t = '{z}' WHERE id = 1 RETURNING a, t
+----
+{1,2,NULL,8} {z}
+
+# Items
+query ?
+WITH changed AS (UPDATE lists SET a[2] = a[1] + 10, a[4] = 5, t[1] = 'new' WHERE id IN (1, 3, 5) AND a[1] > 0 RETURNING id, a, t) SELECT * FROM changed ORDER BY id
+----
+1 {1,11,NULL,5} {new}
+5 {2,12,NULL,5} {new}
+
+query ?
+WITH changed AS (UPDATE lists SET a[1:2] = '{7,8,9}' WHERE id < 4 RETURNING id, a) SELECT * FROM changed ORDER BY id
+----
+1 {7,8,NULL,5}
+2 {7,8}
+3 {7,8}
+
+statement error (23514)
+UPDATE lists SET a[9] = 1 WHERE id = 1
+
+statement error (2202E)
+UPDATE lists SET a[1:3] = '{1,2}'
+
+statement error (22004)
+UPDATE lists SET a[null] = 1
+
+statement error (42601)
+UPDATE lists SET a[1] = 1, a = '{}'
+
+statement error (0A000)
+UPDATE lists SET a[1] = DEFAULT
+
+statement error (42804)
+UPDATE lists SET a[1] = 'x'::text
+
+statement error (42804)
+UPDATE lists SET id[1] = 2
+
+query ?
+INSERT INTO lists (id, a) VALUES (1, '{6}') ON CONFLICT (id) DO UPDATE SET a[3] = excluded.a[1] WHERE lists.a[1] IS DISTINCT FROM excluded.a[1] RETURNING a
+----
+{7,8,6,5}
+
+# Functions
+query ?
+SELECT array_position(ARRAY[1,2,3,2], 2), array_position(ARRAY[1,2,3,2], 2, 3), array_position('{1,null}'::int[], null), array_positions(ARRAY[1,2,1], 1), array_position('{a}', 'b')
+----
+2 4 2 {1,3} NULL
+
+query ?
+SELECT array_remove(ARRAY[1,null,2,null], null), array_replace(ARRAY[1,2,1], 1, 5), trim_array(ARRAY[1,2,3], 2), array_ndims(ARRAY[1]), array_ndims('{}'::int[])
+----
+{1,2} {5,2,5} {1} 1 NULL
+
+query error (2202E)
+SELECT trim_array(ARRAY[1], 2)
+
+query error (22004)
+SELECT array_position(ARRAY[1], 1, null)
+
+query ?
+SELECT (ARRAY[1,2,3,4])[2:3], (ARRAY[1,2,3,4])[:2], (ARRAY[1,2,3,4])[3:], (ARRAY[1,2,3,4])[-5:1], (ARRAY[1,2,3,4])[3:2], (ARRAY[1,2,3,4])[null:2]
+----
+{2,3} {1,2} {3,4} {1} {} NULL
+
+query ?
+SELECT ARRAY[1] || 5000000000, pg_typeof(array_append(ARRAY[1], 1.5)), array_cat(ARRAY[1], '{2}')
+----
+{1,5000000000} numeric[] {1,2}
+
+query ?
+SELECT ARRAY['abcdef', 'x']::varchar(2)[], '{1.55}'::numeric(3,1)[], pg_typeof(ARRAY[1]::numeric(3,1)[])
+----
+{ab,x} {1.6} numeric[]
+
+# Changes of the table
+statement ok
+ALTER TABLE lists ADD COLUMN b bigint[] DEFAULT '{1,2}', ALTER COLUMN t TYPE text[]
+
+query ?
+SELECT id, b, t FROM lists WHERE id = 1
+----
+1 {1,2} {new}
+
+query ?
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'lists' AND table_schema = current_schema() ORDER BY ordinal_position
+----
+id integer int4
+a ARRAY _int4
+t ARRAY _text
+n ARRAY _numeric
+at ARRAY _timestamp
+j ARRAY _jsonb
+b ARRAY _int8
+
+query ?
+SELECT attname, format_type(atttypid, atttypmod), attndims FROM pg_attribute WHERE attrelid = 'lists'::regclass AND attnum > 0 ORDER BY attnum
+----
+id integer 0
+a integer[] 1
+t text[] 1
+n numeric(6,2)[] 1
+at "timestamp(0) without time zone[]" 1
+j jsonb[] 1
+b bigint[] 1
+
+query ?
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'lists'::regclass AND adnum = 7
+----
+'{1,2}'::bigint[]
+
+# Items of jsonb
+statement ok
+CREATE TABLE docs (id integer PRIMARY KEY, d jsonb)
+
+statement ok
+INSERT INTO docs VALUES (1, '{"a": 1, "b": [1, 2]}'), (2, null), (3, '[]'), (4, '5')
+
+query ?
+SELECT id, d['a'], d['b'][1], d['b']['0'], d[0], d['x']['y'] FROM docs ORDER BY id
+----
+1 1 2 1 NULL NULL
+2 NULL NULL NULL NULL NULL
+3 NULL NULL NULL NULL NULL
+4 NULL NULL NULL NULL NULL
+
+query ?
+WITH changed AS (UPDATE docs SET d['x']['y'][1] = '"z"', d['b'][3] = d['a'] WHERE id < 3 RETURNING id, d) SELECT * FROM changed ORDER BY id
+----
+1 "{\"a\": 1, \"b\": [1, 2, null, 1], \"x\": {\"y\": [null, \"z\"]}}"
+2 "{\"b\": [null, null, null, null], \"x\": {\"y\": [null, \"z\"]}}"
+
+query ?
+UPDATE docs SET d[1] = null WHERE id = 3 RETURNING d
+----
+"[null, null]"
+
+statement error (22023)
+UPDATE docs SET d['a'] = '1' WHERE id = 4
+
+statement error (22023)
+UPDATE docs SET d['b'][-9] = '1' WHERE id = 1
+
+statement error (22P02)
+UPDATE docs SET d['a'] = '1' WHERE id = 3
+
+statement error (42804)
+UPDATE docs SET d['a'] = 1
+
+statement error (22004)
+UPDATE docs SET d[null] = '1' WHERE id = 1
+
+query error (42804)
+SELECT d[1.5] FROM docs
+
+statement ok
+UPDATE docs SET d = '{}' WHERE id = 1
+
+query ?
+UPDATE docs SET d['x'][' 1'] = '9', d['y']['1 '] = '9' WHERE id = 1 RETURNING d
+----
+"{\"x\": [null, 9], \"y\": {\"1 \": 9}}"
+
+statement error (22P02)
+UPDATE docs SET d['x']['1 '] = '9' WHERE id = 1
+
+# `set` can also be a name.
+query ??
+SELECT 1 AS set, ARRAY[2] = ARRAY[2]
+----
+1 t

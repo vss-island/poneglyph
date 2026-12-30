@@ -24,6 +24,7 @@ use super::plan::{
 };
 use super::system::{CatalogFunction, Known, type_named};
 use super::value::{Named, Type, Value};
+use super::view::name_of_gone;
 
 mod window;
 
@@ -40,7 +41,7 @@ pub(crate) struct Typed {
 }
 
 impl Typed {
-    fn new(expr: Expr, ty: Type) -> Self {
+    pub(super) fn new(expr: Expr, ty: Type) -> Self {
         Self { expr, ty: Some(ty) }
     }
 
@@ -787,7 +788,11 @@ impl<'a> Binder<'a> {
                         self.cast(e, element)
                     });
                     let items = items.collect::<Result<_, _>>()?;
-                    return Ok(Typed::new(Expr::Array(items), ty));
+                    let mut e = Expr::Array(items);
+                    if limit != Limit::None {
+                        e = Expr::Call(Function::Fit(limit), vec![e]);
+                    }
+                    return Ok(Typed::new(e, ty));
                 }
                 let e = self.bind(expr)?;
                 let mut e = self.cast(e, ty)?;
@@ -900,11 +905,10 @@ impl<'a> Binder<'a> {
             } => self.bind_quantified(left, compare_op, right, true),
             ast::Expr::CompoundFieldAccess { root, access_chain } => {
                 let unsupported = || SqlError::unsupported(format!("the expression {ast}"));
-                let Some((ast::AccessExpr::Subscript(ast::Subscript::Index { index }), names)) =
-                    access_chain.split_last()
-                else {
-                    return Err(unsupported());
-                };
+                let is_item =
+                    |part: &ast::AccessExpr| matches!(part, ast::AccessExpr::Subscript(_));
+                let first = access_chain.iter().position(is_item);
+                let (names, items) = access_chain.split_at(first.ok_or_else(unsupported)?);
                 let array = if names.is_empty() {
                     self.bind(root)?
                 } else {
@@ -912,15 +916,44 @@ impl<'a> Binder<'a> {
                     self.bind(&ast::Expr::CompoundIdentifier(name))?
                 };
                 if array.ty == Some(Type::Jsonb) {
-                    let index = self.bind(index)?;
-                    return self.bind_operator("->", array, index);
+                    let (path, _) = self.bind_json_path(items)?;
+                    let path = Typed::new(Expr::Array(path), Type::TEXTS);
+                    return self.bind_operator("#>", array, path);
                 }
+                let [ast::AccessExpr::Subscript(subscript)] = items else {
+                    return Err(match array.ty.and_then(Type::element) {
+                        Some(_) => unsupported(),
+                        None => no_subscripts(array.ty),
+                    });
+                };
+                let index = match subscript {
+                    ast::Subscript::Index { index } => index,
+                    ast::Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride: None,
+                    } if matches!(array.ty, Some(Type::Array(_))) => {
+                        let mut args = vec![array.expr];
+                        let ends = [(lower_bound, 1), (upper_bound, i32::MAX.into())];
+                        for (bound, end) in ends {
+                            args.push(match bound {
+                                None => Expr::Const(Value::Int(end)),
+                                Some(e) => {
+                                    let e = self.bind(e)?;
+                                    self.convert(e, Type::Int4, true)?
+                                }
+                            });
+                        }
+                        let ty = array.ty.expect("it is an array");
+                        return Ok(Typed::new(Expr::Call(Function::Slice, args), ty));
+                    }
+                    ast::Subscript::Slice { .. } if array.ty.and_then(Type::element).is_some() => {
+                        return Err(unsupported());
+                    }
+                    ast::Subscript::Slice { .. } => return Err(no_subscripts(array.ty)),
+                };
                 let Some(element) = array.ty.and_then(Type::element) else {
-                    let ty = type_name(array.ty);
-                    let message = format!(
-                        "cannot subscript type {ty} because it does not support subscripting"
-                    );
-                    return Err(SqlError::new(code::TYPE_MISMATCH, message));
+                    return Err(no_subscripts(array.ty));
                 };
                 let index = self.bind(index)?;
                 let mut index = self.convert(index, Type::Int4, true)?;
@@ -1294,6 +1327,10 @@ impl<'a> Binder<'a> {
             let message = format!("column \"{name}\" does not exist");
             return Err(SqlError::new(code::NO_COLUMN, message));
         };
+        if let Some(gone) = name_of_gone(&table.table.columns()[index].name) {
+            let message = format!("a view uses the column \"{gone}\"");
+            return Err(SqlError::new(code::NO_COLUMN, message));
+        }
         if let Some(grouping) = &mut self.grouping {
             let column = Expr::Column(table.first + index);
             if let Relation::Table(of) = &table.table
@@ -1421,12 +1458,33 @@ impl<'a> Binder<'a> {
             BinaryOperator::BitwiseAnd => ArithOp::BitAnd,
             BinaryOperator::BitwiseOr => ArithOp::BitOr,
             BinaryOperator::PGBitwiseXor => ArithOp::BitXor,
-            BinaryOperator::Arrow
+            BinaryOperator::PGExp => {
+                let args = [self.bind(left)?, self.bind(right)?];
+                let power = self.bind_pure("power", &args)?;
+                return power.ok_or_else(|| no_operator(&name, args[0].ty, args[1].ty));
+            }
+            BinaryOperator::AtArrow | BinaryOperator::ArrowAt | BinaryOperator::PGOverlap => {
+                let (a, b) = (self.bind(left)?, self.bind(right)?);
+                let ty = a.ty.or(b.ty);
+                let is_array = ty.is_some_and(|ty| ty.element().is_some());
+                if !is_array || [a.ty, b.ty].iter().flatten().any(|own| Some(*own) != ty) {
+                    return self.bind_operator(&name, a, b);
+                }
+                let (list, _) = self.unify(vec![a, b], &name)?;
+                let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
+                let (function, args) = match op {
+                    BinaryOperator::AtArrow => (Function::ArrayContains, vec![a, b]),
+                    BinaryOperator::ArrowAt => (Function::ArrayContains, vec![b, a]),
+                    _ => (Function::ArraysOverlap, vec![a, b]),
+                };
+                return Ok(Typed::new(Expr::Call(function, args), Type::Bool));
+            }
+            BinaryOperator::PGBitwiseShiftLeft
+            | BinaryOperator::PGBitwiseShiftRight
+            | BinaryOperator::Arrow
             | BinaryOperator::LongArrow
             | BinaryOperator::HashArrow
             | BinaryOperator::HashLongArrow
-            | BinaryOperator::AtArrow
-            | BinaryOperator::ArrowAt
             | BinaryOperator::HashMinus
             | BinaryOperator::Question
             | BinaryOperator::QuestionAnd
@@ -1471,23 +1529,135 @@ impl<'a> Binder<'a> {
 
     /// `||` if one side is an array. The other one can be an array or an item.
     fn concat_arrays(&mut self, op: &str, a: &Typed, b: &Typed) -> Result<Option<Typed>, SqlError> {
-        let elements = [a, b].map(|e| e.ty.and_then(Type::element));
-        let Some(element) = elements[0].or(elements[1]) else {
+        let is_array = |e: &Typed| e.ty.is_some_and(|ty| ty.element().is_some());
+        if !is_array(a) && !is_array(b) {
+            return Ok(None);
+        }
+        // Like in Postgres, a literal is the text form of an array.
+        let shapes = [a, b].map(|e| e.ty.is_none() || is_array(e));
+        let array = self.concat([a, b], shapes)?;
+        array.ok_or_else(|| no_operator(op, a.ty, b.ty)).map(Some)
+    }
+
+    /// An array of two parts, each of which is an array or, if its shape is false, an item.
+    fn concat(&mut self, parts: [&Typed; 2], shapes: [bool; 2]) -> Result<Option<Typed>, SqlError> {
+        let parts = parts.map(Typed::clone);
+        let Some((args, element)) = self.of_one_element(&parts, &shapes)? else {
             return Ok(None);
         };
-        let ty = array_of(element)?;
-        let side = |binder: &mut Self, e: &Typed| match e.ty {
-            // Like in Postgres, a literal is the text form of an array.
-            None => binder.convert(e.clone(), ty, false),
-            Some(own) if own == ty => Ok(e.expr.clone()),
-            Some(own) if own == element => Ok(Expr::Array(vec![e.expr.clone()])),
-            Some(_) => Err(no_operator(op, a.ty, b.ty)),
+        let args = args
+            .into_iter()
+            .zip(shapes)
+            .map(|(e, is_array)| match is_array {
+                true => e,
+                false => Expr::Array(vec![e]),
+            });
+        let call = Expr::Call(Function::ArrayConcat, args.collect());
+        Ok(Some(Typed::new(call, array_of(element)?)))
+    }
+
+    /// The subscripts of a jsonb as texts, and whether the first one is a number.
+    fn bind_json_path(&mut self, items: &[ast::AccessExpr]) -> Result<(Vec<Expr>, bool), SqlError> {
+        let mut path = Vec::new();
+        let mut begins_with_number = false;
+        for item in items {
+            let ast::AccessExpr::Subscript(ast::Subscript::Index { index }) = item else {
+                let message = "jsonb subscript does not support slices";
+                return Err(SqlError::new(code::UNSUPPORTED, message));
+            };
+            let index = self.bind(index)?;
+            let is_number = matches!(index.ty, Some(Type::Int2 | Type::Int4));
+            if !is_number && index.ty.is_some_and(|ty| ty != Type::Text) {
+                let ty = type_name(index.ty);
+                let message = format!("subscript type {ty} is not supported");
+                return Err(SqlError::new(code::TYPE_MISMATCH, message)
+                    .hint("jsonb subscript must be coercible to either integer or text."));
+            }
+            begins_with_number |= path.is_empty() && is_number;
+            path.push(self.convert(index, Type::Text, true)?);
+        }
+        Ok((path, begins_with_number))
+    }
+
+    /// What becomes of an array or a jsonb if an item gets this value.
+    pub(super) fn bind_put(
+        &mut self,
+        old: Typed,
+        items: &[ast::AccessExpr],
+        value: &ast::Expr,
+    ) -> Result<Expr, SqlError> {
+        let ty = old.ty.expect("it is a column");
+        let value = self.bind(value)?;
+        if ty == Type::Jsonb {
+            let (mut path, begins_with_number) = self.bind_json_path(items)?;
+            let mut args = vec![old.expr, self.convert(value, Type::Jsonb, true)?];
+            args.append(&mut path);
+            return Ok(Expr::Call(Function::PutJson(begins_with_number), args));
+        }
+        let Some(element) = ty.element() else {
+            return Err(no_subscripts(old.ty));
         };
-        let args = vec![side(self, a)?, side(self, b)?];
-        Ok(Some(Typed::new(
-            Expr::Call(Function::ArrayConcat, args),
-            ty,
-        )))
+        let [ast::AccessExpr::Subscript(subscript)] = items else {
+            let what = "an array with more than one dimension";
+            return Err(SqlError::unsupported(what));
+        };
+        let bound = |binder: &mut Self, e: &ast::Expr| {
+            let e = binder.bind(e)?;
+            binder.convert(e, Type::Int4, true)
+        };
+        Ok(match subscript {
+            ast::Subscript::Index { index } => {
+                let index = bound(self, index)?;
+                let value = self.convert(value, element, true)?;
+                Expr::Call(Function::PutItem, vec![old.expr, index, value])
+            }
+            ast::Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride: None,
+            } => {
+                let mut args = vec![old.expr];
+                for end in [lower_bound, upper_bound] {
+                    args.push(match end {
+                        Some(e) => bound(self, e)?,
+                        None => Expr::Const(Value::Null),
+                    });
+                }
+                args.push(self.convert(value, ty, true)?);
+                let has = [lower_bound, upper_bound].map(Option::is_some);
+                Expr::Call(Function::PutSlice(has[0], has[1]), args)
+            }
+            ast::Subscript::Slice { .. } => {
+                return Err(SqlError::unsupported("a slice with steps"));
+            }
+        })
+    }
+
+    /// Gives arrays, and items if their shape is false, the element type that fits all of them. `None` if there is no
+    /// such type.
+    fn of_one_element(
+        &mut self,
+        args: &[Typed],
+        shapes: &[bool],
+    ) -> Result<Option<(Vec<Expr>, Type)>, SqlError> {
+        let mut elements = Vec::new();
+        for (arg, is_array) in args.iter().zip(shapes) {
+            elements.push(match (arg.ty, is_array) {
+                (Some(ty), true) => match ty.element() {
+                    Some(element) => Some(element),
+                    None => return Ok(None),
+                },
+                (ty, _) => ty,
+            });
+        }
+        let Ok(element) = Self::common_type(elements, "ARRAY") else {
+            return Ok(None);
+        };
+        let array = array_of(element)?;
+        let args = args.iter().zip(shapes).map(|(arg, is_array)| {
+            self.convert(arg.clone(), if *is_array { array } else { element }, false)
+        });
+        Ok(Some((args.collect::<Result<_, _>>()?, element)))
     }
 
     fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
@@ -1527,7 +1697,7 @@ impl<'a> Binder<'a> {
         ))
     }
 
-    /// One of the [`OPERATORS`], which are for moments, lengths of time and JSON.
+    /// One of the [`OPERATORS`], which are for bits, moments, lengths of time and JSON.
     fn bind_operator(&mut self, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
         let types = [a.ty, b.ty];
         let known = a.ty.or(b.ty);
@@ -2030,37 +2200,37 @@ impl<'a> Binder<'a> {
                 let types = &[Type::Text, Type::Text][..args.len() - 1];
                 (Function::ArrayToText, types, Type::Text)
             }
+            ("trim_array", 2) => {
+                let ty = args[0].ty.unwrap_or(Type::TEXTS);
+                (Function::TrimArray, &[Type::Int4][..], ty)
+            }
+            ("array_ndims", 1) => (Function::ArrayDimensions, &[][..], Type::Int4),
             ("array_append" | "array_prepend" | "array_cat", 2) => {
-                let (array, item) = match name {
-                    "array_prepend" => (&args[1], &args[0]),
-                    _ => (&args[0], &args[1]),
-                };
-                let of_item = match name {
-                    "array_cat" => item.ty.and_then(Type::element),
-                    _ => item.ty,
-                };
-                let element = match array.ty {
-                    Some(ty) => ty.element(),
-                    None => of_item,
-                };
-                let Some(element) = element else {
+                let shapes = [name != "array_prepend", name != "array_append"];
+                return self.concat([&args[0], &args[1]], shapes);
+            }
+            ("array_position", 2 | 3)
+            | ("array_positions" | "array_remove", 2)
+            | ("array_replace", 3) => {
+                let is_position = name == "array_position";
+                let (args, start) = args.split_at(if is_position { 2 } else { args.len() });
+                let found = self.of_one_element(args, &[true, false, false])?;
+                let Some((mut converted, element)) = found else {
                     return Ok(None);
                 };
-                let ty = array_of(element)?;
-                let wanted = if name == "array_cat" { ty } else { element };
-                if item.ty.is_some_and(|ty| ty != wanted) {
-                    return Ok(None);
+                for start in start {
+                    if start.ty.is_some_and(|ty| !converts(ty, Type::Int4, false)) {
+                        return Ok(None);
+                    }
+                    converted.push(self.convert(start.clone(), Type::Int4, false)?);
                 }
-                let mut more = self.convert(item.clone(), wanted, false)?;
-                if name != "array_cat" {
-                    more = Expr::Array(vec![more]);
-                }
-                let mut args = vec![self.convert(array.clone(), ty, false)?, more];
-                if name == "array_prepend" {
-                    args.reverse();
-                }
-                let call = Expr::Call(Function::ArrayConcat, args);
-                return Ok(Some(Typed::new(call, ty)));
+                let (function, result) = match name {
+                    "array_position" => (Function::ArrayPosition, Type::Int4),
+                    "array_positions" => (Function::ArrayPositions, array_of(Type::Int4)?),
+                    "array_remove" => (Function::ArrayRemove, array_of(element)?),
+                    _ => (Function::ArrayReplace, array_of(element)?),
+                };
+                return Ok(Some(Typed::new(Expr::Call(function, converted), result)));
             }
             _ => return Ok(None),
         };
@@ -2121,6 +2291,14 @@ impl<'a> Binder<'a> {
                 let types = &[OID, Type::Bool][..args.len()];
                 (Call::Of(F::ConstraintDefinition), types, TEXT)
             }
+            ("pg_get_viewdef", 1 | 2) => {
+                // In Postgres, a text is the name of the view.
+                let types = match args[0].ty {
+                    None | Some(Type::Text) => &[RELATION, Type::Bool][..args.len()],
+                    Some(_) => &[OID, Type::Bool][..args.len()],
+                };
+                (Call::Of(F::ViewDefinition), types, TEXT)
+            }
             ("format_type", 2) => (Call::Of(F::FormatType), &[OID, Type::Int4][..], TEXT),
             ("pg_get_userbyid", 1) => (Call::Of(F::RoleName), &[OID][..], TEXT),
             ("pg_encoding_to_char", 1) => (Call::Of(F::EncodingName), &[Type::Int4][..], TEXT),
@@ -2144,7 +2322,7 @@ impl<'a> Binder<'a> {
                 1,
             ) => (nothing(), &[RELATION][..], Type::Int8),
             // There are no triggers, views and so on.
-            ("pg_get_triggerdef" | "pg_get_viewdef" | "pg_get_ruledef", 1 | 2) => {
+            ("pg_get_triggerdef" | "pg_get_ruledef", 1 | 2) => {
                 (nothing(), &[OID, Type::Bool][..args.len()], TEXT)
             }
             (
@@ -2945,6 +3123,9 @@ fn as_json(json: Expr, function: &str) -> Typed {
 
 /// Whether a value becomes one of another type without a cast. `assign` is for storing it in a column.
 fn converts(from: Type, to: Type, assign: bool) -> bool {
+    if let (Type::Array(from), Type::Array(to)) = (from, to) {
+        return converts(from.ty(), to.ty(), assign);
+    }
     let rank = |ty| match ty {
         Type::Int2 => Some(0),
         Type::Int4 => Some(1),
@@ -2968,6 +3149,12 @@ fn converts(from: Type, to: Type, assign: bool) -> bool {
         _ if from.is_oid() && matches!(to, Type::Int4 | Type::Int8) => assign,
         _ => assign && to == Type::Text,
     }
+}
+
+fn no_subscripts(ty: Option<Type>) -> SqlError {
+    let ty = type_name(ty);
+    let message = format!("cannot subscript type {ty} because it does not support subscripting");
+    SqlError::new(code::TYPE_MISMATCH, message)
 }
 
 /// The one of two dates or times that the other one becomes when they are compared.
@@ -3073,8 +3260,8 @@ fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
 pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
     let (known, limit) = column_type(ty)?;
     let refusal = || SqlError::unsupported(format!("a column of type {ty}"));
-    if known.element().is_some() {
-        return Err(refusal().hint("Put the items in the rows of another table."));
+    if let Type::Vector(_) = known {
+        return Err(refusal().hint("It is only for system tables. Use an array."));
     }
     let of_system = ["name", "char"].map(String::from).map(Some);
     if let DataType::Custom(name, _) = ty
@@ -3082,7 +3269,7 @@ pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
     {
         return Err(refusal().hint("Use text."));
     }
-    if known.is_oid() {
+    if known.element().unwrap_or(known).is_oid() {
         return Err(refusal().hint("It is only for system tables. Use bigint."));
     }
     Ok((known, limit))
@@ -3155,12 +3342,14 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             fields: None,
             precision,
         } => (Type::Interval, Limit::of_seconds(*precision)),
-        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) => {
+        // `integer[]` and `integer ARRAY`
+        DataType::Array(
+            ast::ArrayElemTypeDef::SquareBracket(element, _)
+            | ast::ArrayElemTypeDef::Qualified(element, _),
+        ) => {
+            // The limit is for each item.
             let (element, limit) = column_type(element)?;
-            if limit != Limit::None {
-                return Err(SqlError::unsupported(format!("type {ty}")));
-            }
-            (array_of(element)?, Limit::None)
+            (array_of(element)?, limit)
         }
         DataType::Regclass => (Type::Named(Named::Relation), Limit::None),
         // `pg_catalog.int4`, `oid` and the like.

@@ -180,7 +180,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     })
 }
 
-/// Refuses JSON in a key or an index.
+/// Refuses JSON and arrays in a key or an index.
 pub(super) fn check_key_type(ty: Type) -> Result<(), SqlError> {
     match ty {
         Type::Json => {
@@ -190,6 +190,8 @@ pub(super) fn check_key_type(ty: Type) -> Result<(), SqlError> {
         }
         Type::Jsonb => Err(SqlError::unsupported("a key or an index with a jsonb")
             .hint("Put what you look for in a column of its own.")),
+        Type::Array(_) => Err(SqlError::unsupported("a key or an index with an array")
+            .hint("Put the items in the rows of another table.")),
         _ => Ok(()),
     }
 }

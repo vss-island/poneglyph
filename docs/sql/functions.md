@@ -4,8 +4,8 @@
 
 | Name | Result |
 | --- | --- |
-| `+`, `-`, `*`, `/`, `%` | Arithmetic. An overflow is an error |
-| `&`, `\|`, `#`, `~` | And, or, exclusive or, and not, for the bits of whole numbers |
+| `+`, `-`, `*`, `/`, `%`, `^` | Arithmetic, with `^` for powers. An overflow is an error |
+| `&`, `\|`, `#`, `~`, `<<`, `>>` | And, or, exclusive or, not, and moves to the left and right, for the bits of whole numbers |
 | `=`, `<>`, `<`, `<=`, `>`, `>=` | Comparison |
 | `IS NULL`, `IS TRUE`, `IS DISTINCT FROM` | Comparison that never gives a null |
 | `BETWEEN`, `IN`, `NOT IN` | A range, or a list or subquery |
@@ -15,6 +15,7 @@
 | `LIKE`, `ILIKE`, also with `ESCAPE` | Patterns with `%` and `_`. `ILIKE` ignores case |
 | `~`, `~*`, `!~`, `!~*` | [Regular expressions](#regular-expressions). Those with `*` ignore case |
 | `to_char(x, 'FM999,990.00')`, `to_char(t, 'YYYY-MM-DD HH24:MI')` | A number or a time [written as a pattern says](#to_char) |
+| `to_number('1,250.00', '999,999.99')`, `to_date('30.12.2026', 'DD.MM.YYYY')`, `to_timestamp(s, 'YYYY-MM-DD HH24:MI')` | A number or a time [read by a pattern](#to_char) |
 | `regexp_replace(s, 'a(.)', 'b\1', 'g')` | The text with something else in place of the first match, or of all with `g` |
 | `regexp_match(s, '(a)(b)')`, `substring(s FROM 'a.')` | What the parts in parentheses are in the first match, and the first of these |
 | `regexp_split_to_array(s, ',\s*')` | What is between the matches |
@@ -25,8 +26,8 @@
 | `round(n)`, `round(n, 2)`, `trunc(n)`, `trunc(n, 2)` | The number with fewer decimal places. [Halves](#rounding) are rounded away from zero for `numeric`, and to the even number for `double precision` |
 | `ceil(n)`, `floor(n)` | The next whole number above or below |
 | `mod(a, b)` | The rest of a division, like `a % b` |
-| `power(a, b)`, `sqrt(n)` | For `numeric`, only a power that is a whole number |
-| `exp(n)`, `ln(n)`, `log(n)`, `pi()`, `random()` | Only as `double precision` |
+| `power(a, b)`, `sqrt(n)`, `exp(n)`, `ln(n)`, `log(n)`, `log(base, n)` | For `numeric`, with at least 16 digits that matter |
+| `pi()`, `random()` | As `double precision` |
 | `lower(text)`, `upper(text)`, `initcap(text)` | Text in lower or upper case, or with a capital letter for each word |
 | `length(text)`, `char_length(text)` | The number of characters |
 | `concat(a, b, …)`, `concat_ws(', ', a, b, …)` | Values of any types as one text, without nulls. `concat_ws` puts the first text between them |
@@ -60,10 +61,15 @@
 | `quote_ident(name)` | The name as it has to be written in SQL |
 | `ARRAY[…]`, `ARRAY(SELECT …)`, `list[1]` | Make an array, and get an element, counted from 1 |
 | `cardinality(list)`, `array_length(list, 1)` | The number of elements |
+| `list[2:3]`, `trim_array(list, n)` | The elements from one position to another one, or all but the last `n` |
+| `array_append(list, x)`, `array_prepend(x, list)`, `array_cat(a, b)` | With one more at the end or the beginning, or both one after the other |
+| `array_remove(list, x)`, `array_replace(list, x, y)` | Without an element, or with another one in its place, wherever it is |
+| `array_position(list, x)`, `array_positions(list, x)` | Where an element is first, or all places |
 | `array_lower(list, 1)`, `array_upper(list, 1)` | The first and last position |
 | `array_to_string(list, ', ')` | The elements as one text |
 | `->`, `->>`, `#>`, `#>>` | [A part of JSON](types.md#json) by its name, place or path, as JSON or as text |
-| `@>`, `<@` | Whether a `jsonb` contains another one, or is in it |
+| `@>`, `<@` | Whether an array or a `jsonb` contains another one, or is in it |
+| `a && b` | Whether two arrays have an element in common |
 | `?`, `?\|`, `?&` | Whether a `jsonb` has a name, or any or all of several |
 | `a \|\| b`, `d - 'name'`, `d #- '{a,b}'` | Two `jsonb` as one, or one without a part |
 | `jsonb_set(d, '{a,b}', new)`, `jsonb_insert(d, '{a,0}', new)` | A `jsonb` with a new value at a path |
@@ -194,14 +200,22 @@ columns, but not each other or window functions.
 
 ## to_char
 
+`to_char` writes numbers and times by a pattern, and `to_number`, `to_date` and `to_timestamp` read them.
+
 Patterns are those of Postgres, for all types of numbers and times. The most common parts for times are `YYYY`, `MM`, `DD`, `HH24`, `MI`, `SS`,
 `MS`, `Month`, `Mon`, `Day` and `Dy`, and for numbers `9`, `0`, `,`, `.` and `S`. `FM` leaves out spaces that only fill a place. Names and signs are
-always English. `to_date`, `to_number` and `to_timestamp` with a pattern don't exist yet.
+always English.
 
 ```sql
 SELECT to_char(1234.5, 'FM999,990.00'); -- 1,234.50
 SELECT to_char(TIMESTAMP '2026-12-30 17:05:00', 'FMDay, DD Mon YYYY HH24:MI'); -- Wednesday, 30 Dec 2026 17:05
+SELECT to_date('30.12.2026', 'DD.MM.YYYY'); -- 2026-12-30
+SELECT to_number('1,250.00-', '9G999D99S'); -- -1250.00
 ```
+
+Reading isn't strict, as in Postgres. What follows the last part of the pattern is ignored, separators can differ, and the point and the comma
+always have their English meaning, so that `to_number('1.250,00', '9G999D99')` is 1.25. For text that somebody typed, a cast such as
+`amount::numeric` or `day::date` refuses more mistakes.
 
 ## Regular expressions
 
