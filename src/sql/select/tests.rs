@@ -1079,3 +1079,45 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     connection.run("DROP TABLE t").unwrap();
     assert!(by_key::look(&db, &old, &params, &now, &own).is_none());
 }
+
+/// What comes after the last shard has answered can take long too, even without another row to read.
+#[test]
+fn putting_the_result_together_can_be_ended() {
+    for sql in [
+        "SELECT day FROM sales ORDER BY day",
+        "SELECT day, count(*) FROM sales GROUP BY day",
+    ] {
+        let select = select(sql, &shop());
+        block_on(interrupt::to_the_end(async {
+            assert!(merge(&select, Vec::new(), None).is_ok());
+        }));
+        let canceled = Interrupt::new(None, Some(interrupt::Reason::Canceled));
+        block_on(interrupt::with(canceled, async {
+            let error = merge(&select, Vec::new(), None).unwrap_err();
+            assert_eq!(error.code, code::CANCELED, "{sql}");
+        }));
+    }
+}
+
+#[test]
+fn putting_many_groups_together_can_be_ended() {
+    // The condition fails for each group, but it is only looked at when all groups are there.
+    let sql = "SELECT id FROM items GROUP BY id HAVING 1 / (count(*) - 1) = 1";
+    let select = select(sql, &shop());
+    let part = |groups| {
+        let mut part = Part::new(&select, None, None);
+        for n in 0..groups {
+            part.add(&|_| Value::Int(n)).unwrap();
+        }
+        part.finish()
+    };
+    let code_of = |part| merge(&select, vec![part], None).unwrap_err().code;
+    // The second number ends it at the first group whose condition would be looked at.
+    for groups in [100, 63] {
+        let (one, other) = (part(groups), part(groups));
+        assert_eq!(code_of(one), code::DIVISION_BY_ZERO);
+        let canceled = Interrupt::new(None, Some(interrupt::Reason::Canceled));
+        let ended = block_on(interrupt::with(canceled, async { code_of(other) }));
+        assert_eq!(ended, code::CANCELED, "{groups}");
+    }
+}
