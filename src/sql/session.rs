@@ -508,12 +508,16 @@ impl Session {
         // The client gets all results together after the commit, so what they say only has to be right then.
         self.can_guess = can_repeat && statements.len() > 1 && self.transaction.is_none();
         self.has_guessed = false;
+        let last_numbers = self.can_guess.then(|| self.numbers.last());
         let result = self.run_each(statements, outcomes).await;
         self.can_guess = false;
         match result {
             Err(e) if self.has_guessed && may_be_wrong_guess(&e) => {
                 self.transaction = None;
                 outcomes.clear();
+                if let Some(last_numbers) = last_numbers {
+                    self.numbers.set_last(last_numbers);
+                }
                 self.run_each(statements, outcomes).await
             }
             result => result,

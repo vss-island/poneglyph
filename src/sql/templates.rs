@@ -225,15 +225,29 @@ impl Script {
 }
 
 /// Whether these only write, so that nothing has happened if they fail, and all of them can run again. None of them reads
-/// what one before it has written.
+/// what one before it has written. `setval` counts at once, also if the transaction fails.
 pub(super) fn can_repeat(statements: &[Sql]) -> bool {
-    statements.iter().all(|statement| match statement {
+    let sets_number = |e: &Ast| match e {
+        Ast::Function(function) => {
+            let name = function.name.0.last().and_then(|part| part.as_ident());
+            name.is_none_or(|name| name.value.eq_ignore_ascii_case("setval"))
+        }
+        _ => false,
+    };
+    let is_repeatable = |statement: &Sql| match statement {
         Sql::Insert(insert) => {
             let source = insert.source.as_ref();
             source.is_some_and(|source| matches!(&*source.body, SetExpr::Values(_)))
         }
         Sql::Update(_) => true,
         _ => false,
+    };
+    statements.iter().all(|statement| {
+        let found = ast::visit_expressions(statement, |e| match sets_number(e) {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        });
+        is_repeatable(statement) && found.is_continue()
     })
 }
 
@@ -568,6 +582,7 @@ mod tests {
             "CREATE TABLE t (a int); UPDATE t SET a = 1",
             "INSERT INTO t SELECT 1",
             "DELETE FROM t",
+            "INSERT INTO t VALUES (1 + pg_catalog.setval('s', 5)); UPDATE t SET a = 1",
         ] {
             assert!(!check(sql), "{sql}");
         }

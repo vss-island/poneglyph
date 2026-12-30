@@ -1860,3 +1860,18 @@ fn a_known_script_notices_a_table_that_was_altered_meanwhile() {
     };
     assert_eq!(line(&rows[0]), "1 10 7");
 }
+
+/// What the first attempt took from a sequence must not be the last number that the second one sees.
+#[test]
+fn a_script_that_runs_again_starts_with_the_same_last_number() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE s (id serial PRIMARY KEY, n int)");
+    client.ok("INSERT INTO s (n) VALUES (1)");
+    let sql = "INSERT INTO t VALUES (4, lastval()), (5, currval('s_id_seq')); \
+               INSERT INTO s (n) VALUES (2); UPDATE t SET n = 0 WHERE id = 9";
+    let expected = ["INSERT 0 2", "INSERT 0 1", "UPDATE 0"].map(String::from);
+    assert_eq!(answers(&mut client, sql), Ok(expected.into()));
+    assert!(client.session.has_guessed);
+    assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 1, 5 1");
+    assert_eq!(client.ok("SELECT lastval() = max(id) FROM s"), "t");
+}
