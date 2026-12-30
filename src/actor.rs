@@ -768,7 +768,7 @@ pub(crate) enum CantLook {
 /// most reads.
 ///
 /// A client whose thread has nothing else to do can also make a small change itself while the actor sleeps, see
-/// [`Glass::commit`].
+/// [`Glass::handle_here`].
 struct Shared<S> {
     inside: RwLock<Inside<S>>,
     /// Not while the actor waits for messages. Once it has stopped, it stays awake.
@@ -1249,6 +1249,7 @@ fn handle_mail<S: Storage>(
                 shard.remind(now())?;
                 Ok(shard.confirm())
             })?);
+            shard.change(Shard::maintain)?;
         }
         let first = match inbox.try_recv() {
             Ok(mail) => mail,
@@ -1513,6 +1514,30 @@ mod tests {
                 places.commit(ShardId(shard), again, ReplyTo::Client(channel), true);
                 assert_eq!(reply.blocking_recv().unwrap().unwrap().duplicates.len(), 1);
             }
+        }
+    }
+
+    /// Otherwise a crash much later would leave the row held, and nobody could change it if the other shard is lost.
+    #[test]
+    fn a_shard_with_nothing_else_to_do_writes_what_another_has_decided() {
+        let start = || {
+            let switches = [(); 2].map(|_| std::sync::Arc::default());
+            let count = ShardCount::new(2).unwrap();
+            let system = ActorSystem::start(failing_shards(&switches), count, Vec::new()).unwrap();
+            let (channel, reply) = oneshot::channel();
+            let transaction = all_of([insert(0, 1, 1), insert(1, 1, 1)]);
+            let reply_to = ReplyTo::Client(channel);
+            (system.places()).commit(ShardId(0), transaction, reply_to, true);
+            assert!(reply.blocking_recv().unwrap().is_ok());
+            system
+        };
+        // One that stops writes everything.
+        let end = start().stop(ShardId(1)).unwrap().offset;
+        let system = start();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while system.places().log_end(ShardId(1)) != Some(end) {
+            assert!(Instant::now() < deadline, "it never wrote the decision");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

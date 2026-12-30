@@ -22,7 +22,8 @@
 //!
 //! So a client waits for two disk syncs in a row, one in step 2 and one in step 3.
 //!
-//! What step 4 logs isn't synced on its own, but with the next batch that has something else to write. The coordinator never
+//! What step 4 logs isn't synced on its own, but with the next batch that has something else to write, or at the next
+//! [`Shard::remind`], so that a shard that is good doesn't depend on another one's disk for long. The coordinator never
 //! forgets a decision, so if a crash comes first, the participant still has its hold and asks again. Others can see the part
 //! before it is in this log, because the decision is on disk already.
 //!
@@ -408,7 +409,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// nothing else can be done with the shard, except that [`Self::settled`] still gives what was there before.
     ///
     /// If all that the batch writes is what other shards have decided, that stays here until something else has to be
-    /// written. Should a crash come first, the shard still has the holds, and asks for the decisions again.
+    /// written, or until [`Self::remind`]. Should a crash come first, the shard still has the holds, and asks for the decisions again.
     pub fn handle_unwritten(
         &mut self,
         inputs: impl IntoIterator<Item = Input<T>>,
@@ -581,7 +582,8 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Sends messages again that may have been lost. Call this now and then while
     /// [`Self::is_waiting`]. It only does something about what was already waiting at the last call.
-    /// It also starts transactions again that have rested for long enough. `now` is the wall clock.
+    /// It also starts transactions again that have rested for long enough, and writes what
+    /// [`Self::handle_unwritten`] has left. `now` is the wall clock.
     ///
     /// That can write records, so this must be followed by [`Self::confirm`], which returns the messages.
     /// After an error the shard must be dropped, as after one of [`Self::handle`].
@@ -639,7 +641,7 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Whether this shard waits for a message from another one, or for [`Self::remind`].
     pub fn is_waiting(&self) -> bool {
-        self.state.has_holds() || !self.resting.is_empty()
+        self.state.has_holds() || !self.resting.is_empty() || !self.unwritten.is_empty()
     }
 
     pub fn id(&self) -> ShardId {
