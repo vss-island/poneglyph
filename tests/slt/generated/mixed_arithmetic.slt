@@ -345,6 +345,234 @@ SELECT CAST('32767' AS smallint) IN (CAST('-1' AS numeric), CAST('32767' AS smal
 ----
 t
 
+query ?
+SELECT CAST('-32768' AS smallint) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-32768' AS smallint) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-32768' AS smallint) < CAST('-Infinity' AS real), CAST('-32768' AS smallint) = CAST('-Infinity' AS real), CAST('-32768' AS smallint) > CAST('-Infinity' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-32768' AS smallint), CAST('-Infinity' AS real))
+----
+-32768
+
+query ?
+SELECT CAST('-32768' AS smallint) IN (CAST('-Infinity' AS real), CAST('-32768' AS smallint))
+----
+t
+
+query ?
+SELECT CAST('-32768' AS smallint) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-32768' AS smallint) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-32768' AS smallint) < CAST('NaN' AS real), CAST('-32768' AS smallint) = CAST('NaN' AS real), CAST('-32768' AS smallint) > CAST('NaN' AS real)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-32768' AS smallint), CAST('NaN' AS real))
+----
+-32768
+
+query ?
+SELECT CAST('-32768' AS smallint) IN (CAST('NaN' AS real), CAST('-32768' AS smallint))
+----
+t
+
+query ?
+SELECT CAST('32767' AS smallint) + CAST('-1.5' AS real)
+----
+32765.5
+
+query ?
+SELECT CAST('32767' AS smallint) - CAST('-1.5' AS real)
+----
+32768.5
+
+query ?
+SELECT CAST('32767' AS smallint) * CAST('-1.5' AS real)
+----
+-49150.5
+
+query ?
+SELECT CAST('32767' AS smallint) / CAST('-1.5' AS real)
+----
+-21844.666666666668
+
+query error (42883)
+SELECT CAST('32767' AS smallint) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('32767' AS smallint) < CAST('-1.5' AS real), CAST('32767' AS smallint) = CAST('-1.5' AS real), CAST('32767' AS smallint) > CAST('-1.5' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('32767' AS smallint), CAST('-1.5' AS real))
+----
+32767
+
+query ?
+SELECT CAST('32767' AS smallint) IN (CAST('-1.5' AS real), CAST('32767' AS smallint))
+----
+t
+
+query ?
+SELECT CAST('-32768' AS smallint) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-32768' AS smallint) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-32768' AS smallint) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-32768' AS smallint) < CAST('-Infinity' AS double precision), CAST('-32768' AS smallint) = CAST('-Infinity' AS double precision), CAST('-32768' AS smallint) > CAST('-Infinity' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-32768' AS smallint), CAST('-Infinity' AS double precision))
+----
+-32768
+
+query ?
+SELECT CAST('-32768' AS smallint) IN (CAST('-Infinity' AS double precision), CAST('-32768' AS smallint))
+----
+t
+
+query ?
+SELECT CAST('-32768' AS smallint) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-32768' AS smallint) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-32768' AS smallint) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-32768' AS smallint) < CAST('NaN' AS double precision), CAST('-32768' AS smallint) = CAST('NaN' AS double precision), CAST('-32768' AS smallint) > CAST('NaN' AS double precision)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-32768' AS smallint), CAST('NaN' AS double precision))
+----
+-32768
+
+query ?
+SELECT CAST('-32768' AS smallint) IN (CAST('NaN' AS double precision), CAST('-32768' AS smallint))
+----
+t
+
+query ?
+SELECT CAST('32767' AS smallint) + CAST('-1.5' AS double precision)
+----
+32765.5
+
+query ?
+SELECT CAST('32767' AS smallint) - CAST('-1.5' AS double precision)
+----
+32768.5
+
+query ?
+SELECT CAST('32767' AS smallint) * CAST('-1.5' AS double precision)
+----
+-49150.5
+
+query ?
+SELECT CAST('32767' AS smallint) / CAST('-1.5' AS double precision)
+----
+-21844.666666666668
+
+query error (42883)
+SELECT CAST('32767' AS smallint) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('32767' AS smallint) < CAST('-1.5' AS double precision), CAST('32767' AS smallint) = CAST('-1.5' AS double precision), CAST('32767' AS smallint) > CAST('-1.5' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('32767' AS smallint), CAST('-1.5' AS double precision))
+----
+32767
+
+query ?
+SELECT CAST('32767' AS smallint) IN (CAST('-1.5' AS double precision), CAST('32767' AS smallint))
+----
+t
+
 query error (22003)
 SELECT CAST('-2147483648' AS integer) + CAST('-32768' AS smallint)
 
@@ -687,6 +915,234 @@ SELECT CAST('2147483647' AS integer) IN (CAST('-1' AS numeric), CAST('2147483647
 ----
 t
 
+query ?
+SELECT CAST('-2147483648' AS integer) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-2147483648' AS integer) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-2147483648' AS integer) < CAST('-Infinity' AS real), CAST('-2147483648' AS integer) = CAST('-Infinity' AS real), CAST('-2147483648' AS integer) > CAST('-Infinity' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-2147483648' AS integer), CAST('-Infinity' AS real))
+----
+-2.1474836e+09
+
+query ?
+SELECT CAST('-2147483648' AS integer) IN (CAST('-Infinity' AS real), CAST('-2147483648' AS integer))
+----
+t
+
+query ?
+SELECT CAST('-2147483648' AS integer) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-2147483648' AS integer) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-2147483648' AS integer) < CAST('NaN' AS real), CAST('-2147483648' AS integer) = CAST('NaN' AS real), CAST('-2147483648' AS integer) > CAST('NaN' AS real)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-2147483648' AS integer), CAST('NaN' AS real))
+----
+-2.1474836e+09
+
+query ?
+SELECT CAST('-2147483648' AS integer) IN (CAST('NaN' AS real), CAST('-2147483648' AS integer))
+----
+t
+
+query ?
+SELECT CAST('2147483647' AS integer) + CAST('-1.5' AS real)
+----
+2147483645.5
+
+query ?
+SELECT CAST('2147483647' AS integer) - CAST('-1.5' AS real)
+----
+2147483648.5
+
+query ?
+SELECT CAST('2147483647' AS integer) * CAST('-1.5' AS real)
+----
+-3221225470.5
+
+query ?
+SELECT CAST('2147483647' AS integer) / CAST('-1.5' AS real)
+----
+-1431655764.6666667
+
+query error (42883)
+SELECT CAST('2147483647' AS integer) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('2147483647' AS integer) < CAST('-1.5' AS real), CAST('2147483647' AS integer) = CAST('-1.5' AS real), CAST('2147483647' AS integer) > CAST('-1.5' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('2147483647' AS integer), CAST('-1.5' AS real))
+----
+2.1474836e+09
+
+query ?
+SELECT CAST('2147483647' AS integer) IN (CAST('-1.5' AS real), CAST('2147483647' AS integer))
+----
+f
+
+query ?
+SELECT CAST('-2147483648' AS integer) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-2147483648' AS integer) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-2147483648' AS integer) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-2147483648' AS integer) < CAST('-Infinity' AS double precision), CAST('-2147483648' AS integer) = CAST('-Infinity' AS double precision), CAST('-2147483648' AS integer) > CAST('-Infinity' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-2147483648' AS integer), CAST('-Infinity' AS double precision))
+----
+-2147483648
+
+query ?
+SELECT CAST('-2147483648' AS integer) IN (CAST('-Infinity' AS double precision), CAST('-2147483648' AS integer))
+----
+t
+
+query ?
+SELECT CAST('-2147483648' AS integer) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-2147483648' AS integer) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-2147483648' AS integer) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-2147483648' AS integer) < CAST('NaN' AS double precision), CAST('-2147483648' AS integer) = CAST('NaN' AS double precision), CAST('-2147483648' AS integer) > CAST('NaN' AS double precision)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-2147483648' AS integer), CAST('NaN' AS double precision))
+----
+-2147483648
+
+query ?
+SELECT CAST('-2147483648' AS integer) IN (CAST('NaN' AS double precision), CAST('-2147483648' AS integer))
+----
+t
+
+query ?
+SELECT CAST('2147483647' AS integer) + CAST('-1.5' AS double precision)
+----
+2147483645.5
+
+query ?
+SELECT CAST('2147483647' AS integer) - CAST('-1.5' AS double precision)
+----
+2147483648.5
+
+query ?
+SELECT CAST('2147483647' AS integer) * CAST('-1.5' AS double precision)
+----
+-3221225470.5
+
+query ?
+SELECT CAST('2147483647' AS integer) / CAST('-1.5' AS double precision)
+----
+-1431655764.6666667
+
+query error (42883)
+SELECT CAST('2147483647' AS integer) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('2147483647' AS integer) < CAST('-1.5' AS double precision), CAST('2147483647' AS integer) = CAST('-1.5' AS double precision), CAST('2147483647' AS integer) > CAST('-1.5' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('2147483647' AS integer), CAST('-1.5' AS double precision))
+----
+2147483647
+
+query ?
+SELECT CAST('2147483647' AS integer) IN (CAST('-1.5' AS double precision), CAST('2147483647' AS integer))
+----
+t
+
 query error (22003)
 SELECT CAST('-9223372036854775808' AS bigint) + CAST('-32768' AS smallint)
 
@@ -1024,6 +1480,234 @@ SELECT coalesce(CAST('9223372036854775807' AS bigint), CAST('-1' AS numeric))
 
 query ?
 SELECT CAST('9223372036854775807' AS bigint) IN (CAST('-1' AS numeric), CAST('9223372036854775807' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-9223372036854775808' AS bigint) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) < CAST('-Infinity' AS real), CAST('-9223372036854775808' AS bigint) = CAST('-Infinity' AS real), CAST('-9223372036854775808' AS bigint) > CAST('-Infinity' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS real))
+----
+-9.223372e+18
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) IN (CAST('-Infinity' AS real), CAST('-9223372036854775808' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-9223372036854775808' AS bigint) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) < CAST('NaN' AS real), CAST('-9223372036854775808' AS bigint) = CAST('NaN' AS real), CAST('-9223372036854775808' AS bigint) > CAST('NaN' AS real)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-9223372036854775808' AS bigint), CAST('NaN' AS real))
+----
+-9.223372e+18
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) IN (CAST('NaN' AS real), CAST('-9223372036854775808' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) + CAST('-1.5' AS real)
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) - CAST('-1.5' AS real)
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) * CAST('-1.5' AS real)
+----
+-1.3835058055282164e+19
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) / CAST('-1.5' AS real)
+----
+-6.148914691236517e+18
+
+query error (42883)
+SELECT CAST('9223372036854775807' AS bigint) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) < CAST('-1.5' AS real), CAST('9223372036854775807' AS bigint) = CAST('-1.5' AS real), CAST('9223372036854775807' AS bigint) > CAST('-1.5' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('9223372036854775807' AS bigint), CAST('-1.5' AS real))
+----
+9.223372e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) IN (CAST('-1.5' AS real), CAST('9223372036854775807' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-9223372036854775808' AS bigint) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) < CAST('-Infinity' AS double precision), CAST('-9223372036854775808' AS bigint) = CAST('-Infinity' AS double precision), CAST('-9223372036854775808' AS bigint) > CAST('-Infinity' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS double precision))
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) IN (CAST('-Infinity' AS double precision), CAST('-9223372036854775808' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-9223372036854775808' AS bigint) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) < CAST('NaN' AS double precision), CAST('-9223372036854775808' AS bigint) = CAST('NaN' AS double precision), CAST('-9223372036854775808' AS bigint) > CAST('NaN' AS double precision)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-9223372036854775808' AS bigint), CAST('NaN' AS double precision))
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST('-9223372036854775808' AS bigint) IN (CAST('NaN' AS double precision), CAST('-9223372036854775808' AS bigint))
+----
+t
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) + CAST('-1.5' AS double precision)
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) - CAST('-1.5' AS double precision)
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) * CAST('-1.5' AS double precision)
+----
+-1.3835058055282164e+19
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) / CAST('-1.5' AS double precision)
+----
+-6.148914691236517e+18
+
+query error (42883)
+SELECT CAST('9223372036854775807' AS bigint) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) < CAST('-1.5' AS double precision), CAST('9223372036854775807' AS bigint) = CAST('-1.5' AS double precision), CAST('9223372036854775807' AS bigint) > CAST('-1.5' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('9223372036854775807' AS bigint), CAST('-1.5' AS double precision))
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST('9223372036854775807' AS bigint) IN (CAST('-1.5' AS double precision), CAST('9223372036854775807' AS bigint))
 ----
 t
 
@@ -1384,6 +2068,1368 @@ SELECT coalesce(CAST('340282366920938463463374607431768211455' AS numeric), CAST
 
 query ?
 SELECT CAST('340282366920938463463374607431768211455' AS numeric) IN (CAST('-1' AS bigint), CAST('340282366920938463463374607431768211455' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-9223372036854775809' AS numeric) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) < CAST('-Infinity' AS real), CAST('-9223372036854775809' AS numeric) = CAST('-Infinity' AS real), CAST('-9223372036854775809' AS numeric) > CAST('-Infinity' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS real))
+----
+-9.223372e+18
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) IN (CAST('-Infinity' AS real), CAST('-9223372036854775809' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-9223372036854775809' AS numeric) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) < CAST('NaN' AS real), CAST('-9223372036854775809' AS numeric) = CAST('NaN' AS real), CAST('-9223372036854775809' AS numeric) > CAST('NaN' AS real)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-9223372036854775809' AS numeric), CAST('NaN' AS real))
+----
+-9.223372e+18
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) IN (CAST('NaN' AS real), CAST('-9223372036854775809' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) + CAST('-1.5' AS real)
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) - CAST('-1.5' AS real)
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) * CAST('-1.5' AS real)
+----
+-5.104235503814077e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) / CAST('-1.5' AS real)
+----
+-2.2685491128062563e+38
+
+query error (42883)
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) < CAST('-1.5' AS real), CAST('340282366920938463463374607431768211455' AS numeric) = CAST('-1.5' AS real), CAST('340282366920938463463374607431768211455' AS numeric) > CAST('-1.5' AS real)
+----
+f f t
+
+query error (22003)
+SELECT coalesce(CAST('340282366920938463463374607431768211455' AS numeric), CAST('-1.5' AS real))
+
+query error (22003)
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) IN (CAST('-1.5' AS real), CAST('340282366920938463463374607431768211455' AS numeric))
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-9223372036854775809' AS numeric) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) < CAST('-Infinity' AS double precision), CAST('-9223372036854775809' AS numeric) = CAST('-Infinity' AS double precision), CAST('-9223372036854775809' AS numeric) > CAST('-Infinity' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS double precision))
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) IN (CAST('-Infinity' AS double precision), CAST('-9223372036854775809' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-9223372036854775809' AS numeric) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) < CAST('NaN' AS double precision), CAST('-9223372036854775809' AS numeric) = CAST('NaN' AS double precision), CAST('-9223372036854775809' AS numeric) > CAST('NaN' AS double precision)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-9223372036854775809' AS numeric), CAST('NaN' AS double precision))
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST('-9223372036854775809' AS numeric) IN (CAST('NaN' AS double precision), CAST('-9223372036854775809' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) + CAST('-1.5' AS double precision)
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) - CAST('-1.5' AS double precision)
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) * CAST('-1.5' AS double precision)
+----
+-5.104235503814077e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) / CAST('-1.5' AS double precision)
+----
+-2.2685491128062563e+38
+
+query error (42883)
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) < CAST('-1.5' AS double precision), CAST('340282366920938463463374607431768211455' AS numeric) = CAST('-1.5' AS double precision), CAST('340282366920938463463374607431768211455' AS numeric) > CAST('-1.5' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('340282366920938463463374607431768211455' AS numeric), CAST('-1.5' AS double precision))
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST('340282366920938463463374607431768211455' AS numeric) IN (CAST('-1.5' AS double precision), CAST('340282366920938463463374607431768211455' AS numeric))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-32768' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-32768' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-32768' AS smallint)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-32768' AS smallint)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-32768' AS smallint)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('-32768' AS smallint), CAST('-Infinity' AS real) = CAST('-32768' AS smallint), CAST('-Infinity' AS real) > CAST('-32768' AS smallint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('-32768' AS smallint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('-32768' AS smallint), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('32767' AS smallint)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('32767' AS smallint)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('32767' AS smallint), CAST('-Infinity' AS real) = CAST('32767' AS smallint), CAST('-Infinity' AS real) > CAST('32767' AS smallint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('32767' AS smallint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('32767' AS smallint), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1' AS smallint)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1' AS smallint)
+
+query ?
+SELECT CAST('NaN' AS real) < CAST('-1' AS smallint), CAST('NaN' AS real) = CAST('-1' AS smallint), CAST('NaN' AS real) > CAST('-1' AS smallint)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS real), CAST('-1' AS smallint))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) IN (CAST('-1' AS smallint), CAST('NaN' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-2147483648' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-2147483648' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-2147483648' AS integer)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-2147483648' AS integer)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-2147483648' AS integer)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('-2147483648' AS integer), CAST('-Infinity' AS real) = CAST('-2147483648' AS integer), CAST('-Infinity' AS real) > CAST('-2147483648' AS integer)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('-2147483648' AS integer))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('-2147483648' AS integer), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('2147483647' AS integer)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('2147483647' AS integer)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('2147483647' AS integer), CAST('-Infinity' AS real) = CAST('2147483647' AS integer), CAST('-Infinity' AS real) > CAST('2147483647' AS integer)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('2147483647' AS integer))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('2147483647' AS integer), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1' AS integer)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1' AS integer)
+
+query ?
+SELECT CAST('NaN' AS real) < CAST('-1' AS integer), CAST('NaN' AS real) = CAST('-1' AS integer), CAST('NaN' AS real) > CAST('-1' AS integer)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS real), CAST('-1' AS integer))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) IN (CAST('-1' AS integer), CAST('NaN' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-9223372036854775808' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-9223372036854775808' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-9223372036854775808' AS bigint)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-9223372036854775808' AS bigint)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-9223372036854775808' AS bigint)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS real) = CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS real) > CAST('-9223372036854775808' AS bigint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('-9223372036854775808' AS bigint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('9223372036854775807' AS bigint)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS real) = CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS real) > CAST('9223372036854775807' AS bigint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('9223372036854775807' AS bigint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1' AS bigint)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1' AS bigint)
+
+query ?
+SELECT CAST('NaN' AS real) < CAST('-1' AS bigint), CAST('NaN' AS real) = CAST('-1' AS bigint), CAST('NaN' AS real) > CAST('-1' AS bigint)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS real), CAST('-1' AS bigint))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) IN (CAST('-1' AS bigint), CAST('NaN' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-9223372036854775809' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-9223372036854775809' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-9223372036854775809' AS numeric)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-9223372036854775809' AS numeric)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-9223372036854775809' AS numeric)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS real) = CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS real) > CAST('-9223372036854775809' AS numeric)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('-9223372036854775809' AS numeric))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('340282366920938463463374607431768211455' AS numeric)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS real) = CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS real) > CAST('340282366920938463463374607431768211455' AS numeric)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('340282366920938463463374607431768211455' AS numeric))
+----
+-Infinity
+
+query error (22003)
+SELECT CAST('-Infinity' AS real) IN (CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS real))
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1' AS numeric)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1' AS numeric)
+
+query ?
+SELECT CAST('NaN' AS real) < CAST('-1' AS numeric), CAST('NaN' AS real) = CAST('-1' AS numeric), CAST('NaN' AS real) > CAST('-1' AS numeric)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS real), CAST('-1' AS numeric))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) IN (CAST('-1' AS numeric), CAST('NaN' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('-Infinity' AS double precision), CAST('-Infinity' AS real) = CAST('-Infinity' AS double precision), CAST('-Infinity' AS real) > CAST('-Infinity' AS double precision)
+----
+f t f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('-Infinity' AS double precision))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('-Infinity' AS double precision), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS real) < CAST('NaN' AS double precision), CAST('-Infinity' AS real) = CAST('NaN' AS double precision), CAST('-Infinity' AS real) > CAST('NaN' AS double precision)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS real), CAST('NaN' AS double precision))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) IN (CAST('NaN' AS double precision), CAST('-Infinity' AS real))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1.5' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS real) < CAST('-1.5' AS double precision), CAST('NaN' AS real) = CAST('-1.5' AS double precision), CAST('NaN' AS real) > CAST('-1.5' AS double precision)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS real), CAST('-1.5' AS double precision))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) IN (CAST('-1.5' AS double precision), CAST('NaN' AS real))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-32768' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-32768' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-32768' AS smallint)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-32768' AS smallint)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-32768' AS smallint)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('-32768' AS smallint), CAST('-Infinity' AS double precision) = CAST('-32768' AS smallint), CAST('-Infinity' AS double precision) > CAST('-32768' AS smallint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('-32768' AS smallint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('-32768' AS smallint), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('32767' AS smallint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('32767' AS smallint)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('32767' AS smallint)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('32767' AS smallint), CAST('-Infinity' AS double precision) = CAST('32767' AS smallint), CAST('-Infinity' AS double precision) > CAST('32767' AS smallint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('32767' AS smallint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('32767' AS smallint), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1' AS smallint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1' AS smallint)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1' AS smallint)
+
+query ?
+SELECT CAST('NaN' AS double precision) < CAST('-1' AS smallint), CAST('NaN' AS double precision) = CAST('-1' AS smallint), CAST('NaN' AS double precision) > CAST('-1' AS smallint)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS double precision), CAST('-1' AS smallint))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) IN (CAST('-1' AS smallint), CAST('NaN' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-2147483648' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-2147483648' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-2147483648' AS integer)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-2147483648' AS integer)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-2147483648' AS integer)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('-2147483648' AS integer), CAST('-Infinity' AS double precision) = CAST('-2147483648' AS integer), CAST('-Infinity' AS double precision) > CAST('-2147483648' AS integer)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('-2147483648' AS integer))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('-2147483648' AS integer), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('2147483647' AS integer)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('2147483647' AS integer)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('2147483647' AS integer)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('2147483647' AS integer), CAST('-Infinity' AS double precision) = CAST('2147483647' AS integer), CAST('-Infinity' AS double precision) > CAST('2147483647' AS integer)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('2147483647' AS integer))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('2147483647' AS integer), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1' AS integer)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1' AS integer)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1' AS integer)
+
+query ?
+SELECT CAST('NaN' AS double precision) < CAST('-1' AS integer), CAST('NaN' AS double precision) = CAST('-1' AS integer), CAST('NaN' AS double precision) > CAST('-1' AS integer)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS double precision), CAST('-1' AS integer))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) IN (CAST('-1' AS integer), CAST('NaN' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-9223372036854775808' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-9223372036854775808' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-9223372036854775808' AS bigint)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-9223372036854775808' AS bigint)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-9223372036854775808' AS bigint)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS double precision) = CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS double precision) > CAST('-9223372036854775808' AS bigint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('-9223372036854775808' AS bigint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('-9223372036854775808' AS bigint), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('9223372036854775807' AS bigint)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('9223372036854775807' AS bigint)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS double precision) = CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS double precision) > CAST('9223372036854775807' AS bigint)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('9223372036854775807' AS bigint))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('9223372036854775807' AS bigint), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1' AS bigint)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1' AS bigint)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1' AS bigint)
+
+query ?
+SELECT CAST('NaN' AS double precision) < CAST('-1' AS bigint), CAST('NaN' AS double precision) = CAST('-1' AS bigint), CAST('NaN' AS double precision) > CAST('-1' AS bigint)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS double precision), CAST('-1' AS bigint))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) IN (CAST('-1' AS bigint), CAST('NaN' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-9223372036854775809' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-9223372036854775809' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-9223372036854775809' AS numeric)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-9223372036854775809' AS numeric)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-9223372036854775809' AS numeric)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS double precision) = CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS double precision) > CAST('-9223372036854775809' AS numeric)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('-9223372036854775809' AS numeric))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('-9223372036854775809' AS numeric), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('340282366920938463463374607431768211455' AS numeric)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('340282366920938463463374607431768211455' AS numeric)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS double precision) = CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS double precision) > CAST('340282366920938463463374607431768211455' AS numeric)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('340282366920938463463374607431768211455' AS numeric))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('340282366920938463463374607431768211455' AS numeric), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1' AS numeric)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1' AS numeric)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1' AS numeric)
+
+query ?
+SELECT CAST('NaN' AS double precision) < CAST('-1' AS numeric), CAST('NaN' AS double precision) = CAST('-1' AS numeric), CAST('NaN' AS double precision) > CAST('-1' AS numeric)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS double precision), CAST('-1' AS numeric))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) IN (CAST('-1' AS numeric), CAST('NaN' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('-Infinity' AS real), CAST('-Infinity' AS double precision) = CAST('-Infinity' AS real), CAST('-Infinity' AS double precision) > CAST('-Infinity' AS real)
+----
+f t f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('-Infinity' AS real))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('-Infinity' AS real), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) < CAST('NaN' AS real), CAST('-Infinity' AS double precision) = CAST('NaN' AS real), CAST('-Infinity' AS double precision) > CAST('NaN' AS real)
+----
+t f f
+
+query ?
+SELECT coalesce(CAST('-Infinity' AS double precision), CAST('NaN' AS real))
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) IN (CAST('NaN' AS real), CAST('-Infinity' AS double precision))
+----
+t
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1.5' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('NaN' AS double precision) < CAST('-1.5' AS real), CAST('NaN' AS double precision) = CAST('-1.5' AS real), CAST('NaN' AS double precision) > CAST('-1.5' AS real)
+----
+f f t
+
+query ?
+SELECT coalesce(CAST('NaN' AS double precision), CAST('-1.5' AS real))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) IN (CAST('-1.5' AS real), CAST('NaN' AS double precision))
 ----
 t
 

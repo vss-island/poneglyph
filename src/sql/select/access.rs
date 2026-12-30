@@ -529,7 +529,9 @@ impl KnownValues {
 fn without_conversion(e: &Expr) -> &Expr {
     match e {
         Expr::Cast(e, Type::Int2 | Type::Int4 | Type::Int8, Type::Numeric)
-        | Expr::Cast(e, Type::Date, Type::Timestamptz) => e,
+        | Expr::Cast(e, Type::Real, Type::Double)
+        | Expr::Cast(e, Type::Date, Type::Timestamp | Type::Timestamptz)
+        | Expr::Cast(e, Type::Timestamp, Type::Timestamptz) => e,
         _ => e,
     }
 }

@@ -14,7 +14,8 @@ import psycopg
 
 HOST, PORT = "127.0.0.1", int(sys.argv[1])
 TABLE = """CREATE TABLE {} (
-    id uuid PRIMARY KEY, n numeric, i int, b bigint, s text, at timestamptz, day date, is_open bool
+    id uuid PRIMARY KEY, n numeric, i int, b bigint, s text, at timestamptz, day date, is_open bool,
+    d double precision, r real, local timestamp, clock time, raw bytea
 )"""
 UTC = datetime.timezone.utc
 ROWS = [
@@ -27,9 +28,28 @@ ROWS = [
         datetime.datetime(2026, 12, 28, 23, 59, 59, 999999, tzinfo=UTC),
         datetime.date(2026, 12, 28),
         True,
+        0.1,
+        -1.5,
+        datetime.datetime(2026, 12, 28, 23, 59, 59, 999999),
+        datetime.time(23, 59, 59, 999999),
+        bytes(range(256)),
     ),
-    (uuid.uuid4(), decimal.Decimal("0.00"), 0, 0, "", datetime.datetime(1969, 7, 20, tzinfo=UTC), datetime.date(1969, 7, 20), False),
-    (uuid.uuid4(), None, None, None, None, None, None, None),
+    (
+        uuid.uuid4(),
+        decimal.Decimal("0.00"),
+        0,
+        0,
+        "",
+        datetime.datetime(1969, 7, 20, tzinfo=UTC),
+        datetime.date(1969, 7, 20),
+        False,
+        float("inf"),
+        0.0,
+        datetime.datetime(1969, 7, 20),
+        datetime.time(0),
+        b"",
+    ),
+    (uuid.uuid4(), *[None] * 12),
 ]
 
 
@@ -43,7 +63,7 @@ def by_id(rows):
 
 def with_psycopg():
     config = dict(host=HOST, port=PORT, user="test", dbname="test")
-    insert = "INSERT INTO a VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+    insert = "INSERT INTO a VALUES (" + ", ".join(["%s"] * 13) + ")"
     with psycopg.connect(**config) as connection:
         connection.execute(TABLE.format("a"))
     # Leaving the block commits, and an error rolls back.
@@ -105,7 +125,7 @@ def as_documented():
 async def with_asyncpg():
     connection = await asyncpg.connect(host=HOST, port=PORT, user="test", database="test")
     await connection.execute(TABLE.format("b"))
-    await connection.executemany("INSERT INTO b VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", ROWS)
+    await connection.executemany("INSERT INTO b VALUES (" + ", ".join(f"${n}" for n in range(1, 14)) + ")", ROWS)
     check(by_id(await connection.fetch("SELECT * FROM b")), sorted(ROWS))
     try:
         async with connection.transaction():
@@ -147,11 +167,11 @@ def with_pg8000():
     cursor = connection.cursor()
     cursor.execute(TABLE.format("c"))
     connection.commit()
-    cursor.executemany("INSERT INTO c VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", ROWS)
+    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 13) + ")", ROWS)
     connection.rollback()
     cursor.execute("SELECT count(*) FROM c")
     check(cursor.fetchone()[0], 0)
-    cursor.executemany("INSERT INTO c VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", ROWS)
+    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 13) + ")", ROWS)
     connection.commit()
     cursor.execute("SELECT * FROM c")
     check(by_id(cursor.fetchall()), sorted(ROWS))

@@ -558,7 +558,7 @@ fn alembic_works() {
 #[test]
 #[ignore = "needs Python with the packages in requirements.txt"]
 fn django_works() {
-    works("with_django.py", 5);
+    works("with_django.py", 6);
 }
 
 /// Runs a script for three drivers.

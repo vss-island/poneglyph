@@ -2447,9 +2447,9 @@ impl Open {
         }
         // Nobody knows how much work long values are for the shard.
         let is_long = |column: &Column| match column.limit {
-            Limit::None => matches!(column.ty, Type::Text | Type::Numeric),
+            Limit::None => matches!(column.ty, Type::Text | Type::Numeric | Type::Bytea),
             Limit::Length(most) => most > MAX_SHORT,
-            Limit::Digits(..) => false,
+            Limit::Digits(..) | Limit::Seconds(_) => false,
         };
         let most = match table.columns.iter().any(is_long) {
             true => MAX_UNREAD_LONG,

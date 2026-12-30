@@ -566,7 +566,12 @@ pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, 
     Ok(Some(match expr {
         Expr::Call(Function::Now, _) => Default::Now,
         // For a date, this is the day of that time.
-        Expr::Cast(e, _, Type::Date) if matches!(*e, Expr::Call(Function::Now, _)) => Default::Now,
+        Expr::Cast(e, _, to)
+            if (to.is_moment() || to == Type::Time)
+                && matches!(*e, Expr::Call(Function::Now, _)) =>
+        {
+            Default::Now
+        }
         Expr::Call(Function::UuidV7, _) => Default::UuidV7,
         Expr::Call(Function::UuidV4, _) => Default::UuidV4,
         expr => match expr.constant() {

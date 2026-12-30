@@ -12,7 +12,7 @@ use super::expr::Expr;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
 use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
-use super::value::{Type, Value, out_of_range};
+use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
 use crate::types::{Error, RowKey, Version};
@@ -343,6 +343,8 @@ pub(crate) enum Limit {
     Length(u32),
     /// `numeric(precision, scale)`.
     Digits(u32, u32),
+    /// `timestamptz(n)` and the like: the decimal places of the seconds.
+    Seconds(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -417,6 +419,14 @@ impl Column {
 }
 
 impl Limit {
+    /// Times have six decimal places at most. Like Postgres, a higher number is taken for that.
+    pub fn of_seconds(digits: Option<u64>) -> Self {
+        match digits {
+            Some(digits) => Self::Seconds(digits.min(6) as u32),
+            None => Self::None,
+        }
+    }
+
     /// What a cast makes of a value: it shortens a text that is too long.
     pub fn fit(self, value: Value) -> Result<Value, SqlError> {
         match (self, value) {
@@ -449,9 +459,29 @@ impl Limit {
                 }
                 Value::Numeric(n)
             }
+            (Limit::Seconds(digits), Value::Timestamptz(t)) => {
+                round_moment(t, digits, Type::Timestamptz)?
+            }
+            (Limit::Seconds(digits), Value::Timestamp(t)) => {
+                round_moment(t, digits, Type::Timestamp)?
+            }
+            (Limit::Seconds(digits), Value::Time(t)) => Value::Time(round_micros(t, digits)),
             (_, value) => value,
         })
     }
+}
+
+/// Keeps some of the six decimal places of a second. A half goes away from zero.
+fn round_micros(micros: i64, digits: u32) -> i64 {
+    let unit = 10_i64.pow(6 - digits.min(6));
+    let up = micros.signum() * (unit / 2);
+    micros.saturating_add(up) / unit * unit
+}
+
+/// Like Postgres, which counts from the year 2000, so that a half goes away from its beginning.
+fn round_moment(micros: i64, digits: u32, ty: Type) -> Result<Value, SqlError> {
+    let rounded = round_micros(micros - POSTGRES_EPOCH, digits) + POSTGRES_EPOCH;
+    super::functions::moment(rounded, ty)
 }
 
 impl Check {
@@ -706,6 +736,7 @@ impl Table {
                 Limit::None => [0, 0, 0],
                 Limit::Length(n) => [1, n, 0],
                 Limit::Digits(p, s) => [2, p, s],
+                Limit::Seconds(n) => [3, n, 0],
             };
             for n in limit {
                 put(Value::Int(n.into()));
@@ -793,6 +824,7 @@ impl Table {
                 0 => Limit::None,
                 1 => Limit::Length(a),
                 2 => Limit::Digits(a, b),
+                3 => Limit::Seconds(a),
                 _ => return None,
             };
             let not_null = Value::load(input)? == Value::Bool(true);

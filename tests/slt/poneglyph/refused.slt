@@ -196,10 +196,10 @@ statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b double precision)
+CREATE TABLE u (a integer PRIMARY KEY, b interval)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b timestamp)
+CREATE TABLE u (a integer PRIMARY KEY, b timestamp with time zone[])
 
 statement error (42P16)
 CREATE TABLE u (a integer)
@@ -256,3 +256,28 @@ SELECT {d '2026-12-28'}
 
 statement error (22023)
 CREATE TABLE wide (a numeric(2, 3) PRIMARY KEY)
+
+statement error (0A000)
+SELECT 'NaN'::float8::numeric
+
+statement error (0A000)
+SELECT ln(2.5)
+
+statement error (0A000)
+SELECT power(2.5, 0.5)
+
+# It has had no winter time since 2026, which Postgres only knows with new enough rules from the system.
+query ?
+SELECT '2027-12-15 12:00+00'::timestamptz AT TIME ZONE 'America/Vancouver', '2060-12-15 12:00+00'::timestamptz AT TIME ZONE 'America/Vancouver'
+----
+"2027-12-15 05:00:00" "2060-12-15 05:00:00"
+
+statement error (0A000)
+SELECT substring('abc', '3')
+
+statement error (0A000)
+SELECT substring('abc' FROM '[bc]+')
+
+# The last moment that a timestamp can have is too near.
+statement error (22008)
+SELECT '262142-12-31 23:59:59.999999'::timestamp(0)

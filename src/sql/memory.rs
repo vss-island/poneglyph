@@ -96,6 +96,7 @@ pub(super) fn size_of_values(values: &[Value]) -> usize {
     let values = values.iter().map(|value| {
         let elsewhere = match value {
             Value::Text(text) => ALLOCATION + text.len(),
+            Value::Bytea(bytes) => ALLOCATION + bytes.len(),
             Value::Numeric(n) => ALLOCATION + n.as_bigint_and_scale().0.bits() as usize / 8 + 8,
             Value::Array(items) => ALLOCATION + size_of_values(items),
             _ => 0,

@@ -101,6 +101,51 @@ query error (42846)
 SELECT CAST(CAST(NULL AS boolean) AS date)
 
 query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS real)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS real)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS time)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS time)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS bytea)
+
+query error (42846)
 SELECT CAST(CAST('-32768' AS smallint) AS boolean)
 
 query error (42846)
@@ -395,6 +440,158 @@ SELECT CAST(CAST('32767' AS smallint) AS date)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS smallint) AS date)
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS real)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS real)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS real)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS real)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS real)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS double precision)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS double precision)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS double precision)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS double precision)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS double precision)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS bytea)
 
 query ?
 SELECT CAST(CAST('-2147483648' AS integer) AS boolean)
@@ -701,6 +898,158 @@ SELECT CAST(CAST('2147483647' AS integer) AS date)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS integer) AS date)
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS real)
+----
+-2.1474836e+09
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS real)
+----
+-2.1474836e+09
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS real)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS real)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS real)
+----
+2.1474836e+09
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS double precision)
+----
+-2147483648
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS double precision)
+----
+-2147483647
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS double precision)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS double precision)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS double precision)
+----
+2147483647
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775808' AS bigint) AS boolean)
@@ -1018,6 +1367,177 @@ SELECT CAST(CAST('9223372036854775807' AS bigint) AS date)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS bigint) AS date)
+
+query ?
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS real)
+----
+-9.223372e+18
+
+query ?
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS real)
+----
+-9.223372e+18
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS real)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS real)
+----
+10
+
+query ?
+SELECT CAST(CAST('3037000500' AS bigint) AS real)
+----
+3.0370004e+09
+
+query ?
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS real)
+----
+9.223372e+18
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS double precision)
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS double precision)
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS double precision)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS double precision)
+----
+10
+
+query ?
+SELECT CAST(CAST('3037000500' AS bigint) AS double precision)
+----
+3037000500
+
+query ?
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS double precision)
+----
+9.223372036854776e+18
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775809' AS numeric) AS boolean)
@@ -1597,6 +2117,308 @@ SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS date)
 query error (42846)
 SELECT CAST(CAST(NULL AS numeric) AS date)
 
+query ?
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS real)
+----
+-9.223372e+18
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS real)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS real)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS real)
+----
+-0.0001
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS real)
+----
+1e-20
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS real)
+----
+0.5
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS real)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS real)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS real)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS real)
+----
+1e+08
+
+query error (22003)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS real)
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS double precision)
+----
+-9.223372036854776e+18
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS double precision)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS double precision)
+----
+-0.0001
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS double precision)
+----
+1e-20
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS double precision)
+----
+0.5
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS double precision)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS double precision)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS double precision)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS double precision)
+----
+99999999.99999999
+
+query ?
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS double precision)
+----
+3.402823669209385e+38
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS bytea)
+
 query error (22P02)
 SELECT CAST(CAST('' AS text) AS boolean)
 
@@ -2064,6 +2886,277 @@ SELECT CAST(CAST(NULL AS text) AS date)
 ----
 NULL
 
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS real)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS real)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS real)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS real)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS real)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS double precision)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS double precision)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS double precision)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS double precision)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS double precision)
+----
+NULL
+
+query error (22007)
+SELECT CAST(CAST('' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST(' ' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('A' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('a' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('a ' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('ab' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('b' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('Z' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('é' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('É' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('z' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('☃' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('10' AS text) AS timestamp)
+
+query error (22007)
+SELECT CAST(CAST('9' AS text) AS timestamp)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS timestamp)
+----
+NULL
+
+query error (22007)
+SELECT CAST(CAST('' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST(' ' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('A' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('a' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('a ' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('ab' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('b' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('Z' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('é' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('É' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('z' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('☃' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('10' AS text) AS time)
+
+query error (22007)
+SELECT CAST(CAST('9' AS text) AS time)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS time)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('' AS text) AS bytea)
+----
+\x
+
+query ?
+SELECT CAST(CAST(' ' AS text) AS bytea)
+----
+\x20
+
+query ?
+SELECT CAST(CAST('A' AS text) AS bytea)
+----
+\x41
+
+query ?
+SELECT CAST(CAST('a' AS text) AS bytea)
+----
+\x61
+
+query ?
+SELECT CAST(CAST('a ' AS text) AS bytea)
+----
+\x6120
+
+query ?
+SELECT CAST(CAST('ab' AS text) AS bytea)
+----
+\x6162
+
+query ?
+SELECT CAST(CAST('b' AS text) AS bytea)
+----
+\x62
+
+query ?
+SELECT CAST(CAST('Z' AS text) AS bytea)
+----
+\x5a
+
+query ?
+SELECT CAST(CAST('é' AS text) AS bytea)
+----
+\xc3a9
+
+query ?
+SELECT CAST(CAST('É' AS text) AS bytea)
+----
+\xc389
+
+query ?
+SELECT CAST(CAST('z' AS text) AS bytea)
+----
+\x7a
+
+query ?
+SELECT CAST(CAST('☃' AS text) AS bytea)
+----
+\xe29883
+
+query ?
+SELECT CAST(CAST('10' AS text) AS bytea)
+----
+\x3130
+
+query ?
+SELECT CAST(CAST('9' AS text) AS bytea)
+----
+\x39
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS bytea)
+----
+NULL
+
 query error (42846)
 SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS boolean)
 
@@ -2249,6 +3342,96 @@ SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS date)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS real)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS time)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS boolean)
@@ -2447,6 +3630,120 @@ query ?
 SELECT CAST(CAST(NULL AS timestamptz) AS date)
 ----
 NULL
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS double precision)
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS timestamp)
+----
+"1969-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS timestamp)
+----
+"1970-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS timestamp)
+----
+"2000-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS timestamp)
+----
+"2000-02-29 12:00:00.5"
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS timestamp)
+----
+"9999-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST(NULL AS timestamptz) AS timestamp)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS time)
+----
+12:00:00.5
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST(NULL AS timestamptz) AS time)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST('0001-01-01' AS date) AS boolean)
@@ -2676,6 +3973,2435 @@ SELECT CAST(CAST('10000-01-01' AS date) AS date)
 
 query ?
 SELECT CAST(CAST(NULL AS date) AS date)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS real)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS double precision)
+
+query ?
+SELECT CAST(CAST('0001-01-01' AS date) AS timestamp)
+----
+"0001-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('1969-12-31' AS date) AS timestamp)
+----
+"1969-12-31 00:00:00"
+
+query ?
+SELECT CAST(CAST('1970-01-01' AS date) AS timestamp)
+----
+"1970-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('2000-02-29' AS date) AS timestamp)
+----
+"2000-02-29 00:00:00"
+
+query ?
+SELECT CAST(CAST('9999-12-31' AS date) AS timestamp)
+----
+"9999-12-31 00:00:00"
+
+query ?
+SELECT CAST(CAST('10000-01-01' AS date) AS timestamp)
+----
+"10000-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST(NULL AS date) AS timestamp)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS boolean)
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS real) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS smallint)
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS smallint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS real) AS smallint)
+----
+1
+
+query error (22003)
+SELECT CAST(CAST('16777216' AS real) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('3.4028235e38' AS real) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS real) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS real) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS smallint)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS real) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS integer)
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS integer)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS real) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS integer)
+----
+16777216
+
+query error (22003)
+SELECT CAST(CAST('3.4028235e38' AS real) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS real) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS real) AS integer)
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS integer)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS real) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS bigint)
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS bigint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS real) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS bigint)
+----
+16777216
+
+query error (22003)
+SELECT CAST(CAST('3.4028235e38' AS real) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS real) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS real) AS bigint)
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-3.4028235e38' AS real) AS numeric)
+----
+-340282000000000000000000000000000000000
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS numeric)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS numeric)
+----
+-0.0000000000000000000000000000000000000000000014013
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS numeric)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS real) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS numeric)
+----
+16777200
+
+query ?
+SELECT CAST(CAST('3.4028235e38' AS real) AS numeric)
+----
+340282000000000000000000000000000000000
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-Infinity' AS real) AS text)
+----
+-Infinity
+
+query ?
+SELECT CAST(CAST('-3.4028235e38' AS real) AS text)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS text)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS text)
+----
+-1e-45
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS text)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS text)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS real) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS text)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST(CAST('3.4028235e38' AS real) AS text)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST(CAST('Infinity' AS real) AS text)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS real) AS text)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS date)
+
+query ?
+SELECT CAST(CAST('-Infinity' AS real) AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST(CAST('-3.4028235e38' AS real) AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS real)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS real)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS real)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS real) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST(CAST('3.4028235e38' AS real) AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST(CAST('Infinity' AS real) AS real)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS real) AS real)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-Infinity' AS real) AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST(CAST('-3.4028235e38' AS real) AS double precision)
+----
+-3.4028234663852886e+38
+
+query ?
+SELECT CAST(CAST('-1.5' AS real) AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-1e-45' AS real) AS double precision)
+----
+-1.401298464324817e-45
+
+query ?
+SELECT CAST(CAST('-0' AS real) AS double precision)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS real) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS real) AS double precision)
+----
+0.10000000149011612
+
+query ?
+SELECT CAST(CAST('1' AS real) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('16777216' AS real) AS double precision)
+----
+16777216
+
+query ?
+SELECT CAST(CAST('3.4028235e38' AS real) AS double precision)
+----
+3.4028234663852886e+38
+
+query ?
+SELECT CAST(CAST('Infinity' AS real) AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS real) AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS real) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS boolean)
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS double precision) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS smallint)
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS smallint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS smallint)
+----
+1
+
+query error (22003)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS double precision) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS double precision) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS smallint)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS double precision) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS integer)
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS integer)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS integer)
+----
+1
+
+query error (22003)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS double precision) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS double precision) AS integer)
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS integer)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-Infinity' AS double precision) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS bigint)
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS bigint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('9007199254740992' AS double precision) AS bigint)
+----
+9007199254740992
+
+query error (22003)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('Infinity' AS double precision) AS bigint)
+
+query error (22003)
+SELECT CAST(CAST('NaN' AS double precision) AS bigint)
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS numeric)
+----
+-179769313486232000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS numeric)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS numeric)
+----
+-0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000494065645841247
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS numeric)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('9007199254740992' AS double precision) AS numeric)
+----
+9007199254740990
+
+query ?
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS numeric)
+----
+179769313486232000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-Infinity' AS double precision) AS text)
+----
+-Infinity
+
+query ?
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS text)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS text)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS text)
+----
+-5e-324
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS text)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS text)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('9007199254740992' AS double precision) AS text)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS text)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST(CAST('Infinity' AS double precision) AS text)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS double precision) AS text)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS date)
+
+query ?
+SELECT CAST(CAST('-Infinity' AS double precision) AS real)
+----
+-Infinity
+
+query error (22003)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS real)
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS real)
+----
+-1.5
+
+query error (22003)
+SELECT CAST(CAST('-5e-324' AS double precision) AS real)
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS real)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS real)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS real)
+----
+1
+
+query ?
+SELECT CAST(CAST('9007199254740992' AS double precision) AS real)
+----
+9.007199e+15
+
+query error (22003)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS real)
+
+query ?
+SELECT CAST(CAST('Infinity' AS double precision) AS real)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS double precision) AS real)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS real)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-Infinity' AS double precision) AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST(CAST('-1.5' AS double precision) AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST(CAST('-5e-324' AS double precision) AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST(CAST('-0' AS double precision) AS double precision)
+----
+-0
+
+query ?
+SELECT CAST(CAST('0' AS double precision) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.1' AS double precision) AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST(CAST('1' AS double precision) AS double precision)
+----
+1
+
+query ?
+SELECT CAST(CAST('9007199254740992' AS double precision) AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST(CAST('Infinity' AS double precision) AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST(CAST('NaN' AS double precision) AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST(CAST(NULL AS double precision) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS time)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS numeric)
+
+query ?
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS text)
+----
+"0001-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS text)
+----
+"1969-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS text)
+----
+"1970-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS text)
+----
+"2000-02-29 12:00:00.5"
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS text)
+----
+"9999-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST(NULL AS timestamp) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS uuid)
+
+query ?
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS timestamptz)
+----
+0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS timestamptz)
+----
+1969-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS timestamptz)
+----
+1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS timestamptz)
+----
+2000-02-29 12:00:00.5+00
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS timestamptz)
+----
+9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST(NULL AS timestamp) AS timestamptz)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS date)
+----
+0001-01-01
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS date)
+----
+1969-12-31
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS date)
+----
+1970-01-01
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS date)
+----
+2000-02-29
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS date)
+----
+9999-12-31
+
+query ?
+SELECT CAST(CAST(NULL AS timestamp) AS date)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS real)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS double precision)
+
+query ?
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS timestamp)
+----
+"0001-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS timestamp)
+----
+"1969-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS timestamp)
+----
+"1970-01-01 00:00:00"
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS timestamp)
+----
+"2000-02-29 12:00:00.5"
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS timestamp)
+----
+"9999-12-31 23:59:59.999999"
+
+query ?
+SELECT CAST(CAST(NULL AS timestamp) AS timestamp)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS time)
+----
+12:00:00.5
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST(NULL AS timestamp) AS time)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS numeric)
+
+query ?
+SELECT CAST(CAST('00:00:00' AS time) AS text)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('00:00:00.000001' AS time) AS text)
+----
+00:00:00.000001
+
+query ?
+SELECT CAST(CAST('12:30:00.5' AS time) AS text)
+----
+12:30:00.5
+
+query ?
+SELECT CAST(CAST('23:59:59.999999' AS time) AS text)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('24:00:00' AS time) AS text)
+----
+24:00:00
+
+query ?
+SELECT CAST(CAST(NULL AS time) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS date)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS real)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS timestamp)
+
+query ?
+SELECT CAST(CAST('00:00:00' AS time) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('00:00:00.000001' AS time) AS time)
+----
+00:00:00.000001
+
+query ?
+SELECT CAST(CAST('12:30:00.5' AS time) AS time)
+----
+12:30:00.5
+
+query ?
+SELECT CAST(CAST('23:59:59.999999' AS time) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('24:00:00' AS time) AS time)
+----
+24:00:00
+
+query ?
+SELECT CAST(CAST(NULL AS time) AS time)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS numeric)
+
+query ?
+SELECT CAST(CAST('\x' AS bytea) AS text)
+----
+\x
+
+query ?
+SELECT CAST(CAST('\x00' AS bytea) AS text)
+----
+\x00
+
+query ?
+SELECT CAST(CAST('\x0000' AS bytea) AS text)
+----
+\x0000
+
+query ?
+SELECT CAST(CAST('\x00ff' AS bytea) AS text)
+----
+\x00ff
+
+query ?
+SELECT CAST(CAST('\x01' AS bytea) AS text)
+----
+\x01
+
+query ?
+SELECT CAST(CAST('\x61' AS bytea) AS text)
+----
+\x61
+
+query ?
+SELECT CAST(CAST('\xff' AS bytea) AS text)
+----
+\xff
+
+query ?
+SELECT CAST(CAST(NULL AS bytea) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS date)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS real)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS time)
+
+query ?
+SELECT CAST(CAST('\x' AS bytea) AS bytea)
+----
+\x
+
+query ?
+SELECT CAST(CAST('\x00' AS bytea) AS bytea)
+----
+\x00
+
+query ?
+SELECT CAST(CAST('\x0000' AS bytea) AS bytea)
+----
+\x0000
+
+query ?
+SELECT CAST(CAST('\x00ff' AS bytea) AS bytea)
+----
+\x00ff
+
+query ?
+SELECT CAST(CAST('\x01' AS bytea) AS bytea)
+----
+\x01
+
+query ?
+SELECT CAST(CAST('\x61' AS bytea) AS bytea)
+----
+\x61
+
+query ?
+SELECT CAST(CAST('\xff' AS bytea) AS bytea)
+----
+\xff
+
+query ?
+SELECT CAST(CAST(NULL AS bytea) AS bytea)
 ----
 NULL
 

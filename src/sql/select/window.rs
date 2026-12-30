@@ -10,6 +10,7 @@ use std::ops::Range;
 use bigdecimal::num_bigint::Sign;
 
 use super::computed::{Items, check_series};
+use super::part::FloatSum;
 use super::*;
 use crate::sql::bind::{Bound, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder};
 use crate::sql::plan::Windowed;
@@ -468,6 +469,14 @@ impl<'a> Reach<'a> {
     }
 }
 
+fn float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Real(n) => Some(n.0.into()),
+        Value::Double(n) => Some(n.0),
+        _ => None,
+    }
+}
+
 /// An aggregate function of a frame that only moves forward.
 struct Sliding {
     kind: AggregateKind,
@@ -479,6 +488,9 @@ struct Sliding {
     numeric: BigDecimal,
     /// How many values have so many decimal places. The sum has as many as the longest of them.
     scales: BTreeMap<i64, usize>,
+    float: FloatSum,
+    /// Whether numbers were taken out of `float`. What is left can't be computed from the sum, which was rounded.
+    must_add_again: bool,
     /// For the smallest or largest value: the rows that can still have it, the best one first.
     best: VecDeque<usize>,
 }
@@ -492,6 +504,8 @@ impl Sliding {
             integer: 0,
             numeric: BigDecimal::default(),
             scales: BTreeMap::new(),
+            float: FloatSum::EMPTY,
+            must_add_again: false,
             best: VecDeque::new(),
         }
     }
@@ -509,6 +523,11 @@ impl Sliding {
         while self.rows.end < frame.end {
             self.add(self.rows.end, &value);
             self.rows.end += 1;
+        }
+        if std::mem::take(&mut self.must_add_again) {
+            let floats = self.rows.clone().filter_map(|row| float(value(row)));
+            self.float = FloatSum::EMPTY;
+            floats.for_each(|n| self.float.add(n));
         }
     }
 
@@ -533,6 +552,9 @@ impl Sliding {
                 self.best.push_back(row);
             }
             (_, Value::Int(n)) => self.integer += i128::from(*n),
+            (_, Value::Real(_) | Value::Double(_)) => {
+                self.float.add(float(new).expect("it is one"));
+            }
             (_, Value::Numeric(n)) => {
                 self.numeric += n;
                 *self.scales.entry(n.fractional_digit_count()).or_default() += 1;
@@ -554,6 +576,7 @@ impl Sliding {
                 }
             }
             (_, Value::Int(n)) => self.integer -= i128::from(*n),
+            (_, Value::Real(_) | Value::Double(_)) => self.must_add_again = true,
             (_, Value::Numeric(n)) => {
                 self.numeric -= n;
                 if let btree_map::Entry::Occupied(mut e) =
@@ -581,6 +604,10 @@ impl Sliding {
             AggregateKind::Sum if ty == Type::Int8 => {
                 let sum = i64::try_from(self.integer);
                 Value::Int(sum.map_err(|_| out_of_range(Type::Int8))?)
+            }
+            AggregateKind::Sum | AggregateKind::Avg if ty.is_float() => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
+                self.float.total(count, ty)?
             }
             AggregateKind::Sum => Value::Numeric(sum()?),
             AggregateKind::Avg => {

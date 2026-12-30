@@ -152,7 +152,12 @@ fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
         varies |= matches!(
             e,
             Expr::Call(
-                Function::Now | Function::UuidV7 | Function::UuidV4 | Function::UuidV7Beside,
+                Function::Now
+                    | Function::UuidV7
+                    | Function::UuidV4
+                    | Function::UuidV7Beside
+                    | Function::Random
+                    | Function::Clock,
                 _
             )
         );

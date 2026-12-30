@@ -481,7 +481,7 @@ async fn what_is_not_supported_is_refused() {
         "SELECT * INTO u FROM t",
         "CREATE SEQUENCE s",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
-        "CREATE TABLE u (a int PRIMARY KEY, b float)",
+        "CREATE TABLE u (a int PRIMARY KEY, b interval)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) ON DELETE CASCADE)",
@@ -1582,15 +1582,6 @@ async fn messages_say_what_is_wrong() {
         ("UPDATE t SET a = now()", "column \"a\""),
         ("UPDATE t SET c = NULL", "column \"c\" of relation \"t\""),
         ("CREATE TABLE u (a int)", "needs a primary key"),
-        ("CREATE TABLE u (a float PRIMARY KEY)", "Use numeric"),
-        (
-            "CREATE TABLE u (a double precision PRIMARY KEY)",
-            "Use numeric",
-        ),
-        (
-            "CREATE TABLE u (a timestamp PRIMARY KEY)",
-            "Use timestamptz",
-        ),
         ("CREATE TABLE u (a json PRIMARY KEY)", "The types are"),
         ("BEGIN; SELECT * FROM u", "relation \"u\" does not exist"),
     ] {

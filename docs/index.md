@@ -60,8 +60,8 @@ details, and says what is still missing.
 
 ## When to use something else
 
-- **You need every feature of Postgres.** There are no views, triggers, stored functions, `jsonb` or floating
-  point numbers. What isn't supported is always an error and never ignored.
+- **You need every feature of Postgres.** There are no views, triggers, stored functions or `jsonb`.
+  What isn't supported is always an error and never ignored.
 - **You have few clients, or large batches, on one machine.** With many clients, Poneglyph makes about as many payments per second as
   Postgres, and several times as many if most of them change the same few accounts. But with a single client Postgres makes two to four
   times as many, about twice as many in batches of 100, and it searches faster. [The numbers](benchmarks.md) are measured with a program that you can
