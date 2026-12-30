@@ -82,4 +82,4 @@ poneglyph --no-passwords /var/lib/poneglyph
 psql -h 127.0.0.1 -c "ALTER USER app PASSWORD 'another long random text'"
 ```
 
-Then start it again without that option.
+Then start it again without that option. In a cluster, do this on one node, with its usual `--cluster` and `--node`.

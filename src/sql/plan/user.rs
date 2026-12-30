@@ -191,6 +191,10 @@ fn check_limits(connections: Option<&Ast>, until: Option<&Ast>) -> Result<(), Sq
 }
 
 fn new_name(name: String) -> Result<String, SqlError> {
+    if name.is_empty() {
+        // Nobody could connect as this user.
+        return Err(SqlError::new(code::SYNTAX, "a user needs a name"));
+    }
     if name.starts_with("pg_") || ["public", "none"].contains(&&*name) {
         let message = format!("role name \"{name}\" is reserved");
         return Err(SqlError::new(code::RESERVED_NAME, message));
