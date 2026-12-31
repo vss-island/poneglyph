@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: vss-island/kozuki@fcb2894867f6b4784b2ff1616feba1b97c670d4e
+      - uses: vss-island/kozuki@21c495e018a433aa40d37171cef8adb3a6b2aca9
         id: docs
       - uses: actions/upload-pages-artifact@v5
         with:
