@@ -244,7 +244,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
         "SELECT id FROM items QUALIFY rank() OVER () = 1",
-        "SELECT id FROM items GROUP BY ROLLUP (id)",
         "SELECT min(id) WITHIN GROUP (ORDER BY id) FROM items",
         "SELECT rank() FILTER (WHERE true) OVER () FROM items",
         "SELECT count(DISTINCT id) OVER () FROM items",

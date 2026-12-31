@@ -278,6 +278,7 @@ impl Tables<'_> {
         self.views.selects.set(selects);
         let mut tables = Tables::new(self.catalog);
         tables.types = self.catalog.types_in_views();
+        tables.for_sets = self.for_sets.clone();
         tables.views = Views {
             selects: self.views.selects.clone(),
             depth,

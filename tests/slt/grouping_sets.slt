@@ -1,0 +1,624 @@
+# GROUPING SETS, ROLLUP and CUBE.
+
+statement ok
+create table gs (id int primary key, a int, b text, c int, v numeric)
+
+statement ok
+insert into gs select i, i % 3, case when i % 5 = 0 then null else 'b' || i % 2 end, i % 4, i * 1.5 from generate_series(1,40) i
+
+statement ok
+create table gk (id int primary key, a int, b text)
+
+statement ok
+insert into gk select id, a, b from gs
+
+query ITTI
+select a, b, sum(v), count(*) from gs group by rollup (a, b) order by 1, 2, 4
+----
+0 b0 144.0 5
+0 b1 198.0 6
+0 NULL 67.5 2
+0 NULL 409.5 13
+1 b0 156.0 5
+1 b1 162.0 6
+1 NULL 112.5 3
+1 NULL 430.5 14
+2 b0 180.0 6
+2 b1 120.0 4
+2 NULL 90.0 3
+2 NULL 390.0 13
+NULL NULL 1230.0 40
+
+query ITTI
+select a, b, sum(v), grouping(a, b) from gs group by rollup (a, b) order by 4, 1, 2
+----
+0 b0 144.0 0
+0 b1 198.0 0
+0 NULL 67.5 0
+1 b0 156.0 0
+1 b1 162.0 0
+1 NULL 112.5 0
+2 b0 180.0 0
+2 b1 120.0 0
+2 NULL 90.0 0
+0 NULL 409.5 1
+1 NULL 430.5 1
+2 NULL 390.0 1
+NULL NULL 1230.0 3
+
+query ITITII
+select a, b, c, sum(v), grouping(a, b, c), grouping(c) from gs group by cube (a, b, c) order by 5, 1, 2, 3
+----
+0 b0 0 108.0 0 0
+0 b0 2 36.0 0 0
+0 b1 1 94.5 0 0
+0 b1 3 103.5 0 0
+0 NULL 2 45.0 0 0
+0 NULL 3 22.5 0 0
+1 b0 0 72.0 0 0
+1 b0 2 84.0 0 0
+1 b1 1 76.5 0 0
+1 b1 3 85.5 0 0
+1 NULL 0 60.0 0 0
+1 NULL 1 37.5 0 0
+1 NULL 2 15.0 0 0
+2 b0 0 60.0 0 0
+2 b0 2 120.0 0 0
+2 b1 1 69.0 0 0
+2 b1 3 51.0 0 0
+2 NULL 0 30.0 0 0
+2 NULL 1 7.5 0 0
+2 NULL 3 52.5 0 0
+0 b0 NULL 144.0 1 1
+0 b1 NULL 198.0 1 1
+0 NULL NULL 67.5 1 1
+1 b0 NULL 156.0 1 1
+1 b1 NULL 162.0 1 1
+1 NULL NULL 112.5 1 1
+2 b0 NULL 180.0 1 1
+2 b1 NULL 120.0 1 1
+2 NULL NULL 90.0 1 1
+0 NULL 0 108.0 2 0
+0 NULL 1 94.5 2 0
+0 NULL 2 81.0 2 0
+0 NULL 3 126.0 2 0
+1 NULL 0 132.0 2 0
+1 NULL 1 114.0 2 0
+1 NULL 2 99.0 2 0
+1 NULL 3 85.5 2 0
+2 NULL 0 90.0 2 0
+2 NULL 1 76.5 2 0
+2 NULL 2 120.0 2 0
+2 NULL 3 103.5 2 0
+0 NULL NULL 409.5 3 1
+1 NULL NULL 430.5 3 1
+2 NULL NULL 390.0 3 1
+NULL b0 0 240.0 4 0
+NULL b0 2 240.0 4 0
+NULL b1 1 240.0 4 0
+NULL b1 3 240.0 4 0
+NULL NULL 0 90.0 4 0
+NULL NULL 1 45.0 4 0
+NULL NULL 2 60.0 4 0
+NULL NULL 3 75.0 4 0
+NULL b0 NULL 480.0 5 1
+NULL b1 NULL 480.0 5 1
+NULL NULL NULL 270.0 5 1
+NULL NULL 0 330.0 6 0
+NULL NULL 1 285.0 6 0
+NULL NULL 2 300.0 6 0
+NULL NULL 3 315.0 6 0
+NULL NULL NULL 1230.0 7 1
+
+query ITIII
+select a, b, count(*), grouping(a), grouping(b) from gs group by grouping sets ((a, b), a, ()) order by 4, 5, 1, 2
+----
+0 b0 5 0 0
+0 b1 6 0 0
+0 NULL 2 0 0
+1 b0 5 0 0
+1 b1 6 0 0
+1 NULL 3 0 0
+2 b0 6 0 0
+2 b1 4 0 0
+2 NULL 3 0 0
+0 NULL 13 0 1
+1 NULL 14 0 1
+2 NULL 13 0 1
+NULL NULL 40 1 1
+
+query ITI
+select a, b, count(*) from gs group by grouping sets ((a), (b), (a)) order by 1, 2, 3
+----
+0 NULL 13
+0 NULL 13
+1 NULL 14
+1 NULL 14
+2 NULL 13
+2 NULL 13
+NULL b0 16
+NULL b1 16
+NULL NULL 8
+
+query III
+select a, c, count(*) from gs group by a, rollup (c) order by 1, 2, 3
+----
+0 0 3
+0 1 3
+0 2 3
+0 3 4
+0 NULL 13
+1 0 4
+1 1 4
+1 2 3
+1 3 3
+1 NULL 14
+2 0 3
+2 1 3
+2 2 4
+2 3 3
+2 NULL 13
+
+query ITII
+select a, b, c, count(*) from gs group by rollup (a, (b, c)) order by 1, 2, 3, 4
+----
+0 b0 0 3
+0 b0 2 2
+0 b1 1 3
+0 b1 3 3
+0 NULL 2 1
+0 NULL 3 1
+0 NULL NULL 13
+1 b0 0 3
+1 b0 2 2
+1 b1 1 3
+1 b1 3 3
+1 NULL 0 1
+1 NULL 1 1
+1 NULL 2 1
+1 NULL NULL 14
+2 b0 0 2
+2 b0 2 4
+2 b1 1 2
+2 b1 3 2
+2 NULL 0 1
+2 NULL 1 1
+2 NULL 3 1
+2 NULL NULL 13
+NULL NULL NULL 40
+
+query ITII
+select a, b, c, count(*) from gs group by rollup (a), cube (b, c) order by 1, 2, 3, 4
+----
+0 b0 0 3
+0 b0 2 2
+0 b0 NULL 5
+0 b1 1 3
+0 b1 3 3
+0 b1 NULL 6
+0 NULL 0 3
+0 NULL 1 3
+0 NULL 2 1
+0 NULL 2 3
+0 NULL 3 1
+0 NULL 3 4
+0 NULL NULL 2
+0 NULL NULL 13
+1 b0 0 3
+1 b0 2 2
+1 b0 NULL 5
+1 b1 1 3
+1 b1 3 3
+1 b1 NULL 6
+1 NULL 0 1
+1 NULL 0 4
+1 NULL 1 1
+1 NULL 1 4
+1 NULL 2 1
+1 NULL 2 3
+1 NULL 3 3
+1 NULL NULL 3
+1 NULL NULL 14
+2 b0 0 2
+2 b0 2 4
+2 b0 NULL 6
+2 b1 1 2
+2 b1 3 2
+2 b1 NULL 4
+2 NULL 0 1
+2 NULL 0 3
+2 NULL 1 1
+2 NULL 1 3
+2 NULL 2 4
+2 NULL 3 1
+2 NULL 3 3
+2 NULL NULL 3
+2 NULL NULL 13
+NULL b0 0 8
+NULL b0 2 8
+NULL b0 NULL 16
+NULL b1 1 8
+NULL b1 3 8
+NULL b1 NULL 16
+NULL NULL 0 2
+NULL NULL 0 10
+NULL NULL 1 2
+NULL NULL 1 10
+NULL NULL 2 2
+NULL NULL 2 10
+NULL NULL 3 2
+NULL NULL 3 10
+NULL NULL NULL 8
+NULL NULL NULL 40
+
+query ITI
+select a, b, count(*) from gs group by grouping sets (rollup (a, b), (b)) order by 1, 2, 3
+----
+0 b0 5
+0 b1 6
+0 NULL 2
+0 NULL 13
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+2 b0 6
+2 b1 4
+2 NULL 3
+2 NULL 13
+NULL b0 16
+NULL b1 16
+NULL NULL 8
+NULL NULL 40
+
+query II
+select a, count(*) from gs where false group by rollup (a)
+----
+NULL 0
+
+query IITI
+select a, count(*), sum(v), grouping(a) from gs where false group by grouping sets (a, (), ())
+----
+NULL 0 NULL 1
+NULL 0 NULL 1
+
+query II
+select a, count(*) from gs where false group by cube (a) having count(*) > 0
+----
+
+query II
+select a, count(*) from gs group by grouping sets (a) order by 1
+----
+0 13
+1 14
+2 13
+
+query II
+select a, grouping(a) from gs group by a order by 1
+----
+0 0
+1 0
+2 0
+
+statement error (42803)
+select grouping(a) from gs
+
+statement error (42803)
+select grouping(v) from gs group by a
+
+statement error (42803)
+select a, b from gs group by rollup (a)
+
+query II
+select a + 1, count(*) from gs group by rollup (a) order by 1, 2
+----
+1 13
+2 14
+3 13
+NULL 40
+
+query II
+select a + 1, count(*) from gs group by rollup (a + 1) order by 1, 2
+----
+1 13
+2 14
+3 13
+NULL 40
+
+query ITI
+select a % 2 as p, b, count(*) from gs group by rollup (1, 2) order by 1, 2, 3
+----
+0 b0 11
+0 b1 10
+0 NULL 5
+0 NULL 26
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+NULL NULL 40
+
+query ITI
+select a % 2 as p, b, count(*) from gs group by cube (p, b) order by 1, 2, 3
+----
+0 b0 11
+0 b1 10
+0 NULL 5
+0 NULL 26
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+NULL b0 16
+NULL b1 16
+NULL NULL 8
+NULL NULL 40
+
+query II
+select a, count(*) from gs group by rollup (a) having grouping(a) = 1
+----
+NULL 40
+
+query II
+select a, count(*) from gs group by rollup (a) having a is null order by 2
+----
+NULL 40
+
+query TT
+select case when grouping(a) = 1 then 'all' else a::text end t, sum(v) from gs group by rollup (a) order by grouping(a), a
+----
+0 409.5
+1 430.5
+2 390.0
+all 1230.0
+
+query IITT
+select a, count(distinct b), array_agg(id order by id) filter (where id < 9), string_agg(b, ',' order by id) from gs group by rollup (a) order by 1, 2, 3
+----
+0 2 {3,6} b1,b0,b1,b0,b0,b1,b0,b1,b1,b0,b1
+1 2 {1,4,7} b1,b0,b1,b1,b0,b1,b0,b0,b1,b0,b1
+2 2 {2,5,8} b0,b0,b1,b0,b1,b1,b0,b1,b0,b0
+NULL 2 {1,2,3,4,5,6,7,8} b1,b0,b1,b0,b0,b1,b0,b1,b1,b0,b1,b0,b0,b1,b0,b1,b1,b0,b1,b0,b0,b1,b0,b1,b1,b0,b1,b0,b0,b1,b0,b1
+
+query I
+select distinct a from gs group by cube (a, b) order by 1
+----
+0
+1
+2
+NULL
+
+query ITI
+select * from (select a, b, count(*) n from gs group by rollup (a, b)) q where a = 1 order by 2, 3
+----
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+
+query ITI
+select * from (select a, b, count(*) n from gs group by rollup (a, b)) q where b = 'b1' order by 1, 3
+----
+0 b1 6
+1 b1 6
+2 b1 4
+
+query ITI
+select * from (select a, b, count(*) n from gs group by a, rollup (b)) q where a = 1 order by 2, 3
+----
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+
+query ITI
+select * from (select a, b, count(*) n from gs group by rollup (a, b)) q where a is null order by 1, 2, 3
+----
+NULL NULL 40
+
+statement error (42803)
+select id, b, count(*) from gk group by rollup (id) order by 1
+
+query IITI
+select id, a, b, count(*) from gk group by grouping sets ((id), (id, a)) order by 1, 2 limit 6
+----
+1 1 b1 1
+1 NULL b1 1
+2 2 b0 1
+2 NULL b0 1
+3 0 b1 1
+3 NULL b1 1
+
+query ITI
+select x.a, y.b, count(*) from gs x join gk y using (id) group by rollup (x.a, y.b) order by 1, 2, 3
+----
+0 b0 5
+0 b1 6
+0 NULL 2
+0 NULL 13
+1 b0 5
+1 b1 6
+1 NULL 3
+1 NULL 14
+2 b0 6
+2 b1 4
+2 NULL 3
+2 NULL 13
+NULL NULL 40
+
+query ITI
+select a, b, count(*) from gs group by rollup (a, b) order by a nulls first, b desc, 3 limit 5 offset 1
+----
+0 NULL 2
+0 NULL 13
+0 b1 6
+0 b0 5
+1 NULL 3
+
+query II
+select (select count(*) from gk where gk.a = gs.a), count(*) from gs group by rollup (a) order by 1, 2
+----
+0 40
+13 13
+13 13
+14 14
+
+query III
+select a, (select max(id) from gk where gk.a = gs.a) m, count(*) from gs group by rollup (a) order by 1, 2
+----
+0 39 13
+1 40 14
+2 38 13
+NULL NULL 40
+
+query I
+select a from gs group by rollup (a) union select 9 order by 1
+----
+0
+1
+2
+9
+NULL
+
+statement ok
+create view gv as select a, b, sum(v) s, grouping(a, b) g from gs group by grouping sets ((a, b), rollup (a), cube (b))
+
+query ITTI
+select * from gv order by g, a, b, s
+----
+0 b0 144.0 0
+0 b1 198.0 0
+0 NULL 67.5 0
+1 b0 156.0 0
+1 b1 162.0 0
+1 NULL 112.5 0
+2 b0 180.0 0
+2 b1 120.0 0
+2 NULL 90.0 0
+0 NULL 409.5 1
+1 NULL 430.5 1
+2 NULL 390.0 1
+NULL b0 480.0 2
+NULL b1 480.0 2
+NULL NULL 270.0 2
+NULL NULL 1230.0 3
+NULL NULL 1230.0 3
+
+statement ok
+prepare gp (int) as select a, count(*) from gs where c = $1 group by rollup (a) order by 1, 2
+
+query II
+execute gp(1)
+----
+0 3
+1 4
+2 3
+NULL 10
+
+query I
+select count(*) from gs group by ()
+----
+40
+
+query I
+select count(*) from gs group by (), a order by 1
+----
+13
+13
+14
+
+query ITI
+select a, b, count(*) from gs group by (a, b), rollup (a) order by 1, 2, 3
+----
+0 b0 5
+0 b0 5
+0 b1 6
+0 b1 6
+0 NULL 2
+0 NULL 2
+1 b0 5
+1 b0 5
+1 b1 6
+1 b1 6
+1 NULL 3
+1 NULL 3
+2 b0 6
+2 b0 6
+2 b1 4
+2 b1 4
+2 NULL 3
+2 NULL 3
+
+query ITI
+select a, max(b), min(id) from gs group by cube (a) order by 1
+----
+0 b1 3
+1 b1 1
+2 b1 2
+NULL b1 1
+
+# Too many sets.
+statement error (54001)
+select a, count(*) from gs group by rollup (a, b, c, id, v, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7), cube (a, b, c, id, v, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7)
+
+statement error (54011)
+select a, count(*) from gs group by cube (a, b, c, id, v, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7, a + 8)
+
+# As many as there can be, but these would take much memory before they are counted.
+statement error (54001)
+select a from gs group by grouping sets (cube (a, b, c, id, v, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7), ())
+
+# What begins with a parenthesis isn't always a list.
+query II
+select (a + 1) * 2, count(*) from gs group by rollup ((a + 1) * 2) order by 1, 2
+----
+2 13
+4 14
+6 13
+NULL 40
+
+query TII
+select a::text || b, a, count(*) from gs group by grouping sets ((a::text) || (b), ( (a), (b) ), cube ((a))) having a = 1 order by 1, 2, 3
+----
+NULL 1 3
+NULL 1 5
+NULL 1 6
+NULL 1 14
+
+query TI
+select ((a::text) || (array['x', 'y'])[1]), count(*) from gs group by rollup ((a::text) || (array['x', 'y'])[1]) order by 1, 2
+----
+0x 13
+1x 14
+2x 13
+NULL 40
+
+query II
+select a, count(*) from gs group by grouping sets ((a), (a::text) || array_to_string(array['x', 'y'], ',')) having a = 1
+----
+1 14
+
+query II
+select (select max(o.a) from gs o where o.a <= gs.a), count(*) from gs group by rollup ((select max(o.a) from gs o where o.a <= gs.a)) order by 1, 2
+----
+0 13
+1 14
+2 13
+NULL 40
+
+query TI
+select (array[a]) || array[8, 9], count(*) from gs group by rollup ((array[a]) || array[8, 9]) order by 1, 2
+----
+{0,8,9} 13
+{1,8,9} 14
+{2,8,9} 13
+NULL 40
+
+query II
+select a, count(*) from gs group by rollup ((((a, b), c))) having a is null
+----
+NULL 40
+
+query II
+select a, count(*) from gs group by ((a, (b, c)), a), grouping sets (((b, (a)))) having false
+----

@@ -67,7 +67,7 @@ impl Typed {
         self
     }
 
-    fn is_identical(&self, other: &Self) -> bool {
+    pub fn is_identical(&self, other: &Self) -> bool {
         self.ty == other.ty && self.expr.is_identical(&other.expr)
     }
 }
@@ -179,6 +179,8 @@ impl AggregateName {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Grouping {
     pub keys: Vec<Typed>,
+    /// See [`GroupPlan::sets`](super::plan::GroupPlan::sets).
+    pub sets: Vec<Vec<usize>>,
     pub aggregates: Vec<Aggregate>,
     /// The text of the keys with subqueries, and which ones they are. These can't be compared in another way.
     pub with_subqueries: Vec<(ast::Expr, usize)>,
@@ -1559,7 +1561,8 @@ impl<'a> Binder<'a> {
                 && let Some(key) = of.visible_key()
                 && key.iter().all(|part| {
                     let part = Expr::Column(table.first + part);
-                    grouping.keys.iter().any(|key| key.expr == part)
+                    let place = grouping.keys.iter().position(|key| key.expr == part);
+                    place.is_some_and(|key| grouping.sets.iter().all(|set| set.contains(&key)))
                 })
             {
                 // All rows of a group have the same row of this table, so it has one value there.
@@ -2080,6 +2083,58 @@ impl<'a> Binder<'a> {
         Ok(Some(Typed::new(cast(json, Type::Json, wanted), wanted)))
     }
 
+    /// `GROUPING (a, b)`: a number with a bit for each of these keys, the last one lowest. It is set if the key doesn't count in
+    /// the set of the group.
+    fn bind_grouping(&mut self, args: &[FunctionArg]) -> Result<Typed, SqlError> {
+        let refusal = || {
+            let message =
+                "arguments to GROUPING must be grouping expressions of the associated query level";
+            SqlError::new(code::GROUPING, message)
+        };
+        if args.len() > 31 {
+            let message = "GROUPING must have fewer than 32 arguments";
+            return Err(SqlError::new("54023", message));
+        }
+        if args.is_empty() {
+            return Err(SqlError::new(code::SYNTAX, "GROUPING needs arguments"));
+        }
+        let mut keys = Vec::new();
+        for arg in args {
+            let (FunctionArg::Unnamed(FunctionArgExpr::Expr(e)), Some(_)) = (arg, &self.grouping)
+            else {
+                return Err(refusal());
+            };
+            let bound = self.bind(e).map_err(|e| match &*e.code {
+                code::GROUPING => refusal(),
+                _ => e,
+            })?;
+            let count = self.grouping.as_ref().map_or(0, |g| g.keys.len());
+            match bound.expr {
+                Expr::Column(key) if key < count => keys.push(key),
+                _ => return Err(refusal()),
+            }
+        }
+        let grouping = self.grouping.as_ref().ok_or_else(refusal)?;
+        let number = |n: usize| Expr::Const(Value::Int(n as i64));
+        let value = if grouping.sets.is_empty() {
+            number(0)
+        } else {
+            if let Some(tables) = self.tables {
+                tables.take_for_sets(grouping.sets.len())?;
+            }
+            let bits = grouping.sets.iter().map(|set| {
+                let bits = keys.iter().map(|key| usize::from(!set.contains(key)));
+                bits.fold(0, |all, bit| 2 * all + bit)
+            });
+            let branches = bits
+                .enumerate()
+                .map(|(set, bits)| (number(set), number(bits)));
+            let set = Expr::Column(grouping.keys.len() - 1);
+            Expr::Switch(set.into(), branches.collect(), number(0).into())
+        };
+        Ok(Typed::new(value, Type::Int4))
+    }
+
     fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
         let name = function_name(&function.name).unwrap_or_default();
         if matches!(name.as_str(), "json_object" | "json_array")
@@ -2139,6 +2194,9 @@ impl<'a> Binder<'a> {
             return Err(SqlError::new(code::WRONG_OBJECT, message));
         }
         let name = function_name(&function.name).unwrap_or_default();
+        if name == "grouping" {
+            return self.bind_grouping(args);
+        }
         let sets = match set_function(&name) {
             Some(_) => self.sets.take(),
             None => None,

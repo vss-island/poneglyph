@@ -7,7 +7,7 @@ use sqlparser::ast;
 
 use super::create_table_as::limit_of;
 use super::query::{Untyped, plan_query};
-use super::{Joined, Order, OutputColumn, Select, SortKey, Tables};
+use super::{GroupPlan, Joined, Order, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::{Aggregate, Around};
 use crate::sql::catalog::{Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
@@ -85,6 +85,13 @@ pub(super) fn plan_source(
         return Err(SqlError::unsupported(what));
     }
     plan_query(query, tables, params, around, Untyped::Gets(types))
+}
+
+impl GroupPlan {
+    /// Whether the groups of all sets have this key, if there are several.
+    fn has_everywhere(&self, key: usize) -> bool {
+        self.sets.iter().all(|set| set.contains(&key))
+    }
 }
 
 /// What the readers of a query see. A comparison with a `char(n)` needs to know what is a `varchar`, so they have limits.
@@ -173,6 +180,8 @@ impl Select {
         }
         match &self.grouping {
             None => Some(*index),
+            // The rows of a set without this key have a null there.
+            Some(grouping) if !grouping.has_everywhere(*index) => None,
             Some(grouping) => match grouping.keys.get(*index)? {
                 Expr::Column(index) => Some(*index),
                 _ => None,
