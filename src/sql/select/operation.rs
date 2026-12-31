@@ -88,6 +88,8 @@ fn has_loose_rows(part: &Part<&Select>, input: &Select) -> bool {
     matches!(input.tables[..], [Relation::Table(_)])
         && input.with.is_empty()
         && input.subqueries.is_empty()
+        // Only the rows of all shards together show which errors are in one that is needed.
+                && input.order.is_empty()
         && input.limit.is_none()
         && input.offset.is_none()
         && input.distinct_on == 0

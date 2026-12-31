@@ -57,24 +57,22 @@ impl Later {
     }
 }
 
-/// Whether a message must not overtake this earlier one. Shards could cope with that, but only after they have asked each
-/// other again, which takes long.
+/// Whether a message must not overtake this earlier one. Shards could cope with most of that, but only after they have asked
+/// each other again, which takes long.
 fn must_follow(input: &Input<ReplyTo>, earlier: &Input<ReplyTo>) -> bool {
-    let news_of = |input: &Input<ReplyTo>| match input {
-        Input::PeerStopped(peer) | Input::PeerStarted(peer) => Some(*peer),
-        _ => None,
-    };
     let message = |input: &Input<ReplyTo>| match input {
         Input::Peer { from, message, .. } => Some((*from, message.hold())),
         _ => None,
     };
-    let peer = |input: &Input<ReplyTo>| news_of(input).or(message(input).map(|(from, _)| from));
-    let has_news = news_of(input).is_some() || news_of(earlier).is_some();
-    let is_same_peer = peer(input).is_some() && peer(input) == peer(earlier);
-    // The log ends after everything that was there before.
-    matches!(input, Input::End { .. })
-        || has_news && is_same_peer
-        || message(input).is_some() && message(input) == message(earlier)
+    let sender = |input: &Input<ReplyTo>| message(input).map(|(from, _)| from);
+    match (input, earlier) {
+        // The log ends after everything that was there before.
+        (Input::End { .. }, _) => true,
+        // Otherwise a client could be refused because of a shard that runs again, see `Glass::expect_news`.
+        (_, Input::PeerStopped(_) | Input::PeerStarted(_)) => true,
+        (Input::PeerStopped(peer) | Input::PeerStarted(peer), _) => sender(earlier) == Some(*peer),
+        _ => message(input).is_some() && message(input) == message(earlier),
+    }
 }
 
 #[cfg(test)]
@@ -118,21 +116,34 @@ mod tests {
             Input::PeerStopped(ShardId(2)),
             message(2, 2),
             message(3, 2),
+            Input::PeerStarted(ShardId(4)),
         ];
         let first = later.sort(inputs, size);
-        assert_eq!(names(&first), [(1, Some(1)), (3, None), (3, Some(2))]);
+        assert_eq!(names(&first), [(1, Some(1)), (3, None)]);
         // The sizes can be different when the next ones come.
-        let first = later.sort(vec![message(1, 100), message(1, 3)], |_| 0);
-        assert_eq!(names(&first), [(1, Some(3))]);
+        let first = later.sort(vec![message(1, 100)], |_| 0);
+        assert!(first.is_empty());
         assert_eq!(names(&later.take()), [(1, Some(100))]);
         let rest = [
             (2, Some(50)),
             (2, Some(51)),
             (2, None),
             (2, Some(2)),
+            (3, Some(2)),
+            (4, None),
             (1, Some(100)),
         ];
         assert_eq!(names(&later.take()), rest);
         assert!(later.is_empty() && later.take().is_empty());
+
+        // The news of other shards don't hold it up.
+        let inputs = vec![
+            message(1, 100),
+            message(1, 3),
+            Input::PeerStarted(ShardId(2)),
+            message(1, 4),
+        ];
+        let first = later.sort(inputs, size);
+        assert_eq!(names(&first), [(1, Some(3)), (2, None), (1, Some(4))]);
     }
 }
