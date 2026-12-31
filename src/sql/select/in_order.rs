@@ -23,6 +23,8 @@ struct Source<'a> {
     key: Vec<u8>,
     /// Whether that row is one of the result.
     counts: bool,
+    /// Why its values can't be computed. That only matters if the row is left out, because it can also be one after the page.
+    error: Option<SqlError>,
 }
 
 /// How far [`Counted::pass`] has come.
@@ -247,6 +249,7 @@ impl<'s> Counted<'s> {
                 rows,
                 key: Vec::new(),
                 counts: false,
+                error: None,
             };
             match self.go_on(&mut source)? {
                 Step::Row => sources.push(source),
@@ -266,6 +269,9 @@ impl<'s> Counted<'s> {
                 break;
             };
             let source = &mut sources[next];
+            if let Some(e) = source.error.take() {
+                return Err(e);
+            }
             passed.count += usize::from(source.counts);
             // The source needs room for its next key.
             std::mem::swap(passed.last.get_or_insert_default(), &mut source.key);
@@ -298,7 +304,12 @@ impl<'s> Counted<'s> {
                         self.table
                             .decode_columns(row, &self.reads, &mut self.values)
                             .ok_or_else(|| unreadable("a row", self.table))?;
-                        is_in_result(self.filter, &self.fallible, &&self.values[..])?
+                        is_in_result(
+                            self.filter,
+                            &self.fallible,
+                            &&self.values[..],
+                            &mut source.error,
+                        )?
                     }
                 };
             }
@@ -314,7 +325,7 @@ impl<'s> Counted<'s> {
                     Some(covering) => {
                         let row = covering.read(found.entry);
                         let row = row.ok_or_else(|| unreadable("an index entry", self.table))?;
-                        is_in_result(self.filter, &self.fallible, &row)?
+                        is_in_result(self.filter, &self.fallible, &row, &mut source.error)?
                     }
                     None => true,
                 };
@@ -324,16 +335,19 @@ impl<'s> Counted<'s> {
     }
 }
 
-/// Whether the filter holds for a row. If so, this also computes what can fail.
-fn is_in_result(filter: Option<&Expr>, fallible: &[&Expr], row: Row) -> Result<bool, SqlError> {
+/// Whether the filter holds for a row. If so, this also computes what can fail, and keeps the error if it does.
+fn is_in_result(
+    filter: Option<&Expr>,
+    fallible: &[&Expr],
+    row: Row,
+    error: &mut Option<SqlError>,
+) -> Result<bool, SqlError> {
     if let Some(filter) = filter
         && !filter.holds(row)?
     {
         return Ok(false);
     }
-    for e in fallible {
-        e.look(row)?;
-    }
+    *error = fallible.iter().find_map(|e| e.look(row).err());
     Ok(true)
 }
 
