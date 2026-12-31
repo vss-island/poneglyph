@@ -240,6 +240,42 @@ async fn errors_of_copy_in_parts_show_no_keys() {
     }
 }
 
+/// Without a transaction, only the commit finds out whether the rows of a COPY are there already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_needs_rights_and_shows_no_keys() {
+    let server = Server::start(3);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE t (id int PRIMARY KEY); CREATE USER ann; INSERT INTO t VALUES (1)";
+    run(&first, sql).await;
+    // The client library can't use a connection any more after the server refuses to start a COPY.
+    let refused = connect(&server, "ann").await;
+    let denied = refused.copy_in::<_, &[u8]>("COPY t FROM STDIN").await;
+    assert_eq!(state(&denied.err().expect("no right")), "42501");
+    run(&first, "GRANT INSERT ON t TO ann").await;
+    let ann = connect(&server, "ann").await;
+    for (client, shows) in [(&ann, false), (&first, true)] {
+        for (rows, key) in [("7\n1\n", "(1)"), ("8\n8\n", "(8)")] {
+            let sink = client.copy_in::<_, &[u8]>("COPY t FROM STDIN").await;
+            let mut sink = Box::pin(sink.unwrap());
+            sink.send(rows.as_bytes()).await.unwrap();
+            let error = sink.as_mut().finish().await.expect_err(rows);
+            let error = error.as_db_error().unwrap();
+            assert_eq!(error.code().code(), "23505");
+            let expected = if shows { key } else { "(…)" };
+            assert!(error.message().contains(expected), "{error}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (7), (1)",
+            "INSERT INTO t VALUES (1), (1)",
+        ] {
+            let error = simple(client, sql).await.expect_err(sql);
+            let error = error.as_db_error().unwrap();
+            let expected = if shows { "(1)" } else { "(…)" };
+            assert!(error.message().contains(expected), "{error}");
+        }
+    }
+}
+
 /// A transaction that makes a table keeps its own list of tables, but not its rights.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_revoked_is_gone_in_open_transactions() {
