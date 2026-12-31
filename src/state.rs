@@ -790,7 +790,10 @@ impl State {
             start: key.to_vec(),
             end: Some([key, &[0]].concat()),
         };
-        let Some(old) = self.old_rows.next_key(table, &only, Direction::Ascending) else {
+        let Some(old) = self
+            .old_rows
+            .next_key(at, table, &only, Direction::Ascending)
+        else {
             return Ok(None);
         };
         row_key.place = old.place;
@@ -1886,7 +1889,8 @@ impl PastRows<'_> {
         if std::mem::take(&mut self.used_old) {
             self.old_row = None;
             let old_rows = self.old_rows;
-            let next = |range: &RowRange| old_rows.next_key(self.table, range, self.direction);
+            let next =
+                |range: &RowRange| old_rows.next_key(self.at, self.table, range, self.direction);
             self.old = self.rest.as_ref().and_then(next);
             self.rest = match (&self.old, self.rest.take()) {
                 (Some(key), Some(range)) => Some(range.beyond(&key.key, self.direction)),

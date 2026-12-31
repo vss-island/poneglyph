@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::thread::available_parallelism;
@@ -376,7 +376,10 @@ struct Statement {
 const LARGE_STATEMENT: usize = 8 << 10;
 
 /// Runs a statement whose text has `len` bytes. If it panics, only this connection ends.
-async fn run<T>(len: usize, statement: impl Future<Output = T>) -> PgWireResult<T> {
+///
+/// It is pinned, because each function that takes a future by value makes room for it twice. All of that is copied when the
+/// library puts it into a box, for every statement.
+async fn run<T>(len: usize, statement: Pin<&mut impl Future<Output = T>>) -> PgWireResult<T> {
     let statement = async {
         if len > LARGE_STATEMENT {
             block_in_place(|| Handle::current().block_on(statement))
@@ -528,14 +531,14 @@ impl Connection {
         let mut session = self.session.lock().await;
         let (outcomes, error) = match message {
             PgWireFrontendMessage::CopyData(copy) => {
-                let result = run(copy.data.len(), session.copy_data(&copy.data)).await?;
+                let result = run(copy.data.len(), pin!(session.copy_data(&copy.data))).await?;
                 match result {
                     Ok(()) => return Ok(()),
                     Err(e) => (Vec::new(), Some(e)),
                 }
             }
             // How much work this is isn't known.
-            PgWireFrontendMessage::CopyDone(_) => run(usize::MAX, session.end_copy()).await?,
+            PgWireFrontendMessage::CopyDone(_) => run(usize::MAX, pin!(session.end_copy())).await?,
             PgWireFrontendMessage::CopyFail(fail) => {
                 (Vec::new(), Some(session.stop_copy(&fail.message)))
             }
@@ -662,7 +665,8 @@ impl SimpleQueryHandler for Connection {
         }
         client.set_state(PgWireConnectionState::QueryInProgress);
         let mut session = self.session(client.transaction_status()).await;
-        let (outcomes, error) = run(query.query.len(), session.run_script(&query.query)).await?;
+        let (outcomes, error) =
+            run(query.query.len(), pin!(session.run_script(&query.query))).await?;
         if error.is_some() && self.client.is_terminated() {
             return Err(ended());
         }
@@ -832,24 +836,26 @@ impl ExtendedQueryHandler for Connection {
     {
         let mut session = self.session(client.transaction_status()).await;
         let statement = &portal.statement.statement;
-        let execute = async {
-            let known = &statement.prepared.params;
-            let mut params = parameters(portal, &session.newest_types(known));
-            // Another node can have added the label.
-            if let Err(e) = &params
-                && session.has_newer_types(known, e)
-            {
-                params = parameters(portal, &session.newest_types(known));
-            }
-            match params {
-                Ok(params) => session.execute(&statement.prepared, &params).await,
-                Err(e) => {
-                    session.fail();
-                    Err(e)
+        let outcome = {
+            let execute = pin!(async {
+                let known = &statement.prepared.params;
+                let mut params = parameters(portal, &session.newest_types(known));
+                // Another node can have added the label.
+                if let Err(e) = &params
+                    && session.has_newer_types(known, e)
+                {
+                    params = parameters(portal, &session.newest_types(known));
                 }
-            }
+                match params {
+                    Ok(params) => session.execute(&statement.prepared, &params).await,
+                    Err(e) => {
+                        session.fail();
+                        Err(e)
+                    }
+                }
+            });
+            run(statement.len, execute).await?
         };
-        let outcome = run(statement.len, execute).await?;
         match outcome {
             Ok(Outcome::CopyOut {
                 format,
@@ -893,7 +899,7 @@ impl Connection {
                 }
             }
         };
-        let prepared = run(sql.len(), prepare).await?;
+        let prepared = run(sql.len(), pin!(prepare)).await?;
         Ok(Some(Statement {
             prepared: prepared.map_err(user_error)?,
             len: sql.len(),
