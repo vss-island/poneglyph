@@ -223,5 +223,17 @@ DELETE FROM s
 statement ok
 ROLLBACK
 
+# This is only a value.
+statement ok
+SET SESSION application_name = deferrable
+
+query ?
+SHOW application_name
+----
+deferrable
+
+statement ok
+RESET application_name
+
 statement ok
 DROP TABLE s

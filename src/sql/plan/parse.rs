@@ -821,7 +821,9 @@ fn with_modes(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         };
         let has_modes = has(0, Keyword::BEGIN)
             || has(0, Keyword::START)
-            || has(0, Keyword::SET) && (has(1, Keyword::TRANSACTION) || has(1, Keyword::SESSION));
+            || has(0, Keyword::SET)
+                && (has(1, Keyword::TRANSACTION)
+                    || has(1, Keyword::SESSION) && has(2, Keyword::CHARACTERISTICS));
         if !has_modes {
             continue;
         }
