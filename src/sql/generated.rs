@@ -108,12 +108,18 @@ impl Table {
         Known::with_table(only, &table.encode())
     }
 
-    /// The rows from before a column was added whose value doesn't fit into it.
-    pub fn without_value(self: &Arc<Self>, column: usize) -> Option<Select> {
+    /// The rows whose value doesn't fit into a column that was added, or that an index now needs. With `only`, just those
+    /// with `true` in that column count.
+    pub fn without_value(self: &Arc<Self>, column: usize, only: Option<usize>) -> Option<Select> {
         let is_null = |e: Expr| Box::new(Expr::IsNull(e.into()));
         // An error in here is what the client has to know.
         let has_none = is_null(self.columns[column].generated()?.value.clone());
-        let filter = Expr::And(Expr::Not(has_none).into(), is_null(Expr::Column(column)));
+        let mut filter = Expr::And(Expr::Not(has_none).into(), is_null(Expr::Column(column)));
+        if let Some(only) = only {
+            // Nothing is worked out for the other rows, whatever the filter is taken apart into.
+            let when = (Expr::Column(only), filter);
+            filter = Expr::Case(vec![when], Expr::Const(Value::Bool(false)).into());
+        }
         Some(Select {
             filter: Some(filter),
             limit: Some(Expr::Const(Value::Int(1))),
@@ -123,11 +129,33 @@ impl Table {
 
     /// Finishes a new row, whose other values have all been through [`Self::check`].
     pub fn finish_row(&self, row: &mut [Value]) -> Result<(), SqlError> {
+        let mut failed = Vec::new();
         for (index, generated) in self.generated() {
-            let value = generated.value.eval(&|i: usize| row[i].clone())?;
-            row[index] = self.check_generated(index, value)?;
+            let value = generated.value.eval(&|i: usize| row[i].clone());
+            row[index] = match value.and_then(|value| self.check_generated(index, value)) {
+                Ok(value) => value,
+                Err(error) if self.columns[index].is_dropped() => {
+                    failed.push((index, error));
+                    Value::Null
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        for (column, error) in failed {
+            if self.needs_computed(column, row) {
+                return Err(error);
+            }
         }
         self.check_row(row)
+    }
+
+    /// Whether a row has to have a value in this hidden column. An index with `WHERE` doesn't need one for the rows that it
+    /// leaves out, so an expression can fail for them. The column then has a null.
+    fn needs_computed(&self, column: usize, row: &[Value]) -> bool {
+        let has_it = |i: &&TableIndex| i.only == Some(column) || i.columns.contains(&column);
+        let mut indexes = self.indexes.iter().filter(has_it).peekable();
+        let is_in = |only: usize| only == column || row[only] == Value::Bool(true);
+        indexes.peek().is_none() || indexes.any(|index| index.only.is_none_or(is_in))
     }
 
     /// Puts in what a stored row doesn't have, because it ends before the column of this place.

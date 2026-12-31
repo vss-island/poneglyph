@@ -3082,8 +3082,19 @@ impl Open {
             check_types_last(table)?;
             let of_before = catalog.table_with(unchecked_table);
             let before = of_before.map_or(0, |table| table.columns.len());
-            for index in before..table.columns.len() {
-                self.check_generated(db, table, index)?;
+            // The hidden columns of indexes can be older, and then have nulls for the rows that no other index needs.
+            for index in (before..table.columns.len()).filter(|i| !table.columns[*i].is_dropped()) {
+                self.check_generated(db, table, index, None)?;
+            }
+            for (_, index) in &indexes {
+                if let Some(only) = index.only.filter(|only| *only >= before) {
+                    self.check_generated(db, table, only, None)?;
+                }
+                for column in &index.columns {
+                    if table.columns[*column].is_dropped() {
+                        self.check_generated(db, table, *column, index.only)?;
+                    }
+                }
             }
         }
         for (name, index) in indexes {
@@ -3109,14 +3120,16 @@ impl Open {
         Ok((is_changed, unchecked))
     }
 
-    /// Fails if a new column that is worked out has no value for one of the rows that are there.
+    /// Fails if a column that is worked out has no value for one of the rows that are there, or that are in an index with this
+    /// condition.
     fn check_generated(
         &self,
         db: &Database,
         table: &Arc<Table>,
         column: usize,
+        only: Option<usize>,
     ) -> Result<(), SqlError> {
-        let Some(search) = table.without_value(column) else {
+        let Some(search) = table.without_value(column, only) else {
             return Ok(());
         };
         let found = select::run_with_answers(db, &search, &[], &self.started_at, None, &self.own)?;

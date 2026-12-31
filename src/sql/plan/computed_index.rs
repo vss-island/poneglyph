@@ -3,6 +3,9 @@
 //! The table gets a column for each, which is worked out like one with `GENERATED ALWAYS AS (…) STORED`, but nobody can see
 //! it. So an index only ever has columns. A query uses it because [`Select::use_computed`] replaces the expression with the
 //! column. An index with `WHERE` only has the rows with `true` in the column of the condition, see [`Expr::says`].
+//!
+//! For rows that no index with an expression has, the expression can fail, such as `10 / n` in an index `WHERE n <> 0`. Their
+//! column has a null then. So a query only uses the column if one of these indexes has all rows that it looks for.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use super::check::{bind_fixed, without_table};
 use super::parse::parse_expression;
 use super::schema::with_schemas_of_types;
 use super::{Conflict, Relation, Select, SortKey};
-use crate::sql::catalog::{Column, Default, Table, TableIndex};
+use crate::sql::catalog::{Column, Default, Table, TableIndex, to_stored};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
@@ -123,6 +126,10 @@ impl Draft<'_> {
             let what = "an index that names a type that no column of the table has";
             return Err(SqlError::unsupported(what));
         }
+        if to_stored(ty).is_none() {
+            let what = format!("an index on an expression of the type {}", ty.name());
+            return Err(SqlError::unsupported(what).hint("Convert it to another type."));
+        }
         let new = Generated::new(sql, value);
         let mut reads = new.reads.iter().map(|read| &self.table.columns[*read]);
         if reads.any(|other| other.generated().is_some()) {
@@ -179,7 +186,7 @@ impl Select {
         let [Relation::Table(table)] = &self.tables[..] else {
             return;
         };
-        for (index, value) in table.values_in_indexes() {
+        for (index, value) in table.values_in_indexes(self.filter.as_ref()) {
             let mut replace = |e: &mut Expr| {
                 if e.is_identical(&value) {
                     *e = Expr::Column(index);
@@ -218,23 +225,32 @@ impl TableIndex {
             return true;
         }
         // The filter can have hidden columns already, see `Select::use_computed`.
-        let mut condition = condition.value.clone();
-        for (index, value) in table.values_in_indexes() {
-            condition.visit(&mut |e| {
-                if e.is_identical(&value) {
-                    *e = Expr::Column(index);
-                }
-            });
-        }
-        filter.says(&condition)
+        let mut filter = filter.clone();
+        let mut has_hidden = false;
+        filter.visit(&mut |e| {
+            if let Expr::Column(index) = *e
+                && let Some((_, hidden)) = table.computed().find(|(i, _)| *i == index)
+            {
+                *e = hidden.value.clone();
+                has_hidden = true;
+            }
+        });
+        has_hidden && filter.says(&condition.value)
     }
 }
 
 impl Table {
-    /// The hidden columns that indexes find rows by, and their values. If one is a part of another, it comes after that.
-    fn values_in_indexes(&self) -> Vec<(usize, Expr)> {
-        let in_index = |index: usize| self.indexes.iter().any(|i| i.columns.contains(&index));
-        let computed = self.computed().filter(|(index, _)| in_index(*index));
+    /// The hidden columns that indexes find rows by, and their values, as far as they have one for each row that matches a
+    /// filter. If one is a part of another, it comes after that.
+    fn values_in_indexes(&self, filter: Option<&Expr>) -> Vec<(usize, Expr)> {
+        let mut computed = self.computed().peekable();
+        if computed.peek().is_none() {
+            return Vec::new();
+        }
+        let indexes = self.indexes.iter();
+        let usable: Vec<_> = indexes.filter(|i| i.has_all(self, filter)).collect();
+        let in_index = |index: usize| usable.iter().any(|i| i.columns.contains(&index));
+        let computed = computed.filter(|(index, _)| in_index(*index));
         let mut computed: Vec<_> = computed.map(|(i, g)| (i, g.value.clone())).collect();
         computed.sort_by_cached_key(|(_, value)| {
             let mut size = 0;

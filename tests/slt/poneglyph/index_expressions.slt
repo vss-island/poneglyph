@@ -97,3 +97,7 @@ select pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid, 1, true), indexp
 
 statement ok
 reset search_path
+
+# A column that is stored can't have this type.
+statement error (0A000)
+create index on things (pg_typeof(id))
