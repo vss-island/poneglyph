@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
+use super::computed_index::conflict_with;
 use super::from::{plan_from_and, plan_table};
-use super::parse::{PUT, parse};
+use super::parse::{PUT, conflict_target, parse};
 use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
@@ -167,29 +168,20 @@ pub(super) fn plan_insert(
                         .hint("For example, ON CONFLICT (id) DO UPDATE."));
                 }
                 None => Conflict::Any,
-                Some(ast::ConflictTarget::Columns {
-                    columns,
-                    predicate: None,
-                }) => {
-                    let mut named: Vec<_> =
-                        columns.iter().map(|c| table.column(&name_of(c))).collect();
-                    named.sort();
-                    named.dedup();
-                    let is_same = |columns: &[usize]| {
-                        let mut columns: Vec<_> = columns.iter().map(|i| Some(*i)).collect();
-                        columns.sort();
-                        columns == named
-                    };
-                    // Until then, it isn't there yet.
-                    let mut uniques = table.uniques().filter(|(_, unique)| unique.is_filled);
-                    if is_same(&table.key) {
-                        Conflict::Key
-                    } else if let Some((index, _)) = uniques.find(|(i, _)| is_same(&i.columns)) {
-                        Conflict::Unique(index.number)
-                    } else {
-                        let message = "ON CONFLICT must name the columns of the primary key or of a UNIQUE constraint";
-                        return Err(SqlError::new(code::BAD_REFERENCE, message));
+                Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+                    let (keys, condition) = conflict_target(columns, predicate.as_ref());
+                    let types = binder.types;
+                    // The expressions name it as the rest of the statement does.
+                    let mut called = table.clone();
+                    if insert.table_alias.is_some() {
+                        Arc::make_mut(&mut called).name = alias.as_str().into();
                     }
+                    conflict_with(&called, &keys, condition, types)?.ok_or_else(|| {
+                        let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+                        SqlError::new(code::BAD_REFERENCE, message).hint(
+                            "It must have the columns, the expressions and the condition of the primary key, of a UNIQUE constraint or of a UNIQUE index.",
+                        )
+                    })?
                 }
                 Some(_) => return Err(unsupported_clause(insert)),
             };
@@ -653,13 +645,15 @@ fn plan_change(
     {
         needs::note(Need::of(&table.name, Rights::SELECT));
     }
+    let mut rows = Select {
+        output,
+        filter,
+        subqueries: binder.subqueries,
+        ..rows
+    };
+    rows.use_computed();
     Ok(Change {
-        rows: Select {
-            output,
-            filter,
-            subqueries: binder.subqueries,
-            ..rows
-        },
+        rows,
         table,
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,

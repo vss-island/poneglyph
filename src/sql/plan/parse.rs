@@ -123,7 +123,8 @@ fn parse_with<T: VisitMut>(
     let dialect = PostgreSqlDialect {};
     let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_conflicts(with_operators(with_signs(with_cursors(tokens))));
+    let tokens = with_operators(with_signs(with_cursors(tokens)));
+    let tokens = with_targets(with_conflicts(tokens));
     let tokens = with_likes(with_patterns(with_whole_tables(tokens)));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
@@ -827,14 +828,22 @@ fn with_modes(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         if !has_modes {
             continue;
         }
-        for i in (1..words.len()).filter(|i| has(*i, Keyword::DEFERRABLE)) {
+        // The places of the words so far that stay.
+        let mut left: Vec<usize> = Vec::new();
+        for i in 0..words.len() {
+            if left_out.contains(&words[i]) {
+                continue;
+            }
+            left.push(words[i]);
+            if i == 0 || !has(i, Keyword::DEFERRABLE) {
+                continue;
+            }
             let first = i - usize::from(has(i - 1, Keyword::NOT));
             let is_comma = |place: &&usize| tokens[**place].token == Token::Comma;
+            left.truncate(left.len() - (i + 1 - first));
             // One comma goes too: that before it, or that after it if it is the first of those that are left.
-            let mut earlier = words[..first].iter().rev();
-            let before = earlier.find(|place| !left_out.contains(place));
-            let comma = before.filter(is_comma);
-            let comma = comma.or_else(|| words.get(i + 1).filter(is_comma)).copied();
+            let comma = left.pop_if(|place| tokens[*place].token == Token::Comma);
+            let comma = comma.or_else(|| words.get(i + 1).filter(is_comma).copied());
             left_out.extend(words[first..=i].iter().copied().chain(comma));
         }
     }
@@ -1050,6 +1059,107 @@ fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         all.push(token);
     }
     all
+}
+
+/// The column that `ON CONFLICT` has instead of expressions, and the same if there is a `WHERE`.
+pub(super) const KEYS: &str = "\0keys";
+pub(super) const KEYS_WHERE: &str = "\0keys where";
+
+/// Makes `ON CONFLICT ("\0keys") WHERE ARRAY[lower(a), b]` out of `ON CONFLICT (lower(a), b)`, because the parser only knows
+/// columns there. A condition becomes the last item.
+fn with_targets(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |t: &TokenWithSpan, word| keyword(&t.token) == word;
+    if !tokens.iter().any(|t| is(t, Keyword::CONFLICT)) {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len());
+    let mut rest = tokens.as_slice();
+    while let Some((token, after)) = rest.split_first() {
+        rest = after;
+        result.push(token.clone());
+        if is(token, Keyword::CONFLICT)
+            && let Some((new, after)) = target_with_expressions(after)
+        {
+            result.extend(new.into_iter().map(|t| TokenWithSpan::new(t, token.span)));
+            rest = after;
+        }
+    }
+    result
+}
+
+/// What stands for the target at the beginning of `tokens`, and what comes after it. `None` if it only has columns.
+fn target_with_expressions(tokens: &[TokenWithSpan]) -> Option<(Vec<Token>, &[TokenWithSpan])> {
+    let is_space = |t: &&TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    let start = tokens.iter().position(|t| !is_space(&t))?;
+    if tokens[start].token != Token::LParen {
+        return None;
+    }
+    let mut depth = 0;
+    let length = tokens[start..].iter().position(|t| {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let (keys, after) = tokens[start + 1..].split_at(length - 1);
+    let after = &after[1..];
+    if keys
+        .iter()
+        .all(|t| matches!(t.token, Token::Word(_) | Token::Comma) || is_space(&t))
+    {
+        return None;
+    }
+    let mut depth = 0;
+    let end = after.iter().position(|t| {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && keyword(&t.token) == Keyword::DO
+    })?;
+    let (condition, after) = after.split_at(end);
+    let mut words = condition.iter().skip_while(is_space);
+    let has_condition = match words.next() {
+        None => false,
+        Some(t) if keyword(&t.token) == Keyword::WHERE => true,
+        Some(_) => return None,
+    };
+    let mark = Word {
+        value: if has_condition { KEYS_WHERE } else { KEYS }.into(),
+        quote_style: Some('"'),
+        keyword: Keyword::NoKeyword,
+    };
+    let mut new = vec![Token::LParen, Token::Word(mark), Token::RParen];
+    new.extend([Token::make_keyword("WHERE"), Token::make_keyword("ARRAY")]);
+    new.push(Token::LBracket);
+    new.extend(keys.iter().map(|t| t.token.clone()));
+    if has_condition {
+        new.push(Token::Comma);
+        new.extend(words.map(|t| t.token.clone()));
+    }
+    new.push(Token::RBracket);
+    Some((new, after))
+}
+
+/// The columns and expressions of `ON CONFLICT`, and its condition.
+pub(super) fn conflict_target<'a>(
+    columns: &'a [ast::Ident],
+    predicate: Option<&'a Ast>,
+) -> (Vec<Ast>, Option<&'a Ast>) {
+    match (columns, predicate) {
+        ([mark], Some(Ast::Array(all))) if mark.value == KEYS => (all.elem.clone(), None),
+        ([mark], Some(Ast::Array(all))) if mark.value == KEYS_WHERE => {
+            let (condition, keys) = all.elem.split_last().expect("it has one");
+            (keys.to_vec(), Some(condition))
+        }
+        _ => {
+            let columns = columns.iter().cloned().map(Ast::Identifier);
+            (columns.collect(), predicate)
+        }
+    }
 }
 
 /// Puts an option that changes nothing into `EXPLAIN (SELECT …) …`, because the parser takes the query for a list of

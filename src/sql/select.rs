@@ -479,20 +479,21 @@ fn find_rows(
 }
 
 /// Reads some columns of the next rows on a shard, in the order of their keys, beginning with `start`. Leaves out rows
-/// with a null in one of the first `not_null` columns. After the columns comes the posting time.
+/// that `index` has no entry for, whose columns must come first. After the columns comes the posting time.
 ///
 /// If there are fewer than `count`, these were the last.
 pub(super) fn next_rows(
     db: &Database,
     table: &Arc<Table>,
     (shard, start): (ShardId, Vec<u8>),
-    (columns, not_null): (&[usize], usize),
+    (columns, index): (&[usize], &TableIndex),
     count: usize,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let columns = columns.iter().copied().chain([table.columns.len()]);
     let output: Vec<_> = columns.map(Expr::Column).collect();
     let is_set = |e: &Expr| Expr::Not(Box::new(Expr::IsNull(Box::new(e.clone()))));
-    let filter = output[..not_null].iter().map(is_set);
+    let filter = output[..index.columns.len()].iter().map(is_set);
+    let filter = filter.chain(index.only.map(Expr::Column));
     let filter = filter.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)));
     let select = Select {
         filter,
@@ -524,14 +525,21 @@ pub(super) fn next_rows(
 pub(super) fn is_there_twice(
     db: &Database,
     table: &Arc<Table>,
-    columns: &[usize],
+    index: &TableIndex,
     values: &[Value],
 ) -> Result<bool, SqlError> {
     let mut select = Select::simple(table, vec![Expr::Const(Value::Bool(true))]);
-    select.filter = has_values(columns, values);
+    select.filter = has_entry(index, values);
     select.limit = Some(Expr::Const(Value::Int(2)));
     let rows = run(db, &select, &[], &Value::Null, &OwnRows::default())?;
     Ok(rows.len() == 2)
+}
+
+/// The condition that a row has an entry with these values in an index.
+pub(super) fn has_entry(index: &TableIndex, values: &[Value]) -> Option<Expr> {
+    let equal = has_values(&index.columns, values);
+    let conditions = equal.into_iter().chain(index.only.map(Expr::Column));
+    conditions.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
 }
 
 /// The condition that a row has these values in these columns.
@@ -912,6 +920,15 @@ fn fetch_after(
         );
         return Err(SqlError::new(code::SERIALIZATION, message).hint("Run the transaction again."));
     }
+    let rewritten = match &select.tables[0] {
+        Relation::Table(table) if table.computed().next().is_some() => {
+            let mut select = Select::clone(select);
+            select.use_computed();
+            Some(Arc::new(select))
+        }
+        _ => None,
+    };
+    let select = rewritten.as_ref().unwrap_or(select);
     let table = match &select.tables[0] {
         Relation::Table(_) if select.must_run_here(db) => {
             return fetch_for_names(db, select, needed, lookup, memory, own, reading);

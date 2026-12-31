@@ -8,11 +8,13 @@
 //! short while ago. A read at a time can find entries that its rows didn't have then, but it never misses one. So
 //! it has to compare each with the row, see [`Index::fits`].
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::record::take;
 use crate::sql::addition::load_row;
+use crate::sql::catalog::Table;
 use crate::sql::value::{Type, Value};
 use crate::types::{RowKey, RowRange};
 
@@ -25,8 +27,7 @@ pub(crate) struct Index {
     pub number: TableNumber,
     pub table: TableNumber,
     pub columns: Arc<[u16]>,
-    /// See [`missing_values`].
-    pub missing: Arc<[u8]>,
+    pub known: Known,
     /// Reads of an earlier time can't use it. That is when the shard logged that there is this index, because what
     /// was removed before that isn't known. If additions from before the index are posted later, it is the time of the last
     /// one. They can come in another order, and then the entries that a row had between two of them aren't known.
@@ -61,22 +62,28 @@ pub(crate) struct IndexEntry {
 }
 
 impl Index {
-    /// The entry for a row with its key as in its [`RowKey`], or `None` if that can't be read.
-    pub fn entry(&self, key: &[u8], row: &[u8]) -> Option<IndexEntry> {
-        let mut row = load_row(row)?;
-        if !self.missing.is_empty() {
-            let count = row.len();
-            let mut missing = &*self.missing;
-            while !missing.is_empty() {
-                let column = usize::from(u16::from_le_bytes(take(&mut missing)?));
-                let value = Value::load(&mut missing)?;
-                if column >= count {
-                    row.resize(row.len().max(column + 1), Value::Null);
-                    row[column] = value;
-                }
-            }
-        }
-        Some(self.entry_of(key, &row))
+    /// The entry for a row with its key as in its [`RowKey`], or `None` if that can't be read. Inside that, there is `None`
+    /// if the index leaves the row out.
+    pub fn entry(&self, key: &[u8], row: &[u8]) -> Option<Option<IndexEntry>> {
+        let known = self.known.parsed(&self.columns)?;
+        let row = known.row(row)?;
+        let is_in = known.only.is_none_or(|column| {
+            let value = row.get(usize::from(column));
+            value == Some(&Value::Bool(true))
+        });
+        Some(is_in.then(|| self.entry_of(key, &row)))
+    }
+
+    /// Whether the entries depend on a column, as far as the shard knows.
+    pub fn reads(&self, column: u16) -> bool {
+        // Values that short rows lack can be worked out from other columns.
+        let is_needed = |known: &Parsed| {
+            let table = known.table.as_ref();
+            let is_marked =
+                |(_, reads): &(_, Vec<bool>)| reads.get(usize::from(column)) == Some(&true);
+            known.only == Some(column) || table.is_some_and(is_marked)
+        };
+        self.columns.contains(&column) || self.known.parsed(&self.columns).is_none_or(is_needed)
     }
 
     fn entry_of(&self, key: &[u8], row: &[Value]) -> IndexEntry {
@@ -95,7 +102,9 @@ impl Index {
 
     /// Whether a row has an entry with this key.
     pub fn fits(&self, entry: &[u8], key: &[u8], row: &[u8]) -> bool {
-        self.entry(key, row).is_some_and(|e| e.key == entry)
+        self.entry(key, row)
+            .flatten()
+            .is_some_and(|e| e.key == entry)
     }
 
     /// The table that the entries are in among the old rows. The number of an index can also be that of a table, see
@@ -128,15 +137,132 @@ impl IndexEntry {
     }
 }
 
-/// What an index knows of columns that were added to a table when it had rows. These rows don't have the columns, and
-/// mean the given values. Nulls can be left out.
-pub(crate) fn missing_values<'a>(columns: impl Iterator<Item = (u16, &'a Value)>) -> Arc<[u8]> {
-    let mut out = Vec::new();
-    for (column, value) in columns.filter(|(_, value)| !value.is_null()) {
-        out.extend(column.to_le_bytes());
-        value.store(&mut out);
+/// What an index knows of its table, besides the columns. It is stored as it is here.
+#[derive(Clone)]
+pub(crate) struct Known {
+    bytes: Arc<[u8]>,
+    parsed: Arc<OnceLock<Option<Parsed>>>,
+}
+
+#[derive(Default)]
+struct Parsed {
+    /// Only rows that have `true` in this column get an entry.
+    only: Option<u16>,
+    /// See [`Known::new`].
+    missing: Vec<(u16, Value)>,
+    /// The table as it was when it got the index, and the columns that the index needs.
+    table: Option<(Table, Vec<bool>)>,
+}
+
+/// Comes before [`Parsed::only`]. No column has such a number.
+const ONLY: u16 = u16::MAX - 1;
+/// Comes before the definition of the table.
+const TABLE: u16 = u16::MAX;
+
+impl Known {
+    /// Columns can be added to a table when it has rows. These rows end before such columns, and mean the values that are
+    /// given here. Nulls can be left out.
+    pub fn new<'a>(only: Option<u16>, missing: impl Iterator<Item = (u16, &'a Value)>) -> Self {
+        let mut out = Self::only_bytes(only);
+        for (column, value) in missing.filter(|(_, value)| !value.is_null()) {
+            out.extend(column.to_le_bytes());
+            value.store(&mut out);
+        }
+        Self::from_bytes(out.into())
     }
-    out.into()
+
+    /// The same if what is missing has to be worked out from the rest of the row. The definition of the table says how.
+    pub fn with_table(only: Option<u16>, definition: &[u8]) -> Self {
+        let mut out = Self::only_bytes(only);
+        out.extend(TABLE.to_le_bytes());
+        out.extend(definition);
+        Self::from_bytes(out.into())
+    }
+
+    fn only_bytes(only: Option<u16>) -> Vec<u8> {
+        let only = only.map(|column| [ONLY.to_le_bytes(), column.to_le_bytes()].concat());
+        only.unwrap_or_default()
+    }
+
+    pub fn from_bytes(bytes: Arc<[u8]>) -> Self {
+        Self {
+            bytes,
+            parsed: Arc::default(),
+        }
+    }
+
+    /// Whether there is more in the bytes than values.
+    pub fn has_more(bytes: &[u8]) -> bool {
+        let first = bytes.first_chunk().map(|first| u16::from_le_bytes(*first));
+        first.is_some_and(|first| first >= ONLY)
+    }
+
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    fn parsed(&self, columns: &[u16]) -> Option<&Parsed> {
+        let parsed = self
+            .parsed
+            .get_or_init(|| Parsed::new(&self.bytes, columns));
+        parsed.as_ref()
+    }
+}
+
+impl Parsed {
+    fn new(mut bytes: &[u8], columns: &[u16]) -> Option<Self> {
+        let mut parsed = Self::default();
+        while !bytes.is_empty() {
+            match u16::from_le_bytes(take(&mut bytes)?) {
+                ONLY => parsed.only = Some(u16::from_le_bytes(take(&mut bytes)?)),
+                TABLE => {
+                    let definition = std::mem::take(&mut bytes);
+                    let table = Table::decode(TableNumber::new(0), "", definition)?;
+                    let mut reads = vec![false; table.columns.len()];
+                    for column in columns.iter().chain(&parsed.only) {
+                        *reads.get_mut(usize::from(*column))? = true;
+                    }
+                    table.mark_needed(&mut reads);
+                    parsed.table = Some((table, reads));
+                }
+                column => parsed.missing.push((column, Value::load(&mut bytes)?)),
+            }
+        }
+        Some(parsed)
+    }
+
+    /// The values that the index needs, and maybe others.
+    fn row(&self, stored: &[u8]) -> Option<Vec<Value>> {
+        if let Some((table, reads)) = &self.table {
+            let mut row = vec![Value::Null; reads.len()];
+            table.decode_columns(stored, reads, &mut row)?;
+            return Some(row);
+        }
+        let mut row = load_row(stored)?;
+        let count = row.len();
+        for (column, value) in &self.missing {
+            let column = usize::from(*column);
+            if column >= count {
+                row.resize(row.len().max(column + 1), Value::Null);
+                row[column] = value.clone();
+            }
+        }
+        Some(row)
+    }
+}
+
+impl PartialEq for Known {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Known {}
+
+impl fmt::Debug for Known {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Known({:?})", self.bytes)
+    }
 }
 
 /// Adds the form that a value has in an entry. The order is that of the values, and null is the last.
@@ -187,7 +313,7 @@ mod tests {
             number: TableNumber::new(9),
             table: TableNumber::new(1),
             columns: [2, 0].into(),
-            missing: [].into(),
+            known: Known::from_bytes([].into()),
             usable_from: Time::ZERO,
             progress: Progress::Ready,
         }
@@ -227,17 +353,42 @@ mod tests {
     #[test]
     fn a_row_from_before_a_column_was_added_has_an_entry_with_its_value() {
         let values = [Value::Int(8), Value::Int(9), Value::Null];
-        let missing = missing_values((1..).zip(&values));
-        let index = Index { missing, ..index() };
+        let known = Known::new(None, (1..).zip(&values));
+        let index = Index { known, ..index() };
         let entry = |row: &[Value]| {
             let stored = crate::sql::catalog::encode_row(row);
-            index.entry(b"row", &stored).unwrap()
+            index.entry(b"row", &stored).unwrap().unwrap()
         };
         let full = |third| index.entry_of(b"row", &[Value::Int(1), Value::Int(8), third]);
         assert_eq!(entry(&[Value::Int(1)]), full(Value::Int(9)));
         assert_eq!(entry(&[Value::Int(1), Value::Int(8)]), full(Value::Int(9)));
         let with_null = [Value::Int(1), Value::Int(8), Value::Null];
         assert_eq!(entry(&with_null), full(Value::Null));
+    }
+
+    #[test]
+    fn an_index_can_leave_out_rows() {
+        let values = [Value::Bool(true)];
+        // The third column says which, and rows without it mean true.
+        let known = Known::new(Some(2), (2..).zip(&values));
+        assert!(Known::has_more(known.bytes()));
+        let known = Known::from_bytes(known.bytes().clone());
+        let columns = [0].into();
+        let index = Index {
+            known,
+            columns,
+            ..index()
+        };
+        assert!(index.reads(0) && !index.reads(1) && index.reads(2));
+        let has_entry = |row: &[Value]| {
+            let stored = crate::sql::catalog::encode_row(row);
+            index.entry(b"row", &stored).unwrap().is_some()
+        };
+        let [one, two] = [1, 2].map(Value::Int);
+        assert!(has_entry(&[one.clone(), two.clone()]));
+        assert!(has_entry(&[one.clone(), two.clone(), Value::Bool(true)]));
+        assert!(!has_entry(&[one.clone(), two.clone(), Value::Bool(false)]));
+        assert!(!has_entry(&[one, two, Value::Null]));
     }
 
     #[test]

@@ -500,7 +500,7 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) MATCH FULL)",
         "CREATE TABLE u AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
-        "CREATE UNIQUE INDEX i ON t (b) WHERE b > 1",
+        "CREATE INDEX i ON t (b DESC)",
         "SELECT varchar(1) 'abc'",
         "INSERT INTO t (other.a) VALUES (1)",
         "SET TIME ZONE 'Asia/Kolkata'",

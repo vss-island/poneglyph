@@ -669,13 +669,16 @@ fn serializable_transactions_are_like_one_after_the_other() {
 }
 
 /// Statements that read `t` in all kinds of ways. The result of each depends on row 2 and on whether there is a row 3.
-const WAYS_TO_READ: [&str; 29] = [
+const WAYS_TO_READ: [&str; 32] = [
     "SELECT * FROM t WHERE id IN (2, 3)",
     "SELECT * FROM t WHERE id > 1",
     "SELECT * FROM t WHERE g = 1",
     "SELECT * FROM t WHERE g IN (3, 1, 2)",
     "SELECT * FROM t WHERE g IN (-5, 1, 7)",
     "SELECT * FROM t WHERE n > 15",
+    "SELECT * FROM t WHERE g + n > 20",
+    "SELECT * FROM t WHERE n + 1 > 20 AND g > 0",
+    "SELECT max(n + 1) FROM t WHERE g > 0",
     "SELECT * FROM t ORDER BY id DESC LIMIT 5",
     "SELECT * FROM t ORDER BY id OFFSET 1",
     "SELECT count(*) FROM t",
@@ -718,6 +721,7 @@ fn every_way_to_read_is_checked_at_the_commit() {
         writer
             .run(
                 "CREATE TABLE t (id int PRIMARY KEY, g int, n int); CREATE INDEX ON t (g); \
+                 CREATE INDEX ON t ((g + n)); CREATE INDEX ON t ((n + 1)) WHERE g > 0; \
                  CREATE TABLE o (id int PRIMARY KEY, n int); CREATE TABLE log (n int); \
                  CREATE VIEW v AS SELECT id, n FROM t WHERE g = 1",
             )
@@ -744,6 +748,107 @@ fn every_way_to_read_is_checked_at_the_commit() {
                 };
                 assert_eq!(code, expected, "{way}, then {change:?}");
             }
+        }
+    }
+}
+
+fn database_in(dir: &tempfile::TempDir, shards: u16) -> Arc<Database> {
+    Arc::new(Database::create(dir.path().join("db"), shards).unwrap())
+}
+
+/// A row can also enter or leave an index with a condition, without a change of the values in it.
+#[test]
+fn looks_at_an_index_with_a_condition_notice_what_enters_and_leaves() {
+    let read = "SELECT count(*) FROM t WHERE k = 5 AND is_open";
+    for (change, matters) in [
+        ("UPDATE t SET is_open = true WHERE id = 1", true),
+        ("UPDATE t SET is_open = false WHERE id = 2", true),
+        ("UPDATE t SET n = n + 1 WHERE id = 2", true),
+        ("UPDATE t SET n = n + 1 WHERE id = 1", false),
+        ("UPDATE t SET is_open = true WHERE id = 3", false),
+        ("INSERT INTO t VALUES (4, 5, false, 0)", false),
+        ("INSERT INTO t VALUES (4, 5, true, 0)", true),
+        ("DELETE FROM t WHERE id = 1", false),
+        ("DELETE FROM t WHERE id = 2", true),
+    ] {
+        for shards in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = database_in(&dir, shards);
+            let mut reader = database.connect().unwrap();
+            let mut writer = database.connect().unwrap();
+            writer
+                .run(
+                    "CREATE TABLE t (id int PRIMARY KEY, k int, is_open bool, n int); \
+                     CREATE INDEX ON t (k) WHERE is_open; CREATE TABLE log (n int); \
+                     INSERT INTO t VALUES (1, 5, false, 0), (2, 5, true, 0), (3, 6, false, 0)",
+                )
+                .unwrap();
+            let mut attempt = |change: &str| {
+                reader.run("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+                reader.run(read).unwrap();
+                writer.run(change).unwrap();
+                reader.run("INSERT INTO log VALUES (0)").unwrap();
+                let result = reader.run("COMMIT").map(|_| ());
+                result.map_err(|e| e.code.to_string())
+            };
+            // Until the index is filled, any change matters.
+            let mut tries = 0;
+            while attempt("UPDATE t SET n = n + 1 WHERE id = 1").is_err() {
+                tries += 1;
+                assert!(tries < 500, "the index isn't used");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let code = attempt(change);
+            let expected = match matters {
+                true => Err(CONFLICT.to_string()),
+                false => Ok(()),
+            };
+            assert_eq!(code, expected, "{change}");
+        }
+    }
+}
+
+/// Without a savepoint, only the commit finds it.
+#[test]
+fn a_key_that_was_read_as_free_is_a_conflict_with_a_savepoint_too() {
+    for (read, insert) in [
+        (
+            "SELECT * FROM t WHERE id = 2",
+            "INSERT INTO t VALUES (2, 0)",
+        ),
+        ("SELECT * FROM t WHERE k = 7", "INSERT INTO t VALUES (3, 7)"),
+    ] {
+        for savepoint in ["", "SAVEPOINT a"] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = database_in(&dir, 3);
+            let mut one = database.connect().unwrap();
+            let mut other = database.connect().unwrap();
+            one.run(
+                "CREATE TABLE t (id int PRIMARY KEY, k int UNIQUE); INSERT INTO t VALUES (1, 1)",
+            )
+            .unwrap();
+            let mut attempt = |reads: bool| {
+                one.run("BEGIN ISOLATION LEVEL SERIALIZABLE")?;
+                one.run(if reads {
+                    read
+                } else {
+                    "SELECT * FROM t WHERE id = 1"
+                })?;
+                if reads {
+                    other.run("INSERT INTO t VALUES (2, 7)")?;
+                }
+                one.run(savepoint)?;
+                let result = one.run(insert).and_then(|_| one.run("COMMIT"));
+                if result.is_err() {
+                    one.run("ROLLBACK")?;
+                }
+                result.map(|_| ())
+            };
+            let code = attempt(true).unwrap_err().code;
+            assert_eq!(code, CONFLICT, "{insert} {savepoint}");
+            // It was there all the time now.
+            let code = attempt(false).unwrap_err().code;
+            assert_eq!(code, "23505", "{insert} {savepoint}");
         }
     }
 }

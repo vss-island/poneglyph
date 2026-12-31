@@ -36,7 +36,7 @@ pg_dump --no-owner --no-privileges --schema-only shop | psql -h 127.0.0.1 -q 2>&
 | `CREATE FUNCTION`, `CREATE TRIGGER` | Move what they do into the application, or into `CHECK` and foreign keys |
 | `CREATE EXTENSION` | `gen_random_uuid()` is built in. Leave out the others with `--extension=none`, or ignore the error |
 | Partitions | Make one table instead. Its rows are on several shards anyway |
-| An index with `WHERE`, `DESC` or an expression | Make one without them |
+| An index with `DESC` or `INCLUDE` | Make one without them. It is read in both directions |
 
 ## Give large tables their key first
 

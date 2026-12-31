@@ -48,7 +48,9 @@ impl Target {
 
 /// The values that changed rows give up in columns with a `UNIQUE` constraint.
 pub(super) fn gone_from_uniques(table: &Arc<Table>, found: &[Found]) -> Vec<Gone> {
-    let uniques = table.uniques().map(|(index, unique)| {
+    // No foreign key can refer to one with WHERE.
+    let uniques = table.uniques().filter(|(index, _)| index.only.is_none());
+    let uniques = uniques.map(|(index, unique)| {
         let mut gone = Gone {
             target: Target {
                 of: table.clone(),

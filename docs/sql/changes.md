@@ -39,7 +39,7 @@ SELECT * FROM accounts ORDER BY id;
   3 | Carol |      70
 ```
 
-It can name the columns of the primary key or of a `UNIQUE` constraint. For the primary key, many transactions can add to the same row at
+It can name the columns of the primary key or of a `UNIQUE` constraint, or the [expressions](indexes.md#expressions) and the condition of a `UNIQUE` index. For the primary key, many transactions can add to the same row at
 once, and none has to try again. For a `UNIQUE` constraint, it tries again by itself without `BEGIN` if somebody else takes the value first, and
 otherwise the `COMMIT` fails with the error 40001.
 

@@ -416,8 +416,8 @@ impl Names {
             let columns = relation.columns().iter();
             columns.map(
                 move |column| match has_several && !relation.name().is_empty() {
-                    true => format!("{name}.{}", column.name),
-                    false => column.name.clone(),
+                    true => format!("{name}.{}", column.shown()),
+                    false => column.shown().to_string(),
                 },
             )
         });

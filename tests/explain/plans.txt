@@ -257,6 +257,37 @@ Index Scan using p_pkey on p
   Index Cond: (acc, no) IN (2 values)
   Shards: 2 of 4
 
+EXPLAIN SELECT id FROM e WHERE lower(email) = 'user5'
+Index Scan using e_lower on e
+  Index Cond: lower(email) = 'user5'
+  Shards: 4 of 4
+
+EXPLAIN SELECT id FROM e WHERE n = 1 AND state = 'open'
+Index Scan using e_open on e
+  Index Cond: n = 1
+  Shards: 4 of 4
+  Filter: conditions on state
+
+EXPLAIN SELECT id FROM e WHERE state = 'open'
+Index Scan using e_open on e
+  Shards: 4 of 4
+  Filter: conditions on state
+
+EXPLAIN SELECT id FROM e WHERE n + 1 = 9
+Index Scan using e_next on e
+  Index Cond: n + 1 = 9
+  Shards: 4 of 4
+
+EXPLAIN SELECT id FROM e WHERE n + 1 = 3
+Seq Scan on e
+  Shards: 4 of 4
+  Filter: conditions on n
+
+EXPLAIN SELECT id FROM e WHERE n = 1 AND (state = 'open' OR id = 1)
+Seq Scan on e
+  Shards: 4 of 4
+  Filter: conditions on id, state, n
+
 EXPLAIN SELECT max(id), min(id) FROM a
 Aggregate
   ->  Limit
@@ -288,3 +319,10 @@ Hash Semi Join
               Filter: conditions on amount
   ->  Index Scan using p_pkey on p p_1
         Index Cond: acc = (each value that is needed)
+
+EXPLAIN SELECT max(lower(email)) FROM e
+Aggregate
+  ->  Limit
+        Rows: 1
+        ->  Index Scan using e_lower on e
+              Shards: 4 of 4

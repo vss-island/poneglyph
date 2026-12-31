@@ -51,7 +51,7 @@ The state outside the runs is:
   the number of participants (2), the participants (2 each), the time when the coordinator started it
   (8), the time when this shard held it (8), and its writes as in the log
 - the indexes, unless there is none and nothing was dropped or redefined: a count (4), then for each its number (4), its table (4), the number of
-  columns (2), their positions (2 each), if the highest bit of that number is set the values of short rows as in the log, the time from which on it can be used (8), and 1 (1) if it has all entries. If
+  columns (2), their positions (2 each), if one of the two highest bits of that number is set the values of short rows or what else it knows as in the log, the time from which on it can be used (8), and 1 (1) if it has all entries. If
   it hasn't, 0 (1), length (4) and the first key of the table whose row may have no entry yet
 - the numbers of all tables and indexes that were dropped, unless there is none and nothing was redefined: a count (4), then the numbers (4 each)
 - how often tables and indexes got a new definition, unless none did: a count (4), then for each its number (4) and how
