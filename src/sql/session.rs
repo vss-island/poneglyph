@@ -2350,7 +2350,9 @@ impl Session {
             open.note_looks();
             open.pin_kept();
             // As in Postgres, a statement changes a row only once.
-            found.retain(|row| !open.has_changed_since(&change.table.row_key(&row.old)));
+            if open.own.len() > 0 {
+                found.retain(|row| !open.has_changed_since(&change.table.row_key(&row.old)));
+            }
             let count = found.len();
             let output = returning.map(|returning| {
                 let rows = found.iter().map(|row| {
@@ -2365,6 +2367,10 @@ impl Session {
                 Some(_) => None,
                 None => Step::new(change, params, now, &answers),
             };
+            if alone && open.needs_no_notes(&self.db, change) {
+                open.change_only(&change.table, found, step);
+                return Ok((count, output));
+            }
             let changed: Vec<_> = match open.has_savepoints() {
                 true => found
                     .iter()
@@ -3516,6 +3522,64 @@ impl Open {
             self.sources.push(source);
         }
         Some(count)
+    }
+
+    /// Whether nothing asks which rows a statement by itself has changed: no foreign key, no constraint, and no other
+    /// part of the statement. If it deletes rows, this tells the shards since when that is known.
+    fn needs_no_notes(&mut self, db: &Database, change: &Change) -> bool {
+        let table = &change.table;
+        let is_first = self.writes.is_empty() && self.own.len() == 0 && self.fixed.is_empty();
+        // With others in FROM, the same row can be found twice.
+        let is_simple = table.uniques().next().is_none() && !change.is_joined();
+        if !is_first || !is_simple || self.parts.is_some() {
+            return false;
+        }
+        if let Some(targets) = &change.set {
+            return !targets.iter().any(|target| table.is_special(*target));
+        }
+        let catalog = db.catalog();
+        let has_referrers = catalog.referrers(&table.name).next().is_some();
+        if !has_referrers {
+            // Foreign keys of before are gone, and the shards notice later ones.
+            let unreferenced = &mut self.writes.unreferenced;
+            unreferenced.insert(table.number, catalog.as_of);
+        }
+        !has_referrers
+    }
+
+    /// Does what [`Self::change_rows`] does if [`Self::needs_no_notes`]. Only the commit follows.
+    fn change_only(&mut self, table: &Arc<Table>, found: Vec<Found>, step: Option<Step>) {
+        let number = self.next_step();
+        let step = step.and_then(|step| Some((step.len()?, step)));
+        let mut has_left = false;
+        for row in found {
+            let key = table.row_key(&row.old);
+            let work = step
+                .as_ref()
+                .map(|(len, step)| len + step.work(&row.old, row.new.as_deref()));
+            let is_left =
+                row.posted_at.is_some() && work.is_some_and(|work| self.own.leave_to_shard(work));
+            has_left |= is_left;
+            self.writes.writes.push(match is_left {
+                true => Write::Update {
+                    key,
+                    steps: vec![number],
+                    otherwise: None,
+                },
+                false => Write::ChangeRow {
+                    key,
+                    expected: row.posted_at,
+                    value: row.new.map(|new| encode_row(&new)),
+                },
+            });
+            let source = Source::Row(table.clone(), row.old.into());
+            self.sources.push(source);
+        }
+        if let Some((_, step)) = step
+            && has_left
+        {
+            self.writes.steps.insert(number, Arc::new(step));
+        }
     }
 
     /// Notes what a statement does to the rows that it has found. If a row has a step among `steps`, the shards

@@ -1,16 +1,7 @@
-<div class="hero">
-<img src="images/symbol.svg" alt="" width="168" height="168">
-<div>
-
 # Poneglyph
 
 A SQL database written in Rust. It speaks the protocol of Postgres, spreads its tables over several machines, and is made
 to be good at ledgers.
-
-<p class="actions"><a class="primary" href="start/first-ledger.html">Build your first ledger</a> <a href="sql/support.html">See what SQL works</a></p>
-
-</div>
-</div>
 
 ```sh
 git clone https://github.com/vss-island/poneglyph && cd poneglyph
