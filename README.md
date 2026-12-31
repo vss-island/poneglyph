@@ -2,6 +2,10 @@
 
 # Poneglyph
 
+[![Documentation](https://img.shields.io/badge/docs-vsslog.dev-blue)](https://vsslog.dev/poneglyph/)
+[![CI status](https://github.com/vss-island/poneglyph/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vss-island/poneglyph/actions/workflows/ci.yml?query=branch%3Amain)
+[![License](https://img.shields.io/github/license/vss-island/poneglyph)](https://github.com/vss-island/poneglyph/blob/main/LICENSE)
+
 A SQL database written in Rust, which speaks the protocol of Postgres and can shard across machines. It is a
 general one, whose tables are all your own, and it is made to be good at ledgers: transactions across shards that
 never happen in part, sums that every reader sees as of one instant, and an append-only log of everything.
