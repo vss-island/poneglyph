@@ -23,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 use x509_cert::der::Decode;
 
 use crate::sql::error::code;
+use crate::sql::rights::Role;
 use crate::sql::user::Decoy;
 use crate::sql::{Database, USER};
 use crate::types::Error;
@@ -119,10 +120,13 @@ pub(super) enum SignIn {
     #[default]
     Start,
     /// It has to say how it shows that it knows the password.
-    Asked { user: String, secret: ScramSecret },
+    Asked {
+        user: (String, Role),
+        secret: ScramSecret,
+    },
     /// It has to show it.
     Challenged {
-        user: String,
+        user: (String, Role),
         waiting: Box<ScramServerAuthWaitingForClientFinal>,
     },
     /// It is in, or never will be.
@@ -147,13 +151,13 @@ impl Access {
         }
     }
 
-    /// Looks who wants to connect. The user's name if that is all, or `None` if a password is needed.
+    /// Looks who wants to connect. The user if that is all, or `None` if a password is needed.
     pub async fn start<C>(
         &self,
         database: &Database,
         client: &mut C,
         state: &mut SignIn,
-    ) -> PgWireResult<Option<String>>
+    ) -> PgWireResult<Option<(String, Role)>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
@@ -174,8 +178,11 @@ impl Access {
         if self.options.no_passwords || !users.need_password() {
             if is_here {
                 // As long as there are no passwords, any name is fine.
-                let is_known = users.has(&name);
-                return Ok(Some(if is_known { name } else { USER.into() }));
+                let known = users.role(&name).filter(|_| users.has(&name));
+                return Ok(Some(match known {
+                    Some(role) => (name, role),
+                    None => (USER.into(), Role::FIRST),
+                }));
             }
             let message =
                 "only clients on the machine of the server can connect without a password";
@@ -193,7 +200,10 @@ impl Access {
         client
             .send(PgWireBackendMessage::Authentication(ask))
             .await?;
-        *state = SignIn::Asked { user: name, secret };
+        // Until the client has answered, somebody else can have got the name.
+        let role = users.role(&name).unwrap_or(Role::NOBODY);
+        let user = (name, role);
+        *state = SignIn::Asked { user, secret };
         Ok(None)
     }
 
@@ -210,13 +220,13 @@ impl Access {
         self.options.tls.as_ref().is_some_and(|tls| tls.can_bind)
     }
 
-    /// Takes an answer of the client. The user's name once it has shown that it knows the password.
+    /// Takes an answer of the client. The user once it has shown that it knows the password.
     pub async fn go_on<C>(
         &self,
         client: &mut C,
         state: &mut SignIn,
         message: PasswordMessageFamily,
-    ) -> PgWireResult<Option<String>>
+    ) -> PgWireResult<Option<(String, Role)>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
@@ -255,7 +265,8 @@ impl Access {
                 let answer = waiting.on_client_final_message(&last.data);
                 let answer = answer.map_err(|e| match e {
                     PgWireError::InvalidPassword(_) => {
-                        let message = format!("password authentication failed for user \"{user}\"");
+                        let message =
+                            format!("password authentication failed for user \"{}\"", user.0);
                         fatal(code::WRONG_PASSWORD, message, None)
                     }
                     e => broken(e),

@@ -29,7 +29,7 @@ mod memory;
 mod needs;
 mod pattern;
 pub(crate) mod plan;
-mod rights;
+pub(crate) mod rights;
 pub(crate) mod select;
 mod sequence;
 pub(crate) mod session;
@@ -64,7 +64,7 @@ use crate::types::{Error, Reject, Transaction, Write};
 use actor::Actor;
 use catalog::{Catalog, Table, TableIndex};
 use error::{SqlError, code};
-use rights::{Kind, Rights};
+use rights::{Kind, Rights, Role};
 
 /// Drivers read the leading number to decide which features they can use.
 pub(crate) const SERVER_VERSION: &str = "16.0 (Poneglyph)";
@@ -193,9 +193,9 @@ impl Database {
     }
 
     /// Fails if a user can't connect, although it knows the password.
-    pub(crate) fn check_may_connect(&self, name: &str) -> Result<(), SqlError> {
+    pub(crate) fn check_may_connect(&self, name: &str, role: Role) -> Result<(), SqlError> {
         let catalog = self.catalog();
-        let actor = Actor::new(&catalog.users, name);
+        let actor = Actor::of(&catalog.users, role, name.into());
         if !actor.flags.has(user::Flags::LOGIN) {
             let message = format!("role \"{name}\" is not permitted to log in");
             return Err(SqlError::new(code::NOT_ALLOWED, message));

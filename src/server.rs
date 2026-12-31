@@ -599,11 +599,11 @@ impl StartupHandler for Connection {
                 }
                 _ => return Err(too_early()),
             };
-            if let Some(user) = user {
-                let is_allowed = self.database.check_may_connect(&user);
+            if let Some((user, role)) = user {
+                let is_allowed = self.database.check_may_connect(&user, role);
                 is_allowed.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
                 let mut session = self.session.lock().await;
-                let role = session.set_user(&user);
+                session.set_user(&user, role);
                 // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
                 for (name, value) in client.metadata() {
                     let _ = session.set_first(&name.to_lowercase(), value);

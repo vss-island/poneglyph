@@ -8,6 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::Server;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Error, NoTls};
 
@@ -115,6 +117,40 @@ async fn the_first_password_closes_the_door() {
         .unwrap();
     refusal(&server, "ann", "a").await;
     sign_in(&server, "poneglyph", "p").await.unwrap();
+}
+
+/// Whoever knows the password of a user doesn't get in as the next one with the same name, however slowly it answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_user_with_the_same_name_is_another_one() {
+    let server = Server::start(1);
+    let first = server.connect().await;
+    let sql = "CREATE USER boss SUPERUSER PASSWORD 'b'; CREATE USER ann PASSWORD 'a'";
+    run(&first, sql).await.unwrap();
+    let between = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = between.local_addr().unwrap().port();
+    let address = server.address;
+    tokio::spawn(async move {
+        let (client, _) = between.accept().await.unwrap();
+        let far = tokio::net::TcpStream::connect(address).await.unwrap();
+        let ((mut from_client, mut to_client), (mut from_far, mut to_far)) =
+            (client.into_split(), far.into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut from_far, &mut to_client).await });
+        let (mut answers, mut part) = (0, [0; 4096]);
+        while let Ok(len @ 1..) = from_client.read(&mut part).await {
+            answers += usize::from(part[0] == b'p');
+            if answers == 2 {
+                let sql = "DROP USER ann; CREATE USER ann SUPERUSER PASSWORD 'other'";
+                run(&first, sql).await.unwrap();
+            }
+            to_far.write_all(&part[..len]).await.unwrap();
+        }
+    });
+    let mut config = tokio_postgres::Config::new();
+    config.host("127.0.0.1").port(port).user("ann");
+    let result = config.password("a").connect(NoTls).await;
+    let error = result.err().expect("this user is gone");
+    assert_eq!(error.code().unwrap().code(), "28000", "{error:?}");
+    assert!(sign_in(&server, "ann", "other").await.is_ok());
 }
 
 /// What `\password` of psql sends.

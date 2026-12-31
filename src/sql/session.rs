@@ -696,10 +696,8 @@ impl Session {
     }
 
     /// Says who the client is, once it has signed in.
-    pub fn set_user(&self, name: &str) -> Role {
-        let role = self.db.catalog().users.role(name);
-        self.numbers.set_user(name, role);
-        role.unwrap_or(Role::NOBODY)
+    pub(crate) fn set_user(&self, name: &str, role: Role) {
+        self.numbers.set_user(name, Some(role));
     }
 
     /// The server calls this client by a number, and says there when a statement has to end.
