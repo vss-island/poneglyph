@@ -283,7 +283,8 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 - **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.
 - **A query of a whole table remembers that it was large.** Before, each one first tried for 1 ms to read it in one go.
 - Of 48 kinds of statements, 40 take at most 1.25 times as long as in Postgres. The slowest are adding 100 rows with one statement (2.2
-  times), deleting a row by an index (1.5), and ranges in an index and a subquery for each of 200 rows (1.4).
+  times), deleting a row by an index (1.5), and ranges in an index and a subquery for each of 200 rows (1.4). That subquery for
+  rows further apart, which isn't among the 48, takes 2.3 times as long.
 
 ### Totals that may not be there yet
 

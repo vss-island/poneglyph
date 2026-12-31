@@ -233,6 +233,15 @@ impl Running {
         &self.scan
     }
 
+    /// What another node needs to begin again with this shard. That isn't possible if this also has what was in other shards,
+    /// because it would be lost. Then the statement has to run again.
+    pub fn begin_again(self) -> Result<Arc<Scan>, SqlError> {
+        match self.has_others {
+            true => Err(too_old()),
+            false => Ok(self.scan),
+        }
+    }
+
     /// Runs the same query on several shards as of one moment, without a pause. The scans differ only in what they read.
     ///
     /// The rows come together at once. That is faster than a result for each shard, and what one shard has can show that

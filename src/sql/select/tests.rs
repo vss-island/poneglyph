@@ -985,7 +985,8 @@ fn a_shard_reads_the_same_part_of_an_index_only_once() {
     }
 }
 
-/// What it has found in the first shard is not lost if it pauses in the second one and the index is dropped.
+/// What it has found in the first shard is not lost if it pauses in the second one, and then the index is dropped or the shard
+/// moves to another node.
 #[test]
 fn a_scan_of_several_shards_can_pause() {
     let dir = tempfile::tempdir().unwrap();
@@ -1013,12 +1014,20 @@ fn a_scan_of_several_shards_can_pause() {
         })
         .expect("a shard can only be busy for a moment")
     };
-    for is_dropped in [false, true] {
+    let mut alone = Running::new(one.clone());
+    assert!(look(*first, &mut alone, Pace::rows(3)).is_none());
+    assert!(alone.begin_again().is_ok());
+    for (has_moved, is_dropped) in [(true, false), (false, false), (false, true)] {
         let mut running = Running::new(one.clone());
         let found = look(*first, &mut running, Pace::to_the_end());
         assert!(found.unwrap().is_ok());
         running.go_to(other.clone());
         assert!(look(*second, &mut running, Pace::rows(3)).is_none());
+        if has_moved {
+            let error = running.begin_again().err().unwrap();
+            assert_eq!(error.code, code::SERIALIZATION);
+            continue;
+        }
         if is_dropped {
             connection.run("DROP INDEX i").unwrap();
         }

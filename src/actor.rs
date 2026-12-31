@@ -623,6 +623,10 @@ impl Places {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
+                let question = match question.into_question() {
+                    Ok(question) => question,
+                    Err(answer) => return on_answer(Ok(answer)),
+                };
                 let on_response = move |response| {
                     if let Response::Read(answer) = response {
                         on_answer(match answer {
@@ -634,11 +638,7 @@ impl Places {
                         });
                     }
                 };
-                link.ask(
-                    shard,
-                    Request::Read(question.into_question()),
-                    Box::new(on_response),
-                );
+                link.ask(shard, Request::Read(question), Box::new(on_response));
             }
             _ => place.send(read_input(question, on_answer)),
         }
@@ -2309,7 +2309,7 @@ mod tests {
         // Their clients get an answer too.
         let requests = [
             Request::Clock,
-            Request::Read(all().into_question()),
+            Request::Read(all().into_question().ok().unwrap()),
             Request::Commit(all_of([insert(1, 5, 1)])),
         ];
         for (n, request) in (0..).zip(requests) {
