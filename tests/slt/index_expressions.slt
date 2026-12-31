@@ -305,9 +305,6 @@ insert into same values (2, 'b', 9, false) on conflict (k) where active do updat
 statement error (42703)
 insert into same values (1) on conflict (id) where nothing do nothing
 
-statement error (42804)
-insert into same values (1) on conflict (id) where 42 do nothing
-
 statement ok
 insert into same values (1) on conflict (id) where k > 5 do nothing
 

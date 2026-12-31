@@ -60,6 +60,10 @@ insert into two values (1, 1, true, true) on conflict (k) where a and b do nothi
 statement ok
 insert into two values (1, 1, true, true) on conflict (k) where a do nothing
 
+# Postgres takes this for a primary key, although no index can have such a condition.
+statement error (42804)
+insert into two values (1) on conflict (id) where 42 do nothing
+
 # No two columns of an index have the same name.
 statement ok
 create table named (id int primary key, email text, lower text)
