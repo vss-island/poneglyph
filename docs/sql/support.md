@@ -54,7 +54,7 @@ into the box to search this page.
 | `EXCLUDE` constraints | No | |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | Also `READ ONLY` |
 | `REPEATABLE READ` | Yes | See [Transactions](../guides/transactions.md#read-everything-as-of-one-time) |
-| `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
+| `SERIALIZABLE` | Yes | See [Transactions](../guides/transactions.md#as-if-they-ran-one-after-the-other) |
 | `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` | Yes | |
 | `SET CONSTRAINTS` | Yes | For [foreign keys that are `DEFERRABLE`](constraints.md#deferred-foreign-keys) |
 | `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock. Only `IN ACCESS SHARE MODE` is accepted, for `pg_dump` |

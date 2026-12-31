@@ -1116,6 +1116,23 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
         assert_eq!(is_direct(&format!("SELECT {rest}")), want, "{rest}");
     }
 
+    // A transaction that reads everything as of one time finds the row as it was then, and notes that it has looked.
+    let query = select("SELECT n FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
+    let at = db.ledger.lasting_snapshot(false).unwrap();
+    connection.run("UPDATE t SET n = 2 WHERE a = 1").unwrap();
+    let mut past = OwnRows::default();
+    past.as_of = Some(Pin::new(at).into());
+    past.looks = Some(Arc::default());
+    let found = looked_up(300, || by_key::look(&db, &query, &params, &now, &past));
+    let general = run_in_general(&db, &query, &params, &now, None, &past).unwrap();
+    assert_eq!(found.as_ref(), Some(&general.rows));
+    let new = run(&db, &query, &params, &now, &own).unwrap();
+    assert_ne!(found, Some(new));
+    assert_eq!(past.looks.unwrap().writes(at).len(), 1);
+    connection
+        .run("UPDATE t SET n = 1.50 WHERE a = 1 AND b = 'x'")
+        .unwrap();
+
     // This can't be computed, although there is nothing to sort.
     let query = "SELECT d FROM t WHERE a = 1 AND b = 'x' ORDER BY 1 / (a - 1)";
     let query = select(query, &db.catalog());

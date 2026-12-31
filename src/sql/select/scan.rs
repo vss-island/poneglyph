@@ -128,6 +128,7 @@ impl Scan {
 
     pub fn scope(&self) -> Scope {
         match (self.at, self.accesses.as_slice()) {
+            (ReadAt::AsOf(time), [Access::Row(key)]) => Scope::RowAt(key.clone(), time),
             (ReadAt::AsOf(time), _) => Scope::Snapshot(time),
             (ReadAt::Latest, [Access::Row(key)]) => Scope::Row(key.clone()),
             (ReadAt::Latest, _) => Scope::All,

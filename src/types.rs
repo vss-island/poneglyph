@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::looks::Look;
 use crate::numbers::{RowPlace, StepNumber, TableNumber, Time};
 use crate::positions::Positions;
 use crate::sql::change::Step;
@@ -91,6 +92,14 @@ pub(crate) enum Write {
     /// same key.
     Exists {
         key: RowKey,
+    },
+    /// Changes nothing, but fails if anything has changed where the transaction has looked on one shard. Until it is
+    /// decided, nobody can write there. A transaction has one for each shard at most.
+    Reread {
+        shard: ShardId,
+        /// The time that it has read as of.
+        since: Time,
+        looks: Arc<[Look]>,
     },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
@@ -215,6 +224,8 @@ pub enum Reject {
     /// Somebody else has changed the row that the change with this index is about, after it was
     /// read.
     RowChanged(usize),
+    /// Something that the transaction has read has changed.
+    ReadChanged(usize),
     /// The row that the change with this index needs isn't there.
     Missing(usize),
     /// Another row may refer to the one that the change with this index deletes, and was made after the
@@ -236,6 +247,9 @@ impl fmt::Display for Reject {
             Self::AlreadyExists(index) => write!(f, "change {index} was already made"),
             Self::RowChanged(index) => {
                 write!(f, "the row of change {index} has changed in the meantime")
+            }
+            Self::ReadChanged(_) => {
+                write!(f, "something that the transaction has read has changed")
             }
             Self::Missing(index) => write!(f, "the row that change {index} needs is missing"),
             Self::Referenced(index) => write!(

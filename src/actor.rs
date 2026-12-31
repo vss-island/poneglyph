@@ -679,6 +679,21 @@ impl Places {
         Ok(read(state, confirmed))
     }
 
+    /// The time of now for a snapshot of all shards, if they are all here and can be looked at.
+    pub fn look_at_clocks(&self) -> Result<Time, CantLook> {
+        let places = self.read();
+        let clock = |place: &Place| {
+            let is_here = place.is_running && matches!(place.at, At::Here(_));
+            let glass = place.glass.as_ref().filter(|_| is_here);
+            let view = glass.ok_or(CantLook::Ever)?.look().ok_or(CantLook::Now)?;
+            view.seen().ok_or(CantLook::Now)
+        };
+        places
+            .iter()
+            .map(clock)
+            .try_fold(Time::ZERO, |latest, at| Ok(latest.max(at?)))
+    }
+
     /// Up to where the file of a shard's log can be read, if the shard runs here, or has since the node started. After that,
     /// the file can have reserved space. `None` if it has no such space.
     pub fn log_end(&self, shard: ShardId) -> Option<u64> {
@@ -1168,7 +1183,7 @@ impl<S: Storage> View for RwLockReadGuard<'_, Inside<S>> {
     }
 
     fn seen(&self) -> Option<Time> {
-        self.shard.as_ref().map(Shard::seen)
+        self.shard.as_ref().and_then(Shard::seen)
     }
 }
 

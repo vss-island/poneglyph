@@ -18,6 +18,7 @@ use crate::entry;
 use crate::indexes::{Index, IndexEntry, Progress, Usable};
 use crate::keyed::{KeyMap, KeySet};
 use crate::log::{LogIdentity, LogPosition, Replay};
+use crate::looks::{LastChanges, Look, Lookers};
 use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, TableNumber, Time};
 use crate::old_rows::OldRows;
 use crate::record::{
@@ -141,6 +142,9 @@ pub(crate) struct State {
     watchers: KeyMap<RowKey, Watchers>,
     /// The rows that must be there until the holds end. They can change.
     needed: KeyMap<RowKey, Watchers>,
+    /// Those for which nothing may change where they have looked until the holds end.
+    lookers: Lookers,
+    last_changes: LastChanges,
     references: References,
     /// The holds of other shards that add to rows, by [`Hold::held_at`].
     adding: BTreeSet<(Time, Attempt)>,
@@ -199,6 +203,8 @@ impl State {
             adders: KeyMap::new(),
             watchers: KeyMap::new(),
             needed: KeyMap::new(),
+            lookers: Lookers::default(),
+            last_changes: LastChanges::new(last_at),
             references: References::new(last_at),
             adding: BTreeSet::new(),
             store,
@@ -554,13 +560,13 @@ impl State {
     pub fn holders(&self, key: &Key) -> Vec<Attempt> {
         let adders = match key {
             Key::Row(key) => self.adders.get(key),
-            Key::Table(_) | Key::Index(..) | Key::Tables(_) => None,
+            Key::Table(_) | Key::Index(..) | Key::Tables(_) | Key::Looks(_) => None,
         };
         let adders = adders.into_iter().flat_map(Adders::attempts);
         let holder = self.held_keys.get(key).map(|h| h.attempt);
         let changing = match key {
             Key::Row(key) => self.changing(key.table),
-            Key::Table(_) | Key::Index(..) | Key::Tables(_) => None,
+            Key::Table(_) | Key::Index(..) | Key::Tables(_) | Key::Looks(_) => None,
         };
         adders.chain(holder).chain(changing).collect()
     }
@@ -914,6 +920,7 @@ impl State {
             adders,
             watchers,
             needed,
+            self.lookers.attempts().collect::<Vec<_>>(),
             entries,
         )
     }
@@ -968,6 +975,30 @@ impl State {
             if let Err(problem) = self.check_tables(index, write, versions) {
                 return Ok(Err(problem));
             }
+            if let Write::Reread {
+                shard,
+                since,
+                looks,
+            } = write
+            {
+                if let Some(attempt) = self.wait_to_look(looks)? {
+                    return Ok(Err(Problem::HeldBy(attempt)));
+                }
+                for look in &**looks {
+                    if self.has_changed(look, *since)? {
+                        let reject = Reject::ReadChanged(index);
+                        return Ok(Err(Problem::Rejected(index, reject)));
+                    }
+                }
+                let write = LoggedWrite::Reread {
+                    shard: *shard,
+                    since: *since,
+                    looks: looks.clone(),
+                };
+                size += write.encoded_len();
+                writes.push(write);
+                continue;
+            }
             if let Write::CreateTable {
                 number: Some(number),
                 ..
@@ -1018,6 +1049,9 @@ impl State {
                     };
                     if let Err(problem) = self.check_deletion(index, &change, unreferenced) {
                         return Ok(Err(problem));
+                    }
+                    if let Some(attempt) = self.wait_for_lookers(&change)? {
+                        return Ok(Err(Problem::HeldBy(attempt)));
                     }
                     // Only here is it known how large the row gets.
                     size += change.encoded_len();
@@ -1074,7 +1108,9 @@ impl State {
                     dropped: dropped.clone(),
                     redefined: redefined.clone(),
                 },
-                Write::Exists { .. } => unreachable!("that was handled above"),
+                Write::Exists { .. } | Write::Reread { .. } => {
+                    unreachable!("that was handled above")
+                }
             };
             if let Key::Row(key) = &write.key()
                 && let Some(attempt) = self.wait_for_adders(key)
@@ -1094,6 +1130,9 @@ impl State {
             }
             if let Err(problem) = self.check_deletion(index, &write, unreferenced) {
                 return Ok(Err(problem));
+            }
+            if let Some(attempt) = self.wait_for_lookers(&write)? {
+                return Ok(Err(Problem::HeldBy(attempt)));
             }
             size += write.encoded_len();
             writes.push(write);
@@ -1130,6 +1169,11 @@ impl State {
             | Write::Unchanged { key, .. } => vec![(key.table, known(&key.table))],
             // The primary key always stays the same.
             Write::Exists { key } => vec![(key.table, Version::MAX)],
+            // Rows can always be read, unless they are gone.
+            Write::Reread { looks, .. } => {
+                let tables = looks.iter().map(|look| (look.table(), Version::MAX));
+                tables.collect()
+            }
             Write::CreateTable { needs, .. } => {
                 // It may be about to free the name.
                 if let Some((attempt, _)) = &self.changing {
@@ -1174,6 +1218,7 @@ impl State {
         let is_outdated =
             |(number, known): &(_, _)| self.is_dropped(*number) || self.version(*number) > *known;
         match used.iter().any(is_outdated) {
+            true if matches!(write, Write::Reread { .. }) => refuse(Reject::ReadChanged),
             true => refuse(Reject::Outdated),
             false => Ok(()),
         }
@@ -1262,6 +1307,143 @@ impl State {
         needed.is_closed().then(|| needed.latest())?
     }
 
+    /// The last of the holds for which nothing may change where they have looked, if this write would change something there.
+    /// Then it makes sure that there won't be more.
+    fn wait_for_lookers(&mut self, write: &LoggedWrite) -> Result<Option<Attempt>, StorageError> {
+        if self.lookers.is_empty() || !changes_row(write) {
+            return Ok(None);
+        }
+        let mut is_there = false;
+        for look in self.lookers.looks() {
+            is_there = is_there || self.touches(write, look)?;
+        }
+        if is_there {
+            self.lookers.close();
+        }
+        Ok(is_there.then(|| self.lookers.latest()).flatten())
+    }
+
+    /// A hold that is about to change something where a transaction has looked, or the last one of those that have looked
+    /// somewhere if somebody waits for them.
+    fn wait_to_look(&mut self, looks: &[Look]) -> Result<Option<Attempt>, StorageError> {
+        if let Some(attempt) = self.lookers.in_front() {
+            return Ok(Some(attempt));
+        }
+        for look in looks {
+            if let Look::Row(key) = look {
+                let holder = self.held_keys.get(&Key::Row(key.clone()));
+                let holder = holder.map(|holder| holder.attempt);
+                if let Some(attempt) = holder.or_else(|| self.wait_for_adders(key)) {
+                    return Ok(Some(attempt));
+                }
+                continue;
+            }
+            let mut latest = None;
+            let mut added_to = Vec::new();
+            for (attempt, hold) in &self.holds {
+                for write in hold.writes.iter().filter(|write| changes_row(write)) {
+                    if !self.touches(write, look)? {
+                        continue;
+                    }
+                    if let LoggedWrite::Add { key, .. } = write {
+                        added_to.push(key.clone());
+                    }
+                    latest = latest.max(Some((hold.prepared_at, *attempt)));
+                }
+            }
+            for key in &added_to {
+                self.wait_for_adders(key);
+            }
+            if let Some((_, attempt)) = latest {
+                return Ok(Some(attempt));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a write changes a row, before or after which it belongs to where somebody has looked.
+    fn touches(&self, write: &LoggedWrite, look: &Look) -> Result<bool, StorageError> {
+        let Some(key) = write.row_key().filter(|key| key.table == look.table()) else {
+            return Ok(false);
+        };
+        let (index, range) = match look {
+            Look::Row(row) => return Ok(row == key),
+            Look::Rows { range, .. } => return Ok(range.contains(&key.key)),
+            Look::Index { index, range, .. } => (index, range),
+        };
+        let index = self.find_index(*index);
+        let Some(index) = index.filter(|index| index.progress == Progress::Ready) else {
+            return Ok(true);
+        };
+        // What can't be read counts too.
+        let is_in = |row: &[u8]| {
+            let entry = index.entry(&key.key, row);
+            entry.is_none_or(|entry| range.contains(&entry.key))
+        };
+        let new = match write {
+            LoggedWrite::InsertRow { value, .. } => Some(value),
+            LoggedWrite::ChangeRow { value, .. } => value.as_ref(),
+            // An index on a column with a balance is rare.
+            LoggedWrite::Add { additions, .. } => {
+                if additions.iter().any(|a| index.columns.contains(&a.column)) {
+                    return Ok(true);
+                }
+                None
+            }
+            _ => None,
+        };
+        Ok(
+            new.is_some_and(|new| is_in(new))
+                || self.row(key)?.is_some_and(|old| is_in(&old.value)),
+        )
+    }
+
+    /// Whether anything has changed since a time where a transaction has looked. It can also say so if something was there
+    /// for a while and is gone again.
+    fn has_changed(&self, look: &Look, since: Time) -> Result<bool, StorageError> {
+        if !self.has_rows_at(since) {
+            return Ok(true);
+        }
+        let last = self.last_changes.of(look.table());
+        let direction = Direction::Ascending;
+        let is_new = |row: &Row| row.posted_at > since;
+        let everything = RowRange::default();
+        let range = match look {
+            _ if last <= since => return Ok(false),
+            Look::Row(key) => {
+                return Ok(match self.row(key)? {
+                    Some(row) => is_new(&row),
+                    None => self.old_rows.row_at(key, since).is_some(),
+                });
+            }
+            Look::Rows { range, .. } => range,
+            Look::Index { index, range, .. } => {
+                let known = self.find_index(*index);
+                if let Some(known) = known.filter(|_| self.usable(*index, since) == Usable::Yes) {
+                    if self.old_rows.had_others(known.old_table(), range, since) {
+                        return Ok(true);
+                    }
+                    for entry in self.rows_by_index(*index, Time::MAX, range, direction)? {
+                        if entry?.row.is_some_and(|(_, row)| is_new(&row)) {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                &everything
+            }
+        };
+        if self.old_rows.had_others(look.table(), range, since) {
+            return Ok(true);
+        }
+        for row in self.rows(look.table(), range, direction)? {
+            if is_new(&row?.1) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// If a write deletes a row, checks that nothing refers to it. If undecided transactions need the row,
     /// makes sure that there won't be more.
     fn check_deletion(
@@ -1343,7 +1525,7 @@ impl State {
                 Ok(table.map(|(_, table)| table.posted_at))
             }
             // Whether they are still there was checked before.
-            LoggedWrite::ChangeTables { .. } => Ok(None),
+            LoggedWrite::ChangeTables { .. } | LoggedWrite::Reread { .. } => Ok(None),
             LoggedWrite::BuildIndex { index, .. } => {
                 Ok(self.find_index(*index).map(|i| i.usable_from))
             }
@@ -1436,6 +1618,7 @@ impl State {
 
     /// `now` is the time of the record, and `at` the posting time.
     fn write_all(&mut self, writes: &[LoggedWrite], at: Time, now: Time) -> Result<(), Wrong> {
+        let mut last = None;
         self.changed_at = self.changed_at.max(at);
         for write in writes {
             if write.shard(self.shard_count) != self.shard {
@@ -1443,6 +1626,13 @@ impl State {
             }
             if self.is_void(write) {
                 continue;
+            }
+            if changes_row(write)
+                && let Some(key) = write.row_key()
+                && last != Some(key.table)
+            {
+                last = Some(key.table);
+                self.last_changes.note(key.table, at);
             }
             let replaced = match write {
                 LoggedWrite::InsertRow { key, value } => {
@@ -1479,7 +1669,7 @@ impl State {
                     self.add(key, additions, at)?;
                     false
                 }
-                LoggedWrite::Unchanged { .. } => false,
+                LoggedWrite::Unchanged { .. } | LoggedWrite::Reread { .. } => false,
                 LoggedWrite::Exists { key } => {
                     self.references.add(key, at);
                     false
@@ -1625,6 +1815,7 @@ impl State {
                 LoggedWrite::Add { .. }
                     | LoggedWrite::Exists { .. }
                     | LoggedWrite::Unchanged { .. }
+                    | LoggedWrite::Reread { .. }
             );
             !elsewhere
         };
@@ -1649,6 +1840,8 @@ impl State {
                     self.adding.insert((hold.held_at, attempt));
                 }
                 is_free && adders.add(hold.prepared_at, attempt, additions)
+            } else if let LoggedWrite::Reread { looks, .. } = write {
+                self.lookers.add(hold.prepared_at, attempt, looks.clone())
             } else {
                 let keeps_row = matches!(
                     write,
@@ -1664,7 +1857,7 @@ impl State {
                             && !self.watchers.contains_key(&key)
                             && (keeps_row || !self.needed.contains_key(&key))
                     }
-                    Key::Table(_) | Key::Index(..) | Key::Tables(_) => true,
+                    Key::Table(_) | Key::Index(..) | Key::Tables(_) | Key::Looks(_) => true,
                 };
                 if let LoggedWrite::ChangeTables {
                     dropped, redefined, ..
@@ -1706,6 +1899,7 @@ impl State {
                 LoggedWrite::Unchanged { key, .. } => {
                     Watchers::end(&mut self.watchers, key, hold.prepared_at, attempt);
                 }
+                LoggedWrite::Reread { .. } => self.lookers.end(hold.prepared_at, attempt),
                 LoggedWrite::Exists { key } => {
                     Watchers::end(&mut self.needed, key, hold.prepared_at, attempt);
                 }
@@ -1835,6 +2029,12 @@ impl Replay for State {
     fn end_frame(&mut self, position: LogPosition) -> Result<(), StorageError> {
         self.maintain(position)
     }
+}
+
+/// Whether a write changes or makes a row, or deletes one.
+fn changes_row(write: &LoggedWrite) -> bool {
+    use LoggedWrite::{Add, ChangeRow, InsertRow};
+    matches!(write, InsertRow { .. } | ChangeRow { .. } | Add { .. })
 }
 
 /// Whether a row is there after this write that may not have been there before.

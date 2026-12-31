@@ -5,8 +5,10 @@
 //! got lost can be noticed.
 
 use super::*;
-use crate::indexes::Usable;
+use crate::indexes::{Index, Progress, Usable, put_value};
 use crate::log::{LogPosition, Replay};
+use crate::looks::Look;
+use crate::sql::addition::add_to;
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
@@ -89,7 +91,38 @@ impl Cluster {
         shard.state().row(&key(n)).unwrap().map(|row| row.posted_at)
     }
 
-    fn move_between_purses(&mut self) -> Option<Token> {
+    /// Where a client can have looked for purses.
+    fn random_look(&mut self) -> Look {
+        let of_moves = self.rng.below(2) == 0;
+        // The second index has all of the moves before the amounts.
+        let limits = [self.rng.below(12), self.rng.below(12)].map(|n| n as i64 * 90);
+        let entry = |n: i64| {
+            let mut entry = Vec::new();
+            let n = if of_moves { n / 9 } else { n };
+            put_value(Some(&Value::Int(n)), &mut entry);
+            entry
+        };
+        let ends = [self.rng.below(PURSES.into()), self.rng.below(PURSES.into())];
+        let range = |[a, b]: [Vec<u8>; 2]| RowRange {
+            start: a.clone().min(b.clone()),
+            end: Some(a.max(b)),
+        };
+        match self.rng.below(5) {
+            0 | 1 => Look::Row(key(ends[0] as u8)),
+            2 => Look::Rows {
+                table: TABLE,
+                range: range(ends.map(|n| vec![n as u8])),
+            },
+            _ => Look::Index {
+                table: TABLE,
+                index: INDEXES[usize::from(of_moves)].0,
+                range: range(limits.map(entry)),
+            },
+        }
+    }
+
+    /// With a time, the client has also read something as of then, and relies on that.
+    fn move_between_purses(&mut self, since: Option<Time>) -> Option<Token> {
         let from = self.rng.below(PURSES.into()) as u8;
         let to = (from + 1 + self.rng.below(u64::from(PURSES) - 1) as u8) % PURSES;
         let alone = self.rng.below(2) == 0;
@@ -164,6 +197,18 @@ impl Cluster {
         if self.rng.below(2) == 0 {
             writes.reverse();
         }
+        if let Some(since) = since {
+            for shard in self.shard_count().shards() {
+                let looks: Vec<_> = (0..self.rng.below(3)).map(|_| self.random_look()).collect();
+                if !looks.is_empty() {
+                    writes.push(Write::Reread {
+                        shard,
+                        since,
+                        looks: looks.into(),
+                    });
+                }
+            }
+        }
         let token = self.sent.len();
         self.submit(Transaction {
             writes,
@@ -174,13 +219,17 @@ impl Cluster {
     }
 }
 
+/// The time that a transaction has read as of, where it has looked, and its posting time.
+type Reread = (Time, Arc<[Look]>, Time);
+
 /// Collects from a shard's log when each row was changed, and which versions transactions relied on.
 #[derive(Default)]
 struct History {
     held: HashMap<Attempt, Vec<LoggedWrite>>,
-    changes: HashMap<RowKey, BTreeSet<Time>>,
+    changes: HashMap<RowKey, BTreeMap<Time, LoggedWrite>>,
     /// A row, its version, and the posting time of the transaction.
     relied_on: Vec<(RowKey, Time, Time)>,
+    reread: Vec<Reread>,
 }
 
 impl History {
@@ -190,8 +239,12 @@ impl History {
                 (LoggedWrite::Unchanged { key, version }, _) => {
                     self.relied_on.push((key.clone(), *version, at));
                 }
+                (LoggedWrite::Reread { since, looks, .. }, _) => {
+                    self.reread.push((*since, looks.clone(), at));
+                }
                 (_, Key::Row(key)) => {
-                    self.changes.entry(key).or_default().insert(at);
+                    let changes = self.changes.entry(key).or_default();
+                    changes.insert(at, write.clone());
                 }
                 _ => {}
             }
@@ -202,14 +255,72 @@ impl History {
     fn check(&self) -> usize {
         for (key, version, at) in &self.relied_on {
             let changes = &self.changes[key];
-            assert!(changes.contains(version), "{key:?} never was that version");
-            let later = changes.range(version.next()..=*at).next();
+            assert!(
+                changes.contains_key(version),
+                "{key:?} never was that version"
+            );
+            let later = changes.range(version.next()..=*at).next().map(|(at, _)| at);
             assert_eq!(
                 later, None,
                 "{key:?} changed after {version:?}, before {at:?}"
             );
         }
         self.relied_on.len()
+    }
+
+    /// Checks that whatever a transaction has read as of one time is the same at the time that it was posted. A row can have
+    /// come and gone again in between. Returns how often transactions have relied on that.
+    fn check_reread(&self) -> usize {
+        for (key, changes) in &self.changes {
+            let mut rows = BTreeMap::new();
+            let mut row: Option<Arc<[u8]>> = None;
+            for (at, write) in changes {
+                row = match write {
+                    LoggedWrite::InsertRow { value, .. } => Some(value.clone()),
+                    LoggedWrite::ChangeRow { value, .. } => value.clone(),
+                    LoggedWrite::Add { additions, .. } => add_to(&row.unwrap(), additions),
+                    other => panic!("{other:?} changes no row"),
+                };
+                rows.insert(*at, row.clone());
+            }
+            // With the time of the version, because the client can have seen that too.
+            let seen = |look: &Look, until: Time| {
+                let (at, row) = rows.range(..until).next_back()?;
+                let row = row.as_ref()?;
+                let is_in = match look {
+                    Look::Row(seen) => seen == key,
+                    Look::Rows { table, range } => *table == key.table && range.contains(&key.key),
+                    Look::Index {
+                        table,
+                        index,
+                        range,
+                    } => {
+                        let known = INDEXES.iter().find(|(number, _)| number == index);
+                        let index = Index {
+                            number: *index,
+                            table: *table,
+                            columns: known.unwrap().1.into(),
+                            missing: [].into(),
+                            usable_from: Time::ZERO,
+                            progress: Progress::Ready,
+                        };
+                        *table == key.table
+                            && range.contains(&index.entry(&key.key, row).unwrap().key)
+                    }
+                };
+                is_in.then_some((at, row))
+            };
+            for (since, looks, at) in &self.reread {
+                for look in &**looks {
+                    assert_eq!(
+                        seen(look, since.next()),
+                        seen(look, *at),
+                        "{key:?} changed after {since:?} and before {at:?}, but {look:?} has seen it"
+                    );
+                }
+            }
+        }
+        self.reread.len()
     }
 }
 
@@ -240,12 +351,12 @@ impl Replay for History {
 
 #[test]
 fn rows_change_as_a_whole_and_no_change_gets_lost() {
-    let mut relied_on = 0;
+    let (mut relied_on, mut reread) = (0, 0);
     let (mut made, mut refused, mut restarts) = (0, 0, 0);
     let (mut snapshots, mut too_late) = (0, 0);
     let by_index = Arc::new(AtomicUsize::new(0));
     let mut compared = 0;
-    for seed in seeds(400) {
+    for seed in seeds(500) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
@@ -276,14 +387,23 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
         for round in 0..500 {
             let shard = c.rng.below(shards as u64) as usize;
             match c.rng.below(20) {
-                0..3 => moves.extend(c.move_between_purses()),
+                0..3 => {
+                    // A snapshot that all shards have answered.
+                    let found = lock(&found);
+                    let mut found = found.iter().rev();
+                    let known = found.find(|(_, parts)| parts.len() == shards);
+                    let since = known
+                        .map(|((at, _), _)| *at)
+                        .filter(|_| seed % 5 < 2 && c.rng.below(3) > 0);
+                    moves.extend(c.move_between_purses(since));
+                }
                 3 => {
                     let transaction = c.random_transaction();
                     c.submit(transaction);
                 }
                 4 => c.disturb(shard),
                 // Only some runs have indexes, because these keep additions from sharing a row.
-                11 if seed % 2 == 0 && c.rng.below(10) == 0 => {
+                11 if seed % 2 == 0 && c.rng.below(4) == 0 => {
                     let (index, columns) = INDEXES[c.rng.below(2) as usize];
                     let shards = (0..shards as u16).map(ShardId);
                     let writes = shards.map(|shard| Write::BuildIndex {
@@ -309,6 +429,14 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                 }
                 8 => {
                     lock(&clocks).clear();
+                    for inbox in &mut c.inboxes {
+                        let clocks = Arc::clone(&clocks);
+                        let tell = move |at| lock(&clocks).push(at);
+                        inbox.push_back(Input::Clock(Box::new(tell)));
+                    }
+                }
+                // So that transactions can rely on something from a short while ago.
+                9 | 12..16 if seed % 5 < 2 && lock(&clocks).is_empty() => {
                     for inbox in &mut c.inboxes {
                         let clocks = Arc::clone(&clocks);
                         let tell = move |at| lock(&clocks).push(at);
@@ -435,6 +563,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
             let log = MemDisk::with_bytes(c.disks[i].bytes());
             Log::open(log, &c.identity(i), None, &mut history).unwrap();
             relied_on += history.check();
+            reread += history.check_reread();
             let log = MemDisk::with_bytes(c.disks[i].bytes());
             let directory = Box::new(MemDirectory::default());
             let again = Shard::<_, Token>::open(log, directory, &c.identity(i), c.memory);
@@ -450,6 +579,8 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
     println!("{relied_on} rows that had to stay the same");
     assert!(snapshots > 2_000 && too_late > 10);
     assert!(relied_on > 1_000);
+    println!("{reread} times nothing had to change where a transaction has looked");
+    assert!(reread > 400);
 }
 
 /// A client can hear that a row is gone before the row's shard does.

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::looks::{Look, put_looks, take_looks};
 use crate::numbers::{AttemptNumber, RowPlace, ShardCount, TableNumber, Time};
 use crate::sql::addition::Addition;
 use crate::sql::value::Value;
@@ -27,6 +28,8 @@ pub(crate) enum Key {
     Index(ShardId, TableNumber),
     /// Everything that a transaction drops on one shard. So only one at a time can do that.
     Tables(ShardId),
+    /// Everything that a transaction has read on one shard. Any number of transactions can have that.
+    Looks(ShardId),
 }
 
 /// The shard that keeps the table definitions.
@@ -60,6 +63,12 @@ pub(crate) enum LoggedWrite {
     Unchanged { key: RowKey, version: Time },
     /// See [`Write::Exists`].
     Exists { key: RowKey },
+    /// See [`Write::Reread`].
+    Reread {
+        shard: ShardId,
+        since: Time,
+        looks: Arc<[Look]>,
+    },
     /// See [`Write::CreateTable`].
     CreateTable {
         name: Arc<str>,
@@ -92,6 +101,7 @@ impl Write {
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
             Self::ChangeTables { shard, .. } => Key::Tables(*shard),
+            Self::Reread { shard, .. } => Key::Looks(*shard),
         }
     }
 
@@ -104,7 +114,9 @@ impl Write {
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => key.shard(shard_count),
             Self::CreateTable { .. } => TABLES_SHARD,
-            Self::BuildIndex { shard, .. } | Self::ChangeTables { shard, .. } => *shard,
+            Self::BuildIndex { shard, .. }
+            | Self::ChangeTables { shard, .. }
+            | Self::Reread { shard, .. } => *shard,
         }
     }
 
@@ -115,7 +127,10 @@ impl Write {
             | Self::Update { key, .. }
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => Some(key),
-            Self::CreateTable { .. } | Self::BuildIndex { .. } | Self::ChangeTables { .. } => None,
+            Self::CreateTable { .. }
+            | Self::BuildIndex { .. }
+            | Self::ChangeTables { .. }
+            | Self::Reread { .. } => None,
         }
     }
 
@@ -139,6 +154,7 @@ impl Write {
             }
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
+            Self::Reread { looks, .. } => 15 + looks.iter().map(Look::size).sum::<usize>(),
             Self::CreateTable {
                 name, definition, ..
             } => len_of_table(name, definition),
@@ -163,12 +179,13 @@ impl LoggedWrite {
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
             Self::ChangeTables { shard, .. } => Key::Tables(*shard),
+            Self::Reread { shard, .. } => Key::Looks(*shard),
         }
     }
 
-    /// Whether it is about a row, and not about tables or indexes.
+    /// Whether it is about rows, and not about tables or indexes.
     pub fn is_of_row(&self) -> bool {
-        self.row_key().is_some()
+        self.row_key().is_some() || matches!(self, Self::Reread { .. })
     }
 
     pub fn row_key(&self) -> Option<&RowKey> {
@@ -178,7 +195,10 @@ impl LoggedWrite {
             | Self::Add { key, .. }
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => Some(key),
-            Self::CreateTable { .. } | Self::BuildIndex { .. } | Self::ChangeTables { .. } => None,
+            Self::CreateTable { .. }
+            | Self::BuildIndex { .. }
+            | Self::ChangeTables { .. }
+            | Self::Reread { .. } => None,
         }
     }
 
@@ -191,7 +211,9 @@ impl LoggedWrite {
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => key.shard(shard_count),
             Self::CreateTable { .. } => TABLES_SHARD,
-            Self::BuildIndex { shard, .. } | Self::ChangeTables { shard, .. } => *shard,
+            Self::BuildIndex { shard, .. }
+            | Self::ChangeTables { shard, .. }
+            | Self::Reread { shard, .. } => *shard,
         }
     }
 
@@ -213,6 +235,7 @@ impl LoggedWrite {
             }
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
+            Self::Reread { looks, .. } => 15 + looks.iter().map(Look::size).sum::<usize>(),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
             Self::BuildIndex {
                 columns, missing, ..
@@ -554,6 +577,16 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                 out.push(8);
                 put_row_key(out, key);
             }
+            LoggedWrite::Reread {
+                shard,
+                since,
+                looks,
+            } => {
+                out.push(12);
+                out.extend(shard.0.to_le_bytes());
+                out.extend(since.to_le_bytes());
+                put_looks(out, looks);
+            }
             LoggedWrite::BuildIndex {
                 shard,
                 index,
@@ -655,6 +688,11 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
                     missing,
                 }
             }
+            [12] => LoggedWrite::Reread {
+                shard: ShardId(u16::from_le_bytes(take(input)?)),
+                since: Time::from_le_bytes(take(input)?),
+                looks: take_looks(input)?,
+            },
             [kind @ (10 | 11)] => LoggedWrite::ChangeTables {
                 shard: ShardId(u16::from_le_bytes(take(input)?)),
                 dropped: take_numbers(input)?,
@@ -755,13 +793,13 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-fn put_row_key(out: &mut Vec<u8>, key: &RowKey) {
+pub(crate) fn put_row_key(out: &mut Vec<u8>, key: &RowKey) {
     out.extend(key.table.to_le_bytes());
     out.extend(key.place.to_le_bytes());
     put_bytes(out, &key.key);
 }
 
-fn take_row_key(input: &mut &[u8]) -> Option<RowKey> {
+pub(crate) fn take_row_key(input: &mut &[u8]) -> Option<RowKey> {
     Some(RowKey {
         table: TableNumber::from_le_bytes(take(input)?),
         place: RowPlace::from_le_bytes(take(input)?),
@@ -797,6 +835,7 @@ pub(crate) fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::RowRange;
 
     #[test]
     fn every_record_survives_encoding() {
@@ -868,6 +907,26 @@ mod tests {
                     name: "other".into(),
                     definition: [1, 2].into(),
                 }],
+            },
+            LoggedWrite::Reread {
+                shard: ShardId(3),
+                since: Time::new(8),
+                looks: [
+                    Look::Row(key.clone()),
+                    Look::Rows {
+                        table: TableNumber::new(7),
+                        range: RowRange::default(),
+                    },
+                    Look::Index {
+                        table: TableNumber::new(7),
+                        index: TableNumber::new(9),
+                        range: RowRange {
+                            start: [1, 2].into(),
+                            end: Some([3].into()),
+                        },
+                    },
+                ]
+                .into(),
             },
             LoggedWrite::InsertRow {
                 key: key.clone(),

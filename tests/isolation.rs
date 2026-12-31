@@ -20,6 +20,8 @@ const START: [(i64, i64); 2] = [(1, 10), (2, 20)];
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Read,
+    /// Reads one row, whether or not it is there.
+    Look(i64),
     /// Reads a row that must not change until the commit.
     ReadForUpdate(i64),
     /// Adds to the value of a row.
@@ -48,6 +50,7 @@ impl Step {
     fn sql(self) -> String {
         match self {
             Read => "SELECT id, n FROM t ORDER BY id".into(),
+            Look(id) => format!("SELECT id, n FROM t WHERE id = {id}"),
             ReadForUpdate(id) => format!("SELECT id, n FROM t WHERE id = {id} FOR UPDATE"),
             Add(id, n) => format!("UPDATE t SET n = n + {n} WHERE id = {id}"),
             AddAndShow(id, n) => format!("{} RETURNING id, n", Add(id, n).sql()),
@@ -292,6 +295,11 @@ impl Model {
                     self.pin(who, id);
                 }
                 Answer::Rows(seen)
+            }
+            Look(id) => {
+                self.pin(who, id);
+                let found = seen.get(&id).map(|n| (id, *n));
+                Answer::Rows(found.into_iter().collect())
             }
             ReadForUpdate(id) => {
                 self.pin(who, id);
@@ -553,6 +561,113 @@ fn two_transactions_in_every_order() {
     assert!(count > 6_000, "only {count}");
 }
 
+impl Setup {
+    /// Runs transactions with `SERIALIZABLE` at the same time. Whatever those that commit have seen and left behind must
+    /// be the same as if they had run one after the other, in some order. Returns how many of them have failed.
+    fn run_serializable(&mut self, transactions: &[&[Step]], order: &[usize]) -> usize {
+        self.judge
+            .run("DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20)")
+            .unwrap();
+        for connection in &mut self.connections[..transactions.len()] {
+            connection
+                .run("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+        }
+        let mut left: Vec<_> = transactions.iter().map(|t| t.iter()).collect();
+        let mut answers = vec![Vec::new(); transactions.len()];
+        let mut failed = vec![None; transactions.len()];
+        let mut history = Vec::new();
+        for who in order {
+            let step = *left[*who].next().unwrap();
+            let found = self.connections[*who].run(&step.sql());
+            history.push(format!("{who}: {} gives {found:?}", step.sql()));
+            match found {
+                Ok(found) if found.rows.is_empty() && found.count > 0 => {
+                    answers[*who].push(Answer::Changed(found.count));
+                }
+                Ok(found) => answers[*who].push(Answer::Rows(rows_of(&found.rows))),
+                Err(e) if &*e.code == ABORTED => {}
+                Err(e) => failed[*who] = Some(e.code.to_string()),
+            }
+        }
+        let found = rows_of(&self.judge.run(&Read.sql()).unwrap().rows);
+        let committed: Vec<_> = (0..transactions.len())
+            .filter(|i| failed[*i].is_none())
+            .collect();
+        let is_like = |order: &[usize]| {
+            let mut model = Model::new(&vec![false; transactions.len()]);
+            let fits = order.iter().all(|who| {
+                let expected = transactions[*who]
+                    .iter()
+                    .map(|step| model.step(*who, *step));
+                let mut pairs = expected.zip(&answers[*who]);
+                pairs.all(|(expected, found)| match (&expected, found) {
+                    // A result without rows doesn't say which kind it is.
+                    (Answer::Changed(0), Answer::Rows(rows)) => rows.is_empty(),
+                    _ => expected == *found,
+                })
+            });
+            fits && model.committed() == found
+        };
+        assert!(
+            permutations(&committed).iter().any(|order| is_like(order)),
+            "this isn't like any order of {committed:?}, with {found:?} at the end: {history:#?}"
+        );
+        let has_overlap = order.windows(2).filter(|w| w[0] != w[1]).count() >= transactions.len();
+        for code in failed.iter().flatten() {
+            assert!([CONFLICT, DUPLICATE].contains(&&**code), "{history:#?}");
+            assert!(has_overlap || code == DUPLICATE, "{history:#?}");
+        }
+        failed.iter().flatten().count()
+    }
+}
+
+fn permutations(of: &[usize]) -> Vec<Vec<usize>> {
+    if of.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for (i, first) in of.iter().enumerate() {
+        let rest = [&of[..i], &of[i + 1..]].concat();
+        let rest = permutations(&rest).into_iter();
+        all.extend(rest.map(|rest| [vec![*first], rest].concat()));
+    }
+    all
+}
+
+/// Decisions about other rows than those that they change, which `REPEATABLE READ` doesn't protect.
+const DECISIONS: [&[Step]; 7] = [
+    &[Look(1), Add(2, -5), Commit],
+    &[Look(2), Add(1, -5), Commit],
+    &[Look(3), Add(1, 7), Commit],
+    &[Look(3), Insert(3, 1), Commit],
+    &[Look(4), Insert(3, 2), Commit],
+    &[Look(3), Insert(4, 2), Commit],
+    &[Read, Insert(4, 3), Commit],
+];
+
+#[test]
+fn serializable_transactions_are_like_one_after_the_other() {
+    let mut count = 0;
+    let mut failed = 0;
+    let all: Vec<_> = TRANSACTIONS.iter().chain(&DECISIONS).collect();
+    for (shards, on_disk) in [(1, false), (3, true)] {
+        let mut setup = Setup::new(shards, on_disk, 2);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i..] {
+                for order in orders(a.len(), b.len()) {
+                    failed += setup.run_serializable(&[a, b], &order);
+                    count += 1;
+                }
+            }
+        }
+    }
+    println!("{failed} transactions of {count} pairs failed");
+    assert!(count > 10_000, "only {count}");
+    // Most of them get in each other's way, but at most one of two may fail for that.
+    assert!((count / 10..count).contains(&failed), "{failed} of {count}");
+}
+
 /// Three transactions have too many orders to try them all.
 #[test]
 fn three_random_transactions_in_random_orders() {
@@ -565,7 +680,7 @@ fn three_random_transactions_in_random_orders() {
             for _ in 0..1 + rng.below(4) {
                 let id = 1 + rng.below(4) as i64;
                 let n = 1 + rng.below(15) as i64;
-                steps.push(match rng.below(15) {
+                steps.push(match rng.below(17) {
                     0 => Read,
                     1 | 2 => Add(id, n),
                     3 => Take(id, n),
@@ -575,7 +690,8 @@ fn three_random_transactions_in_random_orders() {
                     7 | 8 => Upsert(id, n),
                     9 => UpsertAndShow(id, n),
                     10 => UpsertTake(id, n),
-                    11..14 => ReadForUpdate(id),
+                    11..=13 => ReadForUpdate(id),
+                    14 | 15 => Look(id),
                     // To another row, because one that stays isn't new.
                     _ => Move(id, id % 4 + 1),
                 });
@@ -591,6 +707,7 @@ fn three_random_transactions_in_random_orders() {
             order.swap(i, rng.below(i + 1));
         }
         let transactions: Vec<_> = transactions.iter().map(|t| &**t).collect();
+        setups[seed as usize % 3].run_serializable(&transactions, &order);
         let repeatable: Vec<_> = (0..3).map(|_| rng.below(2) == 0).collect();
         setups[seed as usize % 3].run_with(&transactions, &order, &repeatable);
     });

@@ -36,7 +36,7 @@ The number of shards is fixed when a database is created.
 
 ## Long reads
 
-A `REPEATABLE READ` transaction and `pg_dump` read everything as of one time, that of their first statement that
+A `REPEATABLE READ` or `SERIALIZABLE` transaction and `pg_dump` read everything as of one time, that of their first statement that
 reads or writes rows. For that, each shard keeps the rows in memory
 that others replace or delete meanwhile, up to a fixed amount. If it is too much, the transaction fails with `40001`.
 

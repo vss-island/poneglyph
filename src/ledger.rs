@@ -461,7 +461,7 @@ impl Ledger {
             let mut running = Running::new(scan);
             let scope = running.scan().scope();
             let found = match scope {
-                Scope::Snapshot(_) if has_time => {
+                Scope::Snapshot(_) | Scope::RowAt(..) if has_time => {
                     let look = self.look_at(shard, &scope, |state, _| running.run(state, &pace));
                     has_time = !matches!(look, Ok(None));
                     look.ok().flatten()
@@ -560,6 +560,13 @@ impl Ledger {
             self.ask_each(shards.map(|shard| (shard, EndsBefore(at))))?;
         }
         Ok(at)
+    }
+
+    /// The same without waiting for anything, if this node has all shards and they can be looked at.
+    pub(crate) fn quick_snapshot(&self) -> Option<Time> {
+        let at = self.places().look_at_clocks().ok()?;
+        self.saw(at);
+        Some(at)
     }
 
     /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.

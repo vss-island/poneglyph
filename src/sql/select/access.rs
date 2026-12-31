@@ -2,6 +2,7 @@
 
 use super::explain::show_value;
 use super::*;
+use crate::looks::Look;
 use crate::sql::plan::Source;
 
 /// Where the rows that can match are.
@@ -33,6 +34,26 @@ pub(super) struct Choice {
 }
 
 impl Access {
+    /// What a commit has to check so that this would find the same rows again.
+    pub(super) fn look(&self, table: TableNumber) -> Look {
+        match self {
+            Self::Row(key) => Look::Row(key.clone()),
+            Self::Rows { range, .. } => Look::Rows {
+                table,
+                range: range.clone(),
+            },
+            Self::Everything => Look::Rows {
+                table,
+                range: RowRange::default(),
+            },
+            Self::Index { index, range, .. } => Look::Index {
+                table,
+                index: *index,
+                range: range.clone(),
+            },
+        }
+    }
+
     /// The only shard with these rows, or `None` if they are on all.
     pub(super) fn shard(&self, count: ShardCount) -> Option<ShardId> {
         Some(match self {

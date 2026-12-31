@@ -9,6 +9,7 @@
 //! and once the last row has been filled in, none is missing.
 
 use super::*;
+use crate::looks::Look;
 use crate::sql::catalog::{TableIndex, Unique};
 use crate::sql::change::MAX_WORK;
 use crate::sql::insert::NewRow;
@@ -372,6 +373,10 @@ impl Open {
             let holder = entry.split_off(count);
             // The transaction can have deleted that row, or given it other values.
             let Some(own) = self.own.get(&row_key(table, &holder)) else {
+                if let Some(looks) = &self.own.looks {
+                    // The statement relies on this one, although it isn't from the time that all else is read as of.
+                    looks.add(key.shard(db.ledger.shard_count()), [Look::Row(key.clone())]);
+                }
                 there.insert(key, holder);
                 continue;
             };

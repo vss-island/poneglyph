@@ -20,6 +20,8 @@ pub(super) struct Before {
     at: Time,
     /// The latest time as of which a read can look at everything.
     everything_at: Time,
+    /// Everything that is posted from now on has a later time than this, also after a restart.
+    closed_at: Time,
     /// Whether another shard's transaction held something.
     has_unsettled: bool,
     /// What such transactions held that have ended in the batch.
@@ -34,6 +36,7 @@ impl Before {
         Self {
             at: shard.clock.get(),
             everything_at: shard.clock.get().min(state.latest_time(None)),
+            closed_at: shard.closed_at(),
             has_unsettled: state.is_held_by_others(),
             ended: KeySet::new(),
             changes_tables: false,
@@ -68,13 +71,24 @@ impl Before {
         }
         match scope {
             Scope::All => (!self.has_unsettled).then_some(self.everything_at),
-            Scope::Row(key) => {
-                let is_settled = !self.has_unsettled
-                    || !self.ended.contains(&Key::Row(key.clone())) && holds().is_empty();
-                is_settled.then_some(self.at)
+            Scope::Row(key) => self.is_settled(key, holds).then_some(self.at),
+            Scope::Snapshot(at) => (self.has_passed(*at) && !self.has_unsettled).then_some(*at),
+            Scope::RowAt(key, at) => {
+                (self.has_passed(*at) && self.is_settled(key, holds)).then_some(*at)
             }
-            _ => None,
+            #[cfg(test)]
+            Scope::Unsettled => None,
         }
+    }
+
+    /// Whether nothing of the batch can matter to a read as of this time, except for what others have decided.
+    fn has_passed(&self, at: Time) -> bool {
+        at <= self.at.min(self.closed_at)
+    }
+
+    /// Whether nobody can know more about a row than the shard did.
+    fn is_settled(&self, key: &RowKey, holds: impl FnOnce() -> Vec<Attempt>) -> bool {
+        !self.has_unsettled || !self.ended.contains(&Key::Row(key.clone())) && holds().is_empty()
     }
 }
 
@@ -117,19 +131,27 @@ impl<S: Storage, T> Shard<S, T> {
         if !self.is_ready_for(scope) {
             return None;
         }
-        if let Scope::Snapshot(at) = scope {
+        let at = scope.time();
+        if let Some(at) = at {
             // Whatever comes next gets a later time. No batch has begun that knows an earlier one.
-            self.clock.raise(*at);
+            self.clock.raise(at);
         }
-        Some((&self.state, None))
+        Some((&self.state, at))
     }
 
-    /// A time that is not before anything that was confirmed until now, as [`Input::Clock`] asks for it.
+    /// A time that is not before anything that was confirmed until now, as [`Input::Clock`] asks for it, or nothing if this has
+    /// to be asked. What it writes at the moment can be later.
     ///
     /// Without a change it stays the same, however much time passes. So after one read as of it, others need no new
     /// [`Record::Ceiling`].
-    pub fn seen(&self) -> Time {
-        self.clock.get()
+    pub fn seen(&self) -> Option<Time> {
+        match &self.before {
+            Some(before) => (!before.changes_tables).then_some(before.at),
+            None => {
+                assert!(!self.is_unconfirmed, "it may be taken back");
+                Some(self.clock.get())
+            }
+        }
     }
 
     /// Takes in a batch that only wants to know something, if it can have that at once. The caller must do the reads that
@@ -156,7 +178,7 @@ impl<S: Storage, T> Shard<S, T> {
         for input in inputs {
             match input {
                 Input::Read { scope, run } => {
-                    if let Scope::Snapshot(at) = scope {
+                    if let Some(at) = scope.time() {
                         self.clock.raise(at);
                     }
                     reads.push(run);
@@ -170,16 +192,14 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Whether a new read of this has to wait for nothing, not even for a record that has to be written first.
     fn is_ready_for(&self, scope: &Scope) -> bool {
-        let is_closed = match scope {
-            Scope::Snapshot(at) => self.is_closed(*at),
-            _ => true,
-        };
-        is_closed && (!self.state.has_holds() || self.unsettled(scope.clone()).is_empty())
+        let is_closed = |at| at <= self.closed_at();
+        scope.time().is_none_or(is_closed)
+            && (!self.state.has_holds() || self.unsettled(scope.clone()).is_empty())
     }
 
-    /// Whether everything that is posted from now on has a later time, also after a restart, once the clock is there.
-    fn is_closed(&self, at: Time) -> bool {
-        at <= self.position().last_at.max(self.state.ceiling())
+    /// Everything that is posted from now on has a later time, also after a restart, once the clock is there.
+    fn closed_at(&self) -> Time {
+        self.position().last_at.max(self.state.ceiling())
     }
 
     /// Whether a read has paused.
@@ -202,7 +222,7 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     pub(super) fn on_read(&mut self, scope: Scope, run: ReadFn) -> Result<(), StorageError> {
-        if let Scope::Snapshot(at) = scope {
+        if let Some(at) = scope.time() {
             self.close(at)?;
         }
         let holds = self.unsettled(scope.clone());
@@ -257,7 +277,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// Makes sure that nothing is posted up to `at` any more, except by the holds that are here now.
     pub(super) fn close(&mut self, at: Time) -> Result<(), StorageError> {
         self.clock.raise(at);
-        if !self.is_closed(at) {
+        if at > self.closed_at() {
             let until = at.saturating_add(CEILING_MARGIN);
             self.write(Record::Ceiling { until })?;
         }
@@ -266,8 +286,11 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Holds whose outcome may already be known to a client, but not to this shard.
     fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
-        if let Scope::Snapshot(at) = scope {
-            let mut holds = self.unsettled(Scope::All);
+        if let Some(at) = scope.time() {
+            let mut holds = self.unsettled(match scope {
+                Scope::RowAt(key, _) => Scope::Row(key),
+                _ => Scope::All,
+            });
             // The others can only be posted later than `at`.
             holds.retain(|a| self.state.hold(*a).is_some_and(|hold| hold.held_at < at));
             return holds;
@@ -275,7 +298,7 @@ impl<S: Storage, T> Shard<S, T> {
         let holds: Vec<Attempt> = match scope {
             #[cfg(test)]
             Scope::Unsettled => Vec::new(),
-            Scope::Snapshot(_) => Vec::new(),
+            Scope::Snapshot(_) | Scope::RowAt(..) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),
             Scope::Row(key) => self.state.holders(&Key::Row(key)),
         };
