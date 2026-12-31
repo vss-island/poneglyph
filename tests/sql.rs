@@ -1220,6 +1220,17 @@ async fn huge_expressions_do_not_stop_the_server() {
         assert_eq!(code, "54000", "{sql}");
         assert!(message.contains("a row can't have more than"), "{message}");
     }
+    // Each of these needs a branch for every set.
+    let columns = vec!["GROUPING (a)"; 1_000].join(", ");
+    let cube = (0..12).map(|n| format!("a + {n}")).collect::<Vec<_>>();
+    let cube = cube.join(", ");
+    let one = format!("SELECT {columns} FROM (SELECT 1 AS a) x GROUP BY a, CUBE ({cube})");
+    assert_eq!(failure(&client, &one).await.0, "54001");
+    // Also if they are in several queries.
+    let few = format!("SELECT count(*) FROM (SELECT 1 AS a) x GROUP BY CUBE ({cube})");
+    client.simple_query(&few).await.unwrap();
+    let many = vec![few; 30].join(" UNION ALL ");
+    assert_eq!(failure(&client, &many).await.0, "54001");
     // Every set of these would have all the keys before it.
     for list in [
         format!("ROLLUP (a{})", ", a".repeat(50_000)),

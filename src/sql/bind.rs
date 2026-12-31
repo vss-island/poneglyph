@@ -2119,6 +2119,9 @@ impl<'a> Binder<'a> {
         let value = if grouping.sets.is_empty() {
             number(0)
         } else {
+            if let Some(tables) = self.tables {
+                tables.take_for_sets(grouping.sets.len())?;
+            }
             let bits = grouping.sets.iter().map(|set| {
                 let bits = keys.iter().map(|key| usize::from(!set.contains(key)));
                 bits.fold(0, |all, bit| 2 * all + bit)

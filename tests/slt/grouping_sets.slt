@@ -585,6 +585,19 @@ NULL 1 5
 NULL 1 6
 NULL 1 14
 
+query TI
+select ((a::text) || (array['x', 'y'])[1]), count(*) from gs group by rollup ((a::text) || (array['x', 'y'])[1]) order by 1, 2
+----
+0x 13
+1x 14
+2x 13
+NULL 40
+
+query II
+select a, count(*) from gs group by grouping sets ((a), (a::text) || array_to_string(array['x', 'y'], ',')) having a = 1
+----
+1 14
+
 query II
 select (select max(o.a) from gs o where o.a <= gs.a), count(*) from gs group by rollup ((select max(o.a) from gs o where o.a <= gs.a)) order by 1, 2
 ----

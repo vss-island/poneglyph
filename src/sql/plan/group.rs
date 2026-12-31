@@ -38,6 +38,9 @@ pub(super) fn plan_groups(
     }
     let mut result = keys.grouping;
     if sets.len() > 1 {
+        if let Some(tables) = binder.tables {
+            tables.take_for_sets(sets.iter().map(|set| 1 + set.len()).sum())?;
+        }
         result.sets = sets;
         // Nobody can write something that is taken for this one.
         result

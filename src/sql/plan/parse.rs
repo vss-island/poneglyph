@@ -896,7 +896,7 @@ pub(super) fn keyword(token: &Token) -> Keyword {
 /// The parser takes a parenthesis at the start for that of a list of keys.
 fn with_sets(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     use Keyword::{CUBE, GROUPING, NoKeyword, ROLLUP, SELECT, SETS, VALUES, WITH};
-    /// What is between parentheses.
+    /// What is between parentheses or brackets.
     #[derive(Default)]
     struct List {
         has_sets: bool,
@@ -917,7 +917,7 @@ fn with_sets(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let now = keyword(&token.token);
         match &token.token {
             Token::Whitespace(_) => continue,
-            Token::Comma | Token::RParen => {
+            Token::Comma | Token::RParen | Token::RBracket => {
                 if let Some(list) = open.last_mut() {
                     if let Some(begin) = list.begin.filter(|_| list.is_other) {
                         added.insert(begin, Token::LParen);
@@ -946,7 +946,8 @@ fn with_sets(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 has_sets: matches!(last, ROLLUP | CUBE) || last == SETS && before_last == GROUPING,
                 ..List::default()
             }),
-            Token::RParen => drop(open.pop()),
+            Token::LBracket => open.push(List::default()),
+            Token::RParen | Token::RBracket => drop(open.pop()),
             _ => {}
         }
         (before_last, last) = (last, now);
