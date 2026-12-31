@@ -867,7 +867,12 @@ pub(super) fn blank_query(sql: &str) -> ast::Query {
 }
 
 fn unsupported_clause(statement: &impl std::fmt::Display) -> SqlError {
-    let text: String = statement.to_string().chars().take(200).collect();
+    let text = statement.to_string();
+    // It isn't what the client wrote, see `parse.rs`.
+    if text.contains('\0') {
+        return SqlError::unsupported("a clause in this statement");
+    }
+    let text: String = text.chars().take(200).collect();
     SqlError::unsupported(format!("a clause in this statement: {text}"))
 }
 
