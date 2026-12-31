@@ -827,16 +827,13 @@ fn with_modes(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         for i in (1..words.len()).filter(|i| has(*i, Keyword::DEFERRABLE)) {
             let first = i - usize::from(has(i - 1, Keyword::NOT));
-            let is_comma = |i: usize| {
-                let place = words.get(i);
-                place.is_some_and(|place| tokens[*place].token == Token::Comma)
-            };
-            let places = match (is_comma(first - 1), is_comma(i + 1)) {
-                (true, _) => first - 1..i + 1,
-                (false, true) => first..i + 2,
-                (false, false) => first..i + 1,
-            };
-            left_out.extend(&words[places]);
+            let is_comma = |place: &&usize| tokens[**place].token == Token::Comma;
+            // One comma goes too: that before it, or that after it if it is the first of those that are left.
+            let mut earlier = words[..first].iter().rev();
+            let before = earlier.find(|place| !left_out.contains(place));
+            let comma = before.filter(is_comma);
+            let comma = comma.or_else(|| words.get(i + 1).filter(is_comma)).copied();
+            left_out.extend(words[first..=i].iter().copied().chain(comma));
         }
     }
     if !left_out.is_empty() {

@@ -1124,11 +1124,11 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     past.as_of = Some(Pin::new(at).into());
     past.looks = Some(Arc::default());
     let found = looked_up(300, || by_key::look(&db, &query, &params, &now, &past));
+    assert_eq!(past.looks.as_ref().unwrap().writes(at).len(), 1);
     let general = run_in_general(&db, &query, &params, &now, None, &past).unwrap();
     assert_eq!(found.as_ref(), Some(&general.rows));
     let new = run(&db, &query, &params, &now, &own).unwrap();
     assert_ne!(found, Some(new));
-    assert_eq!(past.looks.unwrap().writes(at).len(), 1);
     connection
         .run("UPDATE t SET n = 1.50 WHERE a = 1 AND b = 'x'")
         .unwrap();

@@ -668,6 +668,83 @@ fn serializable_transactions_are_like_one_after_the_other() {
     assert!((count / 10..count).contains(&failed), "{failed} of {count}");
 }
 
+/// Statements that read `t` in all kinds of ways. The result of each depends on row 2 and on whether there is a row 3.
+const WAYS_TO_READ: [&str; 26] = [
+    "SELECT * FROM t WHERE id IN (2, 3)",
+    "SELECT * FROM t WHERE id > 1",
+    "SELECT * FROM t WHERE g = 1",
+    "SELECT * FROM t WHERE n > 15",
+    "SELECT * FROM t ORDER BY id DESC LIMIT 5",
+    "SELECT * FROM t ORDER BY id OFFSET 1",
+    "SELECT count(*) FROM t",
+    "SELECT max(id) FROM t",
+    "SELECT g, sum(n) FROM t GROUP BY g",
+    "SELECT DISTINCT ON (g) * FROM t ORDER BY g, n DESC",
+    "SELECT id, sum(n) OVER (ORDER BY id) FROM t",
+    "SELECT * FROM o JOIN t ON t.id = o.id",
+    "SELECT * FROM o LEFT JOIN t ON t.g = o.id",
+    "SELECT * FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = o.id AND n > 15)",
+    "SELECT * FROM o WHERE id IN (SELECT id FROM t)",
+    "SELECT ARRAY(SELECT n FROM t)",
+    "WITH x AS (SELECT * FROM t) SELECT count(*) FROM x",
+    "SELECT id FROM o EXCEPT SELECT id FROM t",
+    "SELECT * FROM v",
+    "SELECT * FROM t WHERE id IN (2, 3) FOR UPDATE",
+    "INSERT INTO log SELECT n FROM t",
+    "INSERT INTO log VALUES (1) RETURNING (SELECT sum(n) FROM t)",
+    "UPDATE o SET n = t.n FROM t WHERE t.id = o.id",
+    "DELETE FROM o USING t WHERE t.id = o.id",
+    "MERGE INTO o USING t ON t.id = o.id WHEN MATCHED THEN UPDATE SET n = t.n",
+    "DECLARE c CURSOR FOR SELECT * FROM t; FETCH ALL FROM c",
+];
+
+/// Whoever adds a new way to read rows has to note where it has looked, or the commit can't check it.
+#[test]
+fn every_way_to_read_is_checked_at_the_commit() {
+    let changes = [
+        "DELETE FROM t WHERE id = 2",
+        "INSERT INTO t VALUES (3, 1, 30)",
+        "TRUNCATE t",
+    ];
+    for shards in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::create(dir.path().join("db"), shards).unwrap();
+        let database = Arc::new(database);
+        let mut reader = database.connect().unwrap();
+        let mut writer = database.connect().unwrap();
+        writer
+            .run(
+                "CREATE TABLE t (id int PRIMARY KEY, g int, n int); CREATE INDEX ON t (g); \
+                 CREATE TABLE o (id int PRIMARY KEY, n int); CREATE TABLE log (n int); \
+                 CREATE VIEW v AS SELECT id, n FROM t WHERE g = 1",
+            )
+            .unwrap();
+        for way in WAYS_TO_READ {
+            for change in [None].into_iter().chain(changes.map(Some)) {
+                writer
+                    .run(
+                        "DELETE FROM t; INSERT INTO t VALUES (1, 0, 10), (2, 1, 20); \
+                         DELETE FROM o; INSERT INTO o VALUES (1, 0), (2, 0), (3, 0)",
+                    )
+                    .unwrap();
+                reader.run("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+                reader.run(way).unwrap();
+                if let Some(change) = change {
+                    writer.run(change).unwrap();
+                }
+                reader.run("INSERT INTO log VALUES (0)").unwrap();
+                let result = reader.run("COMMIT").map(|_| ());
+                let code = result.map_err(|e| e.code.to_string());
+                let expected = match change {
+                    Some(_) => Err(CONFLICT.to_string()),
+                    None => Ok(()),
+                };
+                assert_eq!(code, expected, "{way}, then {change:?}");
+            }
+        }
+    }
+}
+
 /// Three transactions have too many orders to try them all.
 #[test]
 fn three_random_transactions_in_random_orders() {

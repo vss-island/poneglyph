@@ -152,6 +152,28 @@ DELETE FROM s WHERE id = 90
 statement ok
 COMMIT
 
+# It has seen no such row, and then doesn't insert its own because of one. Nothing is written that could be checked later.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I
+SELECT count(*) FROM s WHERE id > 90
+----
+0
+
+connection other
+statement ok
+INSERT INTO s VALUES (91, 1, 1, 91)
+
+statement error (40001)
+INSERT INTO s VALUES (92, 1, 1, 91) ON CONFLICT DO NOTHING
+
+statement ok
+ROLLBACK
+
+statement ok
+DELETE FROM s WHERE id = 91
+
 # A key that is taken stays an error of its own.
 statement error (23505)
 INSERT INTO s VALUES (1, 1, 1, 77)
@@ -190,10 +212,10 @@ statement ok
 ROLLBACK
 
 statement ok
-START TRANSACTION NOT DEFERRABLE, ISOLATION LEVEL SERIALIZABLE
+START TRANSACTION NOT DEFERRABLE, DEFERRABLE, ISOLATION LEVEL SERIALIZABLE
 
 statement ok
-SET TRANSACTION READ ONLY, DEFERRABLE
+SET TRANSACTION READ ONLY, DEFERRABLE, NOT DEFERRABLE
 
 statement error (25006)
 DELETE FROM s

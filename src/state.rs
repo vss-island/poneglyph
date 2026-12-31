@@ -1401,15 +1401,17 @@ impl State {
     /// Whether anything has changed since a time where a transaction has looked. It can also say so if something was there
     /// for a while and is gone again.
     fn has_changed(&self, look: &Look, since: Time) -> Result<bool, StorageError> {
+        if self.last_changes.of(look.table()) <= since {
+            return Ok(false);
+        }
+        // Without the old rows, nobody can say what it was.
         if !self.has_rows_at(since) {
             return Ok(true);
         }
-        let last = self.last_changes.of(look.table());
         let direction = Direction::Ascending;
         let is_new = |row: &Row| row.posted_at > since;
         let everything = RowRange::default();
         let range = match look {
-            _ if last <= since => return Ok(false),
             Look::Row(key) => {
                 return Ok(match self.row(key)? {
                     Some(row) => is_new(&row),
@@ -1433,7 +1435,8 @@ impl State {
                 &everything
             }
         };
-        if self.old_rows.had_others(look.table(), range, since) {
+        // It can be large, and something in the table has changed, so there is nothing to look for.
+        if *range == everything || self.old_rows.had_others(look.table(), range, since) {
             return Ok(true);
         }
         for row in self.rows(look.table(), range, direction)? {

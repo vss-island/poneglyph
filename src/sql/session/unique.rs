@@ -368,13 +368,18 @@ impl Open {
         let found = select::rows_with_keys(db, &unique.entries, wanted, &nothing)?;
         let mut there = HashMap::new();
         for mut entry in found {
-            entry.pop(); // The time.
+            let posted_at = entry.pop();
             let key = unique.entries.row_key(&entry);
             let holder = entry.split_off(count);
             // The transaction can have deleted that row, or given it other values.
             let Some(own) = self.own.get(&row_key(table, &holder)) else {
-                if let Some(looks) = &self.own.looks {
-                    // The statement relies on this one, although it isn't from the time that all else is read as of.
+                if let (Some(looks), Some(pin)) = (&self.own.looks, &self.own.as_of) {
+                    // All else is read as of one time. If this one is from later, both don't fit together, and nobody would check
+                    // that if the transaction writes nothing.
+                    let time = Value::Int(pin.time().get() as i64);
+                    if posted_at.is_none_or(|at| at.order(&time).is_gt()) {
+                        return Err(read_changed());
+                    }
                     looks.add(key.shard(db.ledger.shard_count()), [Look::Row(key.clone())]);
                 }
                 there.insert(key, holder);
