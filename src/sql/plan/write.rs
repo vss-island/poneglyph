@@ -299,6 +299,13 @@ fn put_into_item(value: &Ast) -> Option<(&Ast, &[ast::AccessExpr])> {
 /// How many items of one column a statement can set. Each is a part around the one before, which takes stack space.
 const MAX_ITEMS: usize = 1_000;
 
+/// For an `UPDATE` that gives a value to a column that is worked out.
+fn only_default(column: &Column) -> SqlError {
+    let name = &column.name;
+    let message = format!("column \"{name}\" can only be updated to DEFAULT");
+    SqlError::new(code::IDENTITY, message).hint(format!("Column \"{name}\" is a generated column."))
+}
+
 /// Resolves what comes after `SET`. The columns of the table begin with the one of this number.
 fn bind_assignments(
     binder: &mut Binder,
@@ -332,6 +339,9 @@ fn bind_assignments(
                         let message = "cannot set an array element to DEFAULT";
                         return Err(SqlError::new(code::UNSUPPORTED, message));
                     }
+                    if column.generated().is_some() {
+                        return Err(only_default(column));
+                    }
                     let count = with_items.entry(index).or_default();
                     *count += 1;
                     if *count > MAX_ITEMS {
@@ -358,12 +368,7 @@ fn bind_assignments(
             }
             let value = match value {
                 NewValue::Alone(e) if is_default(e) => default_value(table, index),
-                _ if column.generated().is_some() => {
-                    let message =
-                        format!("column \"{}\" can only be updated to DEFAULT", column.name);
-                    return Err(SqlError::new(code::IDENTITY, message)
-                        .hint(format!("Column \"{}\" is a generated column.", column.name)));
-                }
+                _ if column.generated().is_some() => return Err(only_default(column)),
                 _ if column.identity() == Some(Numbered::Always) => {
                     let message =
                         format!("column \"{}\" can only be updated to DEFAULT", column.name);

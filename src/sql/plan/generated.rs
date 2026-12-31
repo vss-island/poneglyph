@@ -41,6 +41,11 @@ pub(crate) fn resolve_generated(table: &mut Arc<Table>, types: &Types) -> Result
         let e = parse_expression(&generated.sql)?;
         let value = bind_fixed(table, &e, types, "a generated column", |binder, e| {
             let bound = binder.bind(e)?;
+            // The type can get more labels, and no row is written again then.
+            if binder.lists_labels {
+                let what = "a generated column with all values of an enum";
+                return Err(SqlError::unsupported(what));
+            }
             convert_new_value(binder, bound, column)
         })?;
         let new = Generated::new(generated.sql.clone(), value);

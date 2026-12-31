@@ -171,23 +171,27 @@ impl Like {
             });
         };
         needs::note(Need::of(&name, Rights::SELECT));
+        // New SQL is read with the search path, and what is stored isn't.
+        let in_public = |schema: Option<&str>, name: &str| {
+            let name = Name::new(PUBLIC, name);
+            let is_public = schema.is_none() && catalog.types.get(&name).is_some();
+            is_public.then_some(name)
+        };
         // They can name their table.
         let mut table = Table::clone(&table);
         for column in &mut table.columns {
             if let Some(Default::Generated(generated)) = &mut column.default {
-                generated.sql = renamed_condition(&generated.sql, None, Some(new))?;
+                let sql = renamed_condition(&generated.sql, None, Some(new))?;
+                let mut e = parse_expression(&sql)?;
+                rename_types(&mut e, in_public);
+                generated.sql = e.to_string();
             }
         }
         let mut checks = Vec::new();
         if including.contains(&"constraints") {
             for check in &table.checks {
                 let mut constraint = parse_check(&renamed_condition(&check.sql, None, Some(new))?)?;
-                // A new `CHECK` is read with the search path, and one that is stored isn't.
-                rename_types(&mut constraint.expr, |schema, name| {
-                    let name = Name::new(PUBLIC, name);
-                    let is_public = schema.is_none() && catalog.types.get(&name).is_some();
-                    is_public.then_some(name)
-                });
+                rename_types(&mut constraint.expr, in_public);
                 let name = Ident::with_quote('"', check.name.clone());
                 constraint.name = Some(name.clone());
                 checks.push((name, constraint));

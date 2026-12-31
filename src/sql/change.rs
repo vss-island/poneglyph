@@ -266,10 +266,10 @@ impl Step {
     /// The work of looking whether a row meets the conditions of its table, and of working out its other columns.
     pub(super) fn work_of_checks(&self, new: &[Value]) -> usize {
         let generated = self.table.generated();
-        let generated = generated.flat_map(|(_, generated)| &generated.reads);
+        let generated = generated.flat_map(|(_, generated)| generated.value.columns());
         let read = self.table.checks.iter().flat_map(|check| &check.reads);
-        let read = read.chain(generated);
-        read.filter_map(|index| new.get(*index)).map(length).sum()
+        let read = read.copied().chain(generated);
+        read.filter_map(|index| new.get(index)).map(length).sum()
     }
 
     /// All the work with a row that a shard does for this step.

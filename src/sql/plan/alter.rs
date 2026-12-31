@@ -24,7 +24,7 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
-use super::generated::resolve_new_generated;
+use super::generated::resolve_generated;
 use super::parse::{IN_SCHEMA, ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
 use super::user::RoleName;
@@ -1245,7 +1245,8 @@ impl<'a> Draft<'a> {
         column.missing = Some(missing.clone());
         self.table().columns.push(column);
         if is_generated {
-            resolve_new_generated(&mut self.table, &self.catalog.types)?;
+            // Whether it can be read again is only known after all changes, see `resolve`.
+            resolve_generated(&mut self.table, &self.catalog.types)?;
         }
         let old: Vec<_> = self.table.checks.iter().map(|c| c.name.clone()).collect();
         let checks = plan_checks(&self.table, &checks, &self.catalog.types)?;

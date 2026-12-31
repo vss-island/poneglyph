@@ -512,3 +512,16 @@ SELECT 10 / (twice - 12) FROM skipped_g WHERE id > 1 ORDER BY id LIMIT 1 OFFSET 
 
 statement ok
 DROP TABLE skipped_g
+
+# An item of an array that is worked out.
+statement ok
+CREATE TABLE items_g (a integer, g integer[] GENERATED ALWAYS AS (ARRAY[a, 1]) STORED)
+
+statement error (428C9)
+UPDATE items_g SET g[1] = 5
+
+statement ok
+UPDATE items_g SET g = DEFAULT
+
+statement ok
+DROP TABLE items_g

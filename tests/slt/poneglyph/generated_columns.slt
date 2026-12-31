@@ -180,3 +180,52 @@ query ?
 select * from texts
 ----
 1 NULL blue
+
+# An added column can be of the type that the one before it names.
+statement ok
+create table texts2 (id int primary key)
+
+statement ok
+alter table texts2 add column t text generated always as ('blue'::mood::text) stored, add column m mood
+
+# The type can get more labels, and no row is written again then.
+statement error (0A000)
+create table lasts (id int primary key, m mood, last text generated always as (enum_last(m)::text) stored)
+
+# The copy means the type of the original, whatever the search path is.
+statement ok
+create schema shadow
+
+statement ok
+create type shadow.mood as enum ('bad')
+
+statement ok
+create table original (id int primary key, m mood generated always as ('blue'::mood) stored)
+
+statement ok
+set search_path = shadow, public
+
+statement ok
+create table copied (like public.original including all)
+
+query ?
+insert into copied values (1) returning *
+----
+1 blue
+
+statement ok
+reset search_path
+
+statement ok
+create sequence calls
+
+# The last argument is worked out once.
+query ?
+select pg_get_expr(adbin, adrelid, nextval('calls') = 2) from pg_attrdef where adrelid = 'original'::regclass
+----
+('blue'::mood)
+
+query ?
+select nextval('calls')
+----
+2
