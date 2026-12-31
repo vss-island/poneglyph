@@ -277,6 +277,71 @@ async fn locks_of_values_stay_while_an_insert_tries_again() {
     assert_eq!(rows[0][0], "15");
 }
 
+/// The same for what an `EXECUTE` gives a statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn locks_of_arguments_stay_while_an_update_tries_again() {
+    let server = Server::start(2);
+    let (a, b, c) = tokio::join!(server.connect(), server.connect(), server.connect());
+    run(
+        &a,
+        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0)",
+    )
+    .await;
+    run(&a, "SELECT pg_advisory_lock(1)").await;
+    let update = "UPDATE t SET n = n + 1 WHERE id = 1 AND $1 RETURNING n, pg_advisory_lock(1)";
+    run(&b, &format!("PREPARE p (bool) AS {update}")).await;
+    let next = async {
+        sleep(A_MOMENT * 2).await;
+        run(&c, "SELECT pg_advisory_lock(1)").await;
+        // So the first try is over, and has given it back.
+        sleep(A_MOMENT).await;
+        assert!(!is_free(&a, 7).await);
+        run(&c, "SELECT pg_advisory_unlock(1)").await;
+    };
+    let other = async {
+        sleep(A_MOMENT).await;
+        run(&a, "UPDATE t SET n = 10 WHERE id = 1").await;
+        sleep(A_MOMENT * 2).await;
+        run(&a, "SELECT pg_advisory_unlock(1)").await;
+    };
+    let execute = simple(&b, "EXECUTE p (pg_try_advisory_xact_lock(7))");
+    let (result, ..) = tokio::join!(execute, next, other);
+    assert_eq!(result.unwrap().0[0][0], "11");
+    assert!(is_free(&a, 7).await && !is_free(&a, 1).await);
+}
+
+/// A query reads again if too much changes while it waits, so that the rows as of its time are forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_reads_again_takes_each_lock_once() {
+    let server = Server::start(1);
+    let (a, b) = tokio::join!(server.connect(), server.connect());
+    run(
+        &a,
+        "CREATE TABLE t (id int PRIMARY KEY, x text); INSERT INTO t VALUES (1, ''); \
+         CREATE SEQUENCE tries",
+    )
+    .await;
+    run(&a, "SELECT pg_advisory_lock(1)").await;
+    let query =
+        "SELECT (SELECT pg_advisory_lock(1)), (SELECT nextval('tries')), (SELECT count(*) FROM t)";
+    let other = async {
+        sleep(A_MOMENT).await;
+        for n in 0..80 {
+            let update = format!(
+                "UPDATE t SET x = repeat('{}', 1000000) WHERE id = 1",
+                n % 10
+            );
+            run(&a, &update).await;
+        }
+        run(&a, "SELECT pg_advisory_unlock(1)").await;
+    };
+    let (result, ()) = tokio::join!(simple(&b, query), other);
+    let (rows, _) = result.unwrap();
+    assert_eq!((&*rows[0][1], &*rows[0][2]), ("2", "1"));
+    run(&b, "SELECT pg_advisory_unlock(1)").await;
+    assert!(is_free(&a, 1).await);
+}
+
 /// Each of them has a thread, and all look at the same list.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_who_wait_do_not_slow_down_the_others() {

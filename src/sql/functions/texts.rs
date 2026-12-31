@@ -4,7 +4,7 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{check_text_len, quote_literal};
 use crate::sql::memory::{ALLOCATION, size_of_values};
 use crate::sql::system::quoted;
-use crate::sql::value::{Value, check_array_size};
+use crate::sql::value::{Type, Value, check_array_size, out_of_range};
 
 /// `format('%s of %I', …)`, where `%s` stands for a value, `%I` for a name and `%L` for a value in SQL.
 pub(crate) fn format(args: &[Value]) -> Result<Value, SqlError> {
@@ -65,13 +65,12 @@ pub(crate) fn format(args: &[Value]) -> Result<Value, SqlError> {
                     return refuse(message.into());
                 }
                 let value = argument(args, place, &mut next).ok_or_else(too_few)??;
-                let text = value.to_string();
                 width = Some(match value {
                     Value::Null => 0,
-                    _ => text.parse::<i32>().map(i64::from).map_err(|_| {
-                        let message = format!("invalid input syntax for type integer: \"{text}\"");
-                        SqlError::new(code::INVALID_TEXT, message)
-                    })?,
+                    _ => match Value::parse(&value.to_string(), Type::Int4)? {
+                        Value::Int(width) => width,
+                        other => unreachable!("{other:?} is not a width"),
+                    },
                 });
             } else {
                 width = number(&mut chars)?.map(|n| n as i64);
@@ -188,7 +187,8 @@ pub(super) fn overlay(
             "negative substring length not allowed",
         ));
     }
-    let after = (start + count - 1).max(0) as usize;
+    let end = i32::try_from(start + count).map_err(|_| out_of_range(Type::Int4))?;
+    let after = (end - 1).max(0) as usize;
     let mut text: String = of.chars().take(start as usize - 1).collect();
     text += new;
     text.extend(of.chars().skip(after));
@@ -241,8 +241,9 @@ pub(super) fn similar(pattern: &str, escape: &str) -> Result<Value, SqlError> {
                     is_in_brackets = true;
                     result.push('[');
                     // Right after the start, a bracket is one of the characters.
-                    result.extend(chars.next_if_eq(&'^'));
-                    result.extend(chars.next_if_eq(&']'));
+                    for prefix in ['^', ']'] {
+                        result.extend(chars.next_if(|c| *c == prefix && Some(prefix) != escape));
+                    }
                 }
                 '%' => result += ".*",
                 '_' => result.push('.'),

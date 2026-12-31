@@ -214,6 +214,7 @@ FROM payments GROUP BY account ORDER BY account;
   also take an array, such as `ARRAY[0.5, 0.95]`, and return one.
 - The functions of one or two numbers add up sums on the shards. The sums are exact, so the last digits of a `double precision` can differ from
   those of Postgres. The functions with `WITHIN GROUP`, those for bits, and all with `DISTINCT` bring all values to one node.
+- Sums and squares have the limits of a `numeric` too. So numbers with more than 65,000 digits are out of range for them.
 - `WITHIN GROUP` for `rank` and the like isn't possible.
 
 ## Functions that return rows

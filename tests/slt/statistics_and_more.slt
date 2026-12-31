@@ -667,3 +667,48 @@ query T
 SELECT make_interval(secs => 9223372036854)
 ----
 2562047788:00:53.999616
+
+query IIII
+SELECT width_bucket(0.6::float8, 0, 1, 10), width_bucket(0.3::float8, 0, 1, 10), width_bucket(0.7::float8, 0, 1, 10), width_bucket(0.6::float8, 1, 0, 10)
+----
+7 4 8 5
+
+query IIII
+SELECT width_bucket(1::float8, 0, 1.7e308, 10), width_bucket(1e308::float8, -1.7e308, 1.7e308, 10), width_bucket(1e308::float8, 1.7e308, -1.7e308, 10), width_bucket(1::float8, 0, 10, 2147483647)
+----
+1 8 3 214748365
+
+statement error (22003)
+SELECT width_bucket(10::float8, 0, 10, 2147483647)
+
+statement error (22003)
+SELECT overlay('abc' placing 'X' from 2147483647 for 1)
+
+query TT
+SELECT overlay('abc' placing 'X' from 2 for -2147483647), overlay('abc' placing 'X' from 3 for -2)
+----
+aXabc abXabc
+
+query BBBB
+SELECT '_' SIMILAR TO '[^_]' ESCAPE '^', 'a' SIMILAR TO '[^_]' ESCAPE '^', '^' SIMILAR TO '[^_]' ESCAPE '^', '_' SIMILAR TO '[^^_]' ESCAPE '^'
+----
+t f f t
+
+query T
+SELECT format('|%*s|', ' 3 ', 'x')
+----
+"|  x|"
+
+statement error (22003)
+SELECT format('%*s|', '99999999999', 'a')
+
+statement error (22P02)
+SELECT format('%*s|', '3.0'::numeric, 'a')
+
+query TT
+SELECT array_fill(1, ARRAY[3]::smallint[]), array_fill(1, '{3}')
+----
+{1,1,1} {1,1,1}
+
+statement error (42883)
+SELECT array_fill(1, ARRAY[3]::bigint[])

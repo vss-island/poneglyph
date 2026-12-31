@@ -1151,8 +1151,27 @@ fn bucket(n: &Value, low: &Value, high: &Value, count: i64) -> Result<Value, Sql
         let is_above = (n > 0.0) == (low < high);
         return integer(if is_above { count + 1 } else { 0 }, Type::Int4);
     }
-    let [n, low, high] = [n, low, high].map(statistics::exact);
-    statistics::bucket(&n, [&low, &high], count)
+    if count <= 0 || low == high {
+        let [n, low, high] = [n, low, high].map(statistics::exact);
+        return statistics::bucket(&n, [&low, &high], count);
+    }
+    // Not exact, so that a number at the edge of two buckets is in the same one as in Postgres.
+    let (is_before, is_after, from, to) = match low < high {
+        true => (n < low, n >= high, low, high),
+        false => (n > low, n <= high, low, high),
+    };
+    let bucket = match (is_before, is_after) {
+        (true, _) => 0,
+        (_, true) => count + 1,
+        _ => {
+            let part = match (to - from).is_finite() {
+                true => (n - from) / (to - from),
+                false => (n / 2.0 - from / 2.0) / (to / 2.0 - from / 2.0),
+            };
+            ((count as f64 * part) as i64).min(count - 1) + 1
+        }
+    };
+    integer(bucket, Type::Int4)
 }
 
 /// The time of a day, in microseconds. As in Postgres, 60 seconds and 24 o'clock are possible.

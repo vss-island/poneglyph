@@ -2770,7 +2770,7 @@ impl<'a> Binder<'a> {
                     return Err(SqlError::new(code::TYPE_MISMATCH, message));
                 };
                 let sizes = array_of(Type::Int4)?;
-                if args[1].ty.is_some_and(|ty| ty != sizes) {
+                if args[1].ty.is_some_and(|ty| !converts(ty, sizes, false)) {
                     return Ok(None);
                 }
                 let sizes = self.convert(args[1].clone(), sizes, false)?;
