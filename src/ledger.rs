@@ -448,11 +448,11 @@ impl Ledger {
     }
 
     /// Runs scans that read as of a time. Looks at those shards itself that have nothing else to do. What takes longer goes
-    /// on in the shards, at the same time.
+    /// on in the shards, at the same time. Also returns whether nothing had to.
     pub(crate) fn scan_each(
         &self,
         scans: Vec<(ShardId, Arc<Scan>)>,
-    ) -> Result<Vec<Result<PartResult, SqlError>>, Error> {
+    ) -> Result<(Vec<Result<PartResult, SqlError>>, bool), Error> {
         let pace = Pace::strict_time(STARTING_TIME);
         let mut parts = Vec::new();
         let mut rest = Vec::new();
@@ -474,11 +474,12 @@ impl Ledger {
                 None => rest.push((shard, running)),
             }
         }
-        if !rest.is_empty() {
+        let was_quick = rest.is_empty();
+        if !was_quick {
             // The other clients of this thread shouldn't have to wait too.
             parts.extend(block_in_place(|| self.ask_each(rest))?);
         }
-        Ok(parts)
+        Ok((parts, was_quick))
     }
 
     /// Asks each of these shards at the same time. The answers come in any order. If this is for a statement that has to

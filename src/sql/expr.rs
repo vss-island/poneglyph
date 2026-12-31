@@ -755,23 +755,20 @@ impl Expr {
                 text,
                 pattern,
                 ignore_case,
-            } => match (text.eval(row)?, pattern.eval(row)?) {
-                (Value::Text(mut text), Value::Text(mut pattern)) => {
-                    if *ignore_case {
-                        text = text.to_lowercase();
-                        pattern = pattern.to_lowercase();
-                    }
-                    Value::Bool(like(&text, &pattern)?)
-                }
+            } => match (&*text.look(row)?, &*pattern.look(row)?) {
+                (Value::Text(text), Value::Text(pattern)) => Value::Bool(match ignore_case {
+                    true => like(&text.to_lowercase(), &pattern.to_lowercase())?,
+                    false => like(text, pattern)?,
+                }),
                 _ => Value::Null,
             },
             Self::Matches {
                 text,
                 pattern,
                 ignore_case,
-            } => match (text.eval(row)?, pattern.eval(row)?) {
+            } => match (&*text.look(row)?, &*pattern.look(row)?) {
                 (Value::Text(text), Value::Text(pattern)) => {
-                    Value::Bool(pattern::matches(&text, &pattern, *ignore_case)?)
+                    Value::Bool(pattern::matches(text, pattern, *ignore_case)?)
                 }
                 _ => Value::Null,
             },
@@ -1679,48 +1676,72 @@ pub(crate) fn uuid_v4() -> Uuid {
 /// Matches `%` with any text and `_` with any character. A backslash takes the next one literally.
 /// Like in Postgres, one at the end is only an error if the text gets that far.
 fn like(text: &str, pattern: &str) -> Result<bool, SqlError> {
-    enum Part {
-        Any,
-        One,
-        Exactly(char),
-        LoneBackslash,
-    }
-    let mut parts = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        parts.push(match c {
-            '%' => Part::Any,
-            '_' => Part::One,
-            '\\' => chars.next().map_or(Part::LoneBackslash, Part::Exactly),
-            c => Part::Exactly(c),
-        });
-    }
-    let text: Vec<char> = text.chars().collect();
+    // The first byte of a character is different from all others, so most of this goes from byte to byte.
+    let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
+    let after_char = |at: usize| {
+        let others = text[at + 1..].iter();
+        at + 1 + others.take_while(|b| **b & 0xC0 == 0x80).count()
+    };
+    // Where the text after a `%` can match from `at` on, if what follows in the pattern begins with a certain byte.
+    let find = |at: usize, p: usize| {
+        let first = match pattern.get(p) {
+            Some(b'%' | b'_') => return Some(at),
+            Some(b'\\') => match pattern.get(p + 1) {
+                Some(first) => first,
+                None => return Some(at),
+            },
+            Some(first) => first,
+            None => return Some(at),
+        };
+        memchr::memchr(*first, &text[at..]).map(|found| at + found)
+    };
     let (mut t, mut p) = (0, 0);
-    // The last `%`, and the text position up to which it has matched.
+    // What follows the last `%`, and the text position from which it was tried.
     let mut retry = None;
     while t < text.len() {
-        match parts.get(p) {
-            Some(Part::Any) => {
-                retry = Some((p, t));
+        let is_same = match pattern.get(p) {
+            Some(b'%') => {
                 p += 1;
-            }
-            Some(Part::One) => (t, p) = (t + 1, p + 1),
-            Some(Part::Exactly(c)) if *c == text[t] => (t, p) = (t + 1, p + 1),
-            Some(Part::LoneBackslash) => {
-                let message = "LIKE pattern must not end with escape character";
-                return Err(SqlError::new("22025", message));
-            }
-            _ => match retry {
-                Some((any, from)) => {
-                    retry = Some((any, from + 1));
-                    (t, p) = (from + 1, any + 1);
+                if p == pattern.len() {
+                    return Ok(true);
                 }
-                None => return Ok(false),
-            },
+                let Some(at) = find(t, p) else {
+                    return Ok(false);
+                };
+                retry = Some((p, at));
+                t = at;
+                continue;
+            }
+            Some(b'_') => {
+                (t, p) = (after_char(t), p + 1);
+                continue;
+            }
+            Some(b'\\') => {
+                let Some(c) = pattern.get(p + 1) else {
+                    let message = "LIKE pattern must not end with escape character";
+                    return Err(SqlError::new("22025", message));
+                };
+                p += 1;
+                *c == text[t]
+            }
+            Some(c) => *c == text[t],
+            None => false,
+        };
+        if is_same {
+            (t, p) = (t + 1, p + 1);
+            continue;
         }
+        let Some((after, from)) = retry else {
+            return Ok(false);
+        };
+        let from = after_char(from);
+        let Some(at) = find(from, after) else {
+            return Ok(false);
+        };
+        retry = Some((after, at));
+        (t, p) = (at, after);
     }
-    Ok(parts[p..].iter().all(|part| matches!(part, Part::Any)))
+    Ok(pattern[p..].iter().all(|c| *c == b'%'))
 }
 
 #[cfg(test)]
@@ -1762,10 +1783,67 @@ mod tests {
             ("50%", "50\\%", true),
             ("505", "50\\%", false),
             ("☃☃", "__", true),
+            ("☃☃", "%_", true),
+            ("☃☃", "_", false),
+            ("☃a☄", "%\\☄", true),
+            ("☃a☄", "%_☄", true),
+            ("☃☄", "%☃☃", false),
+            ("aab", "%ab", true),
+            ("aabab", "%ab", true),
+            ("aabac", "%ab", false),
+            ("aabac", "a%a_", true),
+            ("ab", "ab%%", true),
+            ("ab", "ab\\", false),
         ] {
             assert_eq!(like(text, pattern).unwrap(), expected, "{text} {pattern}");
         }
         assert!(like("a", "\\").is_err());
+        assert!(like("a", "%\\").is_err());
+    }
+
+    /// Compares it with trying all ways to split the text.
+    #[test]
+    fn like_finds_what_a_simple_search_finds() {
+        fn matches(text: &[char], pattern: &[char]) -> bool {
+            match pattern {
+                [] => text.is_empty(),
+                ['%', rest @ ..] => (0..=text.len()).any(|i| matches(&text[i..], rest)),
+                ['_', rest @ ..] => !text.is_empty() && matches(&text[1..], rest),
+                ['\\', c, rest @ ..] | [c, rest @ ..] => {
+                    text.first() == Some(c) && matches(&text[1..], rest)
+                }
+            }
+        }
+        // All texts and patterns of these with up to so many characters.
+        let all = |chars: &[char], most: u32| {
+            let count = |len| chars.len().pow(len);
+            let nth = |mut n: usize, len| {
+                let mut next = || {
+                    let c = chars[n % chars.len()];
+                    n /= chars.len();
+                    c
+                };
+                (0..len).map(|_| next()).collect::<Vec<_>>()
+            };
+            let of = move |len| {
+                (0..count(len))
+                    .map(move |n| nth(n, len))
+                    .collect::<Vec<_>>()
+            };
+            (0..=most).flat_map(of).collect::<Vec<_>>()
+        };
+        let texts = all(&['a', '%', 'é', 'è'], 4);
+        for pattern in all(&['a', 'é', '%', '_', '\\'], 4) {
+            // An odd number of backslashes at the end is an error.
+            let at_end = pattern.iter().rev().take_while(|c| **c == '\\').count();
+            if at_end % 2 == 1 {
+                continue;
+            }
+            for text in &texts {
+                let [t, p] = [text, &pattern].map(|s| s.iter().collect::<String>());
+                assert_eq!(like(&t, &p).unwrap(), matches(text, &pattern), "{t} {p}");
+            }
+        }
     }
 
     /// The expected results come from Postgres.
