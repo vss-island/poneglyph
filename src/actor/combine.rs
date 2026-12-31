@@ -139,15 +139,20 @@ impl Places {
         let jobs = std::mem::take(&mut *combiner.queue());
         if !jobs.is_empty() {
             for job in self.commit_together(jobs, true) {
-                // If the shard isn't here any more, dropping the message says so.
-                self.read()[usize::from(job.coordinator.0)].send(Input::Commit {
-                    reply_to: job.reply_to,
-                    transaction: job.transaction,
-                });
+                self.give(job);
             }
         }
         drop(leading);
         !combiner.queue().is_empty()
+    }
+
+    /// Gives a transaction to the actor that coordinates it.
+    pub(super) fn give(&self, job: Job) {
+        // If the shard isn't here any more, dropping the message says so.
+        self.read()[usize::from(job.coordinator.0)].send(Input::Commit {
+            reply_to: job.reply_to,
+            transaction: job.transaction,
+        });
     }
 
     /// Commits some transactions with one sync for all of their shards. Returns those with a shard whose turn it can't get, if it

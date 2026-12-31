@@ -939,7 +939,8 @@ impl State {
                     return Ok(Err(Problem::Rejected(index, reject)));
                 }
             }
-            let holder = self.held_keys.get(&write.key()).copied();
+            let write_key = write.key();
+            let holder = self.held_keys.get(&write_key).copied();
             if let Write::Exists { key } = write {
                 if let Some(attempt) = self.wait_to_need(key, holder) {
                     return Ok(Err(Problem::HeldBy(attempt)));
@@ -954,7 +955,7 @@ impl State {
             }
             let holder = holder.map(|h| h.attempt);
             // A hold on a row can be about to change or delete the one that is there.
-            if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
+            if let (Key::Row(_), Some(attempt)) = (write_key, holder) {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
             if let Some(attempt) = self.wait_for_watchers(write) {
@@ -1394,7 +1395,7 @@ impl State {
     /// `now` is the time of the record, and `at` the posting time.
     fn write_all(&mut self, writes: &[LoggedWrite], at: Time, now: Time) -> Result<(), Wrong> {
         for write in writes {
-            if write.key().shard(self.shard_count) != self.shard {
+            if write.shard(self.shard_count) != self.shard {
                 return Err(format!("{:?} belongs to another shard", write.key()).into());
             }
             if self.is_void(write) {
@@ -1491,10 +1492,10 @@ impl State {
     /// was there may already be gone from the store.
     fn is_void(&self, write: &LoggedWrite) -> bool {
         !self.dropped.is_empty()
-            && match write.key() {
-                Key::Row(key) => self.is_dropped(key.table),
-                Key::Index(_, number) => self.is_dropped(number),
-                Key::Table(_) | Key::Tables(_) => false,
+            && match (write, write.row_key()) {
+                (_, Some(key)) => self.is_dropped(key.table),
+                (LoggedWrite::BuildIndex { index, .. }, _) => self.is_dropped(*index),
+                _ => false,
             }
     }
 

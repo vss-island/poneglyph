@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 
+use crate::positions::Positions;
+
 /// A collection that notes how to undo each change, once it is told to. So a savepoint costs nothing for what was there
 /// before, however much that is.
 ///
@@ -58,14 +60,14 @@ impl<T> Collection for Vec<T> {
     }
 }
 
-impl<T: Ord> Collection for BTreeSet<T> {
+impl Collection for Positions {
     /// Nothing is removed, so nothing can be added twice.
     type Place = ();
     /// What was added.
-    type Change = T;
+    type Change = usize;
 
-    fn undo(&mut self, added: T) {
-        self.remove(&added);
+    fn undo(&mut self, added: usize) {
+        self.remove(added);
     }
 }
 
@@ -250,14 +252,13 @@ impl<T: Clone> Undo<Vec<T>> {
     }
 }
 
-impl<T: Ord + Clone> Undo<BTreeSet<T>> {
+impl Undo<Positions> {
     /// Whether it wasn't there yet.
-    pub fn insert(&mut self, new: T) -> bool {
-        let Some(log) = &mut self.log else {
-            return self.now.insert(new);
-        };
-        let is_new = self.now.insert(new.clone());
-        if is_new {
+    pub fn insert(&mut self, new: usize) -> bool {
+        let is_new = self.now.insert(new);
+        if let Some(log) = &mut self.log
+            && is_new
+        {
             log.changes.push(new);
         }
         is_new
@@ -393,7 +394,7 @@ mod tests {
         let mut random = crate::sim::Rng(1);
         for _ in 0..200 {
             let mut list = Undo::<Vec<u64>>::default();
-            let mut set = Undo::<BTreeSet<u64>>::default();
+            let mut set = Undo::<Positions>::default();
             let mut sorted = Undo::<BTreeMap<u64, u64>>::default();
             let mut map = Undo::<HashMap<u64, u64>>::default();
             let mut groups = Undo::<Groups<u64, u64>>::default();
@@ -444,7 +445,10 @@ mod tests {
                             *element += 1;
                         }
                     }
-                    7 => assert_eq!(!set.contains(&key), set.insert(key)),
+                    7 => {
+                        let new = key as usize;
+                        assert_eq!(!set.contains(new), set.insert(new));
+                    }
                     8 => sorted.insert(key, value),
                     10 => {
                         let before = sorted.clone();

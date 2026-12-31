@@ -42,10 +42,8 @@ pub(crate) fn rows(
     let mut rows = Vec::with_capacity(insert.values.as_ref().map_or(found.len(), Vec::len));
     // What their writes take at least.
     let mut size = 0;
-    let mut add = |values: Vec<Result<Value, SqlError>>| {
-        let values = values.into_iter().enumerate();
-        let values = values.map(|(index, value)| table.check(index, value?));
-        let values = values.collect::<Result<Vec<_>, _>>()?;
+    let mut add = |mut values: Vec<Value>| {
+        table.check_all(&mut values)?;
         table.check_row(&values)?;
         let row = NewRow {
             key: table.row_key(&values),
@@ -65,7 +63,7 @@ pub(crate) fn rows(
     };
     let Some(exprs) = &insert.values else {
         for row in found {
-            add(row.into_iter().map(Ok).collect())?;
+            add(row)?;
         }
         return Ok(rows);
     };
@@ -82,7 +80,7 @@ pub(crate) fn rows(
             expr.answer(answers);
             expr.eval(&|_| unreachable!("VALUES has no columns"))
         });
-        add(values.collect())?;
+        add(values.collect::<Result<_, _>>()?)?;
     }
     Ok(rows)
 }

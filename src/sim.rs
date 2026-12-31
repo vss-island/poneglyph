@@ -486,7 +486,7 @@ impl Cluster {
                     },
                     Reject::AlreadyExists(i) => match &sent.writes[i] {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
-                        _ => sent.must_be_new.contains(&i),
+                        _ => sent.must_be_new.contains(i),
                     },
                     Reject::Outdated(i) => {
                         // Somebody else can also have got the number, and have dropped or altered that table.
@@ -569,7 +569,7 @@ impl Cluster {
     fn commit_together(&mut self, transactions: Vec<Transaction>) -> Result<(), StorageError> {
         let count = self.shard_count();
         let ids = transactions.iter().flat_map(|t| {
-            let ids = t.writes.iter().map(|w| w.key().shard(count));
+            let ids = t.writes.iter().map(|w| w.shard(count));
             ids.chain([t.coordinator(count)])
         });
         let ids: BTreeSet<_> = ids.collect();
@@ -1393,7 +1393,7 @@ fn a_transaction_with_one_sync_is_whole_after_a_crash_at_any_point() {
 }
 
 fn place(write: &Write) -> ShardId {
-    write.key().shard(ShardCount::new(u16::MAX).unwrap())
+    write.shard(ShardCount::new(u16::MAX).unwrap())
 }
 
 /// Crashes one transaction across shards at every disk operation, with every mix of what survives.

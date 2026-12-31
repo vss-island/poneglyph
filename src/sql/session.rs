@@ -45,6 +45,7 @@ use super::value::{Type, Value};
 use super::{Database, USER, ledger_error, read_error, select};
 use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
+use crate::positions::Positions;
 use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
     CommitReceipt, Error, Redefined, Reject, RowKey, RowRange, Transaction, Unreferenced,
@@ -65,6 +66,8 @@ use cursors::Cursors;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
+/// How many rows a transaction must have changed to be worth a thread that frees what is known about them.
+const MIN_LEFT: usize = 10_000;
 /// How often to look at the old rows for a new constraint while others keep altering the table.
 const MAX_CHECKS: usize = 10;
 
@@ -124,6 +127,9 @@ struct Open {
     unread_tables: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
+    /// It ends with the statement that has begun it, and this only inserts rows. So nothing needs to know them before
+    /// the commit, which also finds out if two are the same.
+    only_inserts: bool,
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
     /// some of them itself since.
     fixed: Undo<BTreeMap<RowKey, FixedRow>>,
@@ -149,7 +155,7 @@ struct Open {
 #[derive(Default)]
 struct Writes {
     writes: Undo<Vec<Write>>,
-    must_be_new: Undo<BTreeSet<usize>>,
+    must_be_new: Undo<Positions>,
     steps: Undo<BTreeMap<StepNumber, Arc<Step>>>,
     unreferenced: Unreferenced,
     versions: Versions,
@@ -454,6 +460,7 @@ impl Open {
             unread: HashMap::new(),
             unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
+            only_inserts: false,
             fixed: Undo::default(),
             expects_free: Undo::default(),
             holders: Undo::default(),
@@ -1462,12 +1469,13 @@ impl Session {
         insert: &Insert,
         params: &[Value],
         now: &Value,
+        given: Vec<Vec<Value>>,
     ) -> Result<(Vec<NewRow>, Answers, Reserved), SqlError> {
         let query = &insert.query;
         let mut memory = self.db.join_memory.reserve(0)?;
-        if insert.values.is_some() && query.subqueries.is_empty() {
+        if !given.is_empty() || insert.values.is_some() && query.subqueries.is_empty() {
             let answers = Answers::default();
-            let rows = insert::rows(insert, params, now, Vec::new(), &answers, &mut memory)?;
+            let rows = insert::rows(insert, params, now, given, &answers, &mut memory)?;
             return Ok((rows, answers, memory));
         }
         self.check_all_readable(query)?;
@@ -1935,6 +1943,16 @@ impl Session {
     }
 
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
+        self.insert_given(insert, params, Vec::new()).await
+    }
+
+    /// The same with these rows, if the statement has neither values nor a query.
+    async fn insert_given(
+        &mut self,
+        insert: &Insert,
+        params: &[Value],
+        given: Vec<Vec<Value>>,
+    ) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         self.check_not_altered(&insert.table)?;
         // In a transaction, the client may do something else if a row is there already, so it has to know it now.
@@ -1950,12 +1968,12 @@ impl Session {
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 self.check_readable(&insert.table)?;
                 let now = self.now();
-                let made = self.new_rows(insert, params, &now)?;
+                let made = self.new_rows(insert, params, &now, given)?;
                 return self.insert_or_look(insert, params, &now, made).await;
             }
         };
         let now = self.now();
-        let (rows, answers, memory) = self.new_rows(insert, params, &now)?;
+        let (rows, answers, memory) = self.new_rows(insert, params, &now, given)?;
         // Before anything is written, because an error has to mean that nothing was. It isn't known yet which rows
         // ON CONFLICT will skip. If there is an error, it may be about one of them, so then this looks first.
         let mut output = match &insert.returning {
@@ -1975,6 +1993,7 @@ impl Session {
         let open = self
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
+        let only_inserts = !has_uniques && (alone || open.only_inserts);
         let count = rows.len();
         // The same rows, because `nextval` or `random` would give others.
         let kept = skips.then(|| rows.clone());
@@ -1992,9 +2011,12 @@ impl Session {
             if open.unread.contains_key(&key) {
                 return Err(row_changed(&source.describe()));
             }
-            if !skips {
+            if !only_inserts {
                 open.insert_row(key, stored, source)?;
                 continue;
+            }
+            if !skips {
+                open.writes.must_be_new.insert(open.writes.len());
             }
             open.writes
                 .writes
@@ -2251,6 +2273,7 @@ impl Session {
             sources,
             expects_free,
             used_sequences,
+            own,
             ..
         } = open;
         let writes = writes.into_transaction();
@@ -2287,7 +2310,7 @@ impl Session {
             }
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
                 // ON CONFLICT DO UPDATE has not found it.
-                row @ Source::Row(..) if !must_be_new.contains(index) => {
+                row @ Source::Row(..) if !must_be_new.contains(*index) => {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
@@ -2360,7 +2383,10 @@ impl Session {
             self.cursors.hold(cursors);
             self.numbers.keep_new(used_sequences.into_iter());
         }
-        if result.is_ok() && sources.iter().any(is_change) {
+        if result.is_ok() && sources.len() >= MIN_LEFT && !sources.iter().any(is_change) {
+            // The client needn't wait until all of them are freed. If there is no thread for that, it happens here.
+            let _ = std::thread::Builder::new().spawn(move || drop((sources, own)));
+        } else if result.is_ok() && sources.iter().any(is_change) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice. But it wouldn't if this one had only run out of time.
             let _ =
@@ -2815,12 +2841,16 @@ impl Open {
             .filter(|(key, _)| self.own.get(key).is_none());
         let locked = locked.map(|(_, row)| &row.source);
         let mut versions = HashMap::new();
+        let mut last = None;
         self.sources
             .iter()
             .chain(locked)
             .find_map(|source| match source {
                 // Nobody else can alter a new one, and somebody else's table can have its number.
+                // Most rows are of the same table as the one before.
+                Source::Row(table, _) if last.is_some_and(|last| Arc::ptr_eq(last, table)) => None,
                 Source::Row(table, _) if !table.is_new => {
+                    last = Some(table);
                     let first = *versions.entry(table.number).or_insert(table.version);
                     (first != table.version).then_some(&*table.name)
                 }
@@ -2830,6 +2860,7 @@ impl Open {
 
     /// Tells the shards which definitions its rows are for.
     fn name_versions(&mut self) {
+        let mut last = None;
         for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             let version = match source {
                 Source::Row(table, _) => table.version,
@@ -2837,6 +2868,10 @@ impl Open {
                 _ => continue,
             };
             let Key::Row(key) = write.key() else { continue };
+            // Most rows are for the same table as the one before.
+            if last.replace((key.table, version)) == Some((key.table, version)) {
+                continue;
+            }
             // If the transaction has used two, one of them is outdated.
             let known = self.writes.versions.entry(key.table).or_insert(version);
             *known = version.min(*known);
@@ -3300,7 +3335,10 @@ impl Open {
                 .as_ref()
                 .filter(|_| !self.fixed.contains_key(&key));
             let work = step.map(|(len, step, _)| len + step.work(&old, new.as_deref()));
-            let stays = new.as_ref().is_some_and(|new| table.row_key(new) == key);
+            // Most changes leave the key alone.
+            let has_same = |new: &[Value]| table.key.iter().all(|index| new[*index] == old[*index]);
+            let stays = |new: &[Value]| has_same(new) || table.row_key(new) == key;
+            let stays = new.as_ref().is_some_and(|new| stays(new));
             let (value, new) = match new {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),

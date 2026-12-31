@@ -355,6 +355,84 @@ async fn a_savepoint_undoes_a_copy() {
     assert_eq!(count.0, [["2501"]]);
 }
 
+/// Without BEGIN, only the commit finds out that a row is in the data twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_can_be_in_the_data_twice() {
+    let server = Server::start(4);
+    let client = &server.connect().await;
+    let tables =
+        "CREATE TABLE tree (id bigint PRIMARY KEY, parent bigint REFERENCES tree, note text);
+        CREATE TABLE codes (id bigint PRIMARY KEY, code bigint UNIQUE)";
+    client.batch_execute(tables).await.unwrap();
+    let count = async |table: &str| {
+        let count = simple(client, &format!("SELECT count(*) FROM {table}")).await;
+        count.unwrap().0[0][0].clone()
+    };
+    let line = |i: i64| format!("{i}\t{}\t\\N\n", i / 2);
+    // Each row refers to an earlier one, and the first one to itself.
+    let rows: String = (0..3_000).map(line).collect();
+    let copy = "COPY tree FROM STDIN";
+    for twice in [0, 1_500, 2_999] {
+        let data = format!("{rows}{}", line(twice));
+        let error = db_error(
+            copy_in(client, copy, data.as_bytes(), 9_000)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(error.code().code(), "23505");
+        assert!(error.message().contains(&format!("({twice})")), "{error}");
+        assert_eq!(count("tree").await, "0");
+    }
+    // A row that is missing, and one that comes later.
+    let data = format!("{rows}5000\t5001\t\\N\n");
+    let error = copy_in(client, copy, data.as_bytes(), 9_000)
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(error), "23503");
+    let data = format!("{data}5001\t1\t\\N\n");
+    let copied = copy_in(client, copy, data.as_bytes(), 9_000).await;
+    assert_eq!(copied.unwrap(), 3_002);
+    // Now they are there already.
+    let error = copy_in(client, copy, line(7).as_bytes(), 9)
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(error), "23505");
+    assert_eq!(count("tree").await, "3002");
+
+    let data: String = (0..2_000).map(|i| format!("{i}\t{i}\n")).collect();
+    let copy = "COPY codes FROM STDIN";
+    let error = copy_in(client, copy, format!("{data}2000\t7\n").as_bytes(), 9_000).await;
+    assert_eq!(code_of(error.unwrap_err()), "23505");
+    assert_eq!(
+        copy_in(client, copy, data.as_bytes(), 9_000).await.unwrap(),
+        2_000
+    );
+    // The same for a statement with rows of its own.
+    for (sql, code) in [
+        (
+            "INSERT INTO tree VALUES (9001, 1), (9002, 1), (9001, 2)",
+            "23505",
+        ),
+        (
+            "INSERT INTO tree SELECT 9000 + i % 1500, 1 FROM generate_series(1, 2000) i",
+            "23505",
+        ),
+        (
+            "INSERT INTO tree VALUES (9001, 9002), (9002, 9003)",
+            "23503",
+        ),
+    ] {
+        assert_eq!(
+            code_of(client.batch_execute(sql).await.unwrap_err()),
+            code,
+            "{sql}"
+        );
+    }
+    let sql = "INSERT INTO tree VALUES (9001, 9002), (9002, 9001)";
+    client.batch_execute(sql).await.unwrap();
+    assert_eq!(count("tree").await, "3004");
+}
+
 /// A client that sends messages as it likes.
 struct Raw(TcpStream);
 

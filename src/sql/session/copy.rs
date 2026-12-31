@@ -23,7 +23,7 @@ const MAX_BYTES: usize = 128 << 10;
 /// A `COPY … FROM STDIN` that waits for its rows.
 pub(super) struct Copy {
     table: String,
-    /// Inserts one row, whose values are the parameters.
+    /// Inserts one row, whose values are the parameters. Without values if the parameters are the row.
     insert: Insert,
     reader: CopyReader,
     now: Value,
@@ -92,11 +92,19 @@ impl Session {
         self.check_writable("COPY FROM")?;
         self.check_not_altered(&copy.insert.table)?;
         let insert = copy.insert.knowing(|function| self.know(function));
-        let insert = insert.unwrap_or_else(|| Insert::clone(&copy.insert));
+        let mut insert = insert.unwrap_or_else(|| Insert::clone(&copy.insert));
+        let is_param =
+            |(index, value): (usize, &Expr)| matches!(value, Expr::Param(i) if *i == index);
+        let values = insert.values.iter().flatten().flatten();
+        if values.enumerate().all(is_param) {
+            insert.values = None;
+        }
         let in_parts = self.settings().copies_in_parts() && self.transaction.is_none();
         if !in_parts {
-            self.transaction
-                .get_or_insert_with(|| Open::new(true, &self.numbers));
+            self.transaction.get_or_insert_with(|| Open {
+                only_inserts: true,
+                ..Open::new(true, &self.numbers)
+            });
         }
         self.copy = Some(Copy {
             table: insert.table.name.to_string(),
@@ -126,7 +134,14 @@ impl Session {
             Part::Planned(prepared, _) => prepared.statement.clone(),
         });
         if let Some(copy) = &mut self.copy {
-            copy.rest = Some(rest.collect());
+            let rest: Vec<_> = rest.collect();
+            // They can read the rows.
+            if let Some(open) = &mut self.transaction
+                && !rest.is_empty()
+            {
+                open.only_inserts = false;
+            }
+            copy.rest = Some(rest);
         }
     }
 
@@ -255,27 +270,30 @@ impl Session {
 
     /// Inserts the rows that have been read.
     async fn write_copy(&mut self, copy: &mut Copy) -> Result<(), SqlError> {
-        let template = copy.insert.values.as_ref().and_then(|rows| rows.first());
-        let template = template.ok_or_else(no_copy)?;
         let rows = std::mem::take(&mut copy.rows);
         let count = rows.len();
-        let values = rows.iter().map(|row| {
-            let values = template.iter().map(|value| match value {
-                Expr::Param(index) => Expr::Const(row[*index].clone()),
-                value => {
-                    let mut value = value.clone();
-                    value.fill(row, &copy.now);
-                    value
-                }
-            });
-            values.collect()
-        });
-        let insert = Insert {
-            values: Some(values.collect()),
-            ..copy.insert.clone()
-        };
         let before = self.writes().len();
-        self.insert(&insert, &[]).await?;
+        match copy.insert.values.as_ref().and_then(|rows| rows.first()) {
+            None => self.insert_given(&copy.insert, &[], rows).await?,
+            Some(template) => {
+                let values = rows.iter().map(|row| {
+                    let values = template.iter().map(|value| match value {
+                        Expr::Param(index) => Expr::Const(row[*index].clone()),
+                        value => {
+                            let mut value = value.clone();
+                            value.fill(row, &copy.now);
+                            value
+                        }
+                    });
+                    values.collect()
+                });
+                let insert = Insert {
+                    values: Some(values.collect()),
+                    ..copy.insert.clone()
+                };
+                self.insert(&insert, &[]).await?
+            }
+        };
         if !copy.in_parts {
             let new = self.writes().iter().skip(before);
             let new = new.map(|write| match write {

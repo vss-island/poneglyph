@@ -1033,6 +1033,17 @@ impl Table {
         Ok(value)
     }
 
+    /// The same for all values of a row.
+    pub fn check_all(&self, row: &mut [Value]) -> Result<(), SqlError> {
+        for (index, value) in row.iter_mut().enumerate() {
+            let column = &self.columns[index];
+            if column.limit != Limit::None || column.not_null && value.is_null() {
+                *value = self.check(index, std::mem::replace(value, Value::Null))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks a new row, whose values have all been through [`Self::check`].
     pub fn check_row(&self, row: &[Value]) -> Result<(), SqlError> {
         for check in &self.checks {
@@ -1427,7 +1438,12 @@ pub(crate) fn place_of<'a>(values: impl Iterator<Item = &'a Value>) -> RowPlace 
 }
 
 pub(crate) fn encode_row(values: &[Value]) -> Arc<[u8]> {
-    let mut out = Vec::new();
+    // Most values take 9 bytes, or 5 and their text.
+    let text = |value: &Value| match value {
+        Value::Text(text) => text.len(),
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(values.iter().map(|value| 9 + text(value)).sum());
     for value in values {
         value.store(&mut out);
     }

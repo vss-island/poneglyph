@@ -17,6 +17,7 @@ mod log;
 mod numbers;
 mod old_rows;
 mod pace;
+mod positions;
 mod question;
 mod record;
 mod references;

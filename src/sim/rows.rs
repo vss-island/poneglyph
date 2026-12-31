@@ -165,10 +165,8 @@ impl Cluster {
             writes.reverse();
         }
         let token = self.sent.len();
-        let must_be_new = BTreeSet::new();
         self.submit(Transaction {
             writes,
-            must_be_new,
             steps,
             ..Transaction::new()
         });

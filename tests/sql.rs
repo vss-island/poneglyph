@@ -929,6 +929,22 @@ async fn only_rows_in_the_result_are_computed() {
     }
 }
 
+/// The threads that help with a large commit need as much stack as those of the shards.
+#[tokio::test]
+async fn deep_expressions_can_change_many_rows() {
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE many (id int PRIMARY KEY, a int);
+        INSERT INTO many SELECT i, i FROM generate_series(1, 1100) i";
+    client.batch_execute(sql).await.unwrap();
+    // Not so long that a transaction can't leave it to the shards for all of these rows.
+    let deep = " NOTNULL".repeat(1_500);
+    let sql = format!("UPDATE many SET a = abs(a) + 1 WHERE a{deep}");
+    client.batch_execute(&sql).await.unwrap();
+    let sql = "SELECT count(*) FROM many WHERE a = id + 1";
+    assert_eq!(text(&client, sql).await.unwrap(), "1100");
+}
+
 /// These would use up the stack if they were just tried.
 #[tokio::test]
 async fn huge_expressions_do_not_stop_the_server() {

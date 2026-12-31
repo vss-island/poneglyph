@@ -38,17 +38,6 @@ impl RowKey {
     }
 }
 
-impl Key {
-    /// The shard that knows whether the key is taken. Every write of the key happens there.
-    pub fn shard(&self, shard_count: ShardCount) -> ShardId {
-        match self {
-            Self::Row(key) => key.shard(shard_count),
-            Self::Table(_) => TABLES_SHARD,
-            Self::Index(shard, _) | Self::Tables(shard) => *shard,
-        }
-    }
-}
-
 /// What a shard logs and holds for a [`Write`]. It says exactly what to do, so that replaying the log
 /// always has the same result. A [`Write::Update`] becomes a [`Self::ChangeRow`] or a [`Self::Add`], and
 /// all others stay as they are.
@@ -106,6 +95,30 @@ impl Write {
         }
     }
 
+    /// The shard that knows whether its key is taken. Every write of the key happens there.
+    pub fn shard(&self, shard_count: ShardCount) -> ShardId {
+        match self {
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Update { key, .. }
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => key.shard(shard_count),
+            Self::CreateTable { .. } => TABLES_SHARD,
+            Self::BuildIndex { shard, .. } | Self::ChangeTables { shard, .. } => *shard,
+        }
+    }
+
+    pub fn row_key(&self) -> Option<&RowKey> {
+        match self {
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Update { key, .. }
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => Some(key),
+            Self::CreateTable { .. } | Self::BuildIndex { .. } | Self::ChangeTables { .. } => None,
+        }
+    }
+
     /// The bytes that the write takes in a record. For a [`Write::Update`], which is never in one, only
     /// about what it takes in a message.
     pub fn encoded_len(&self) -> usize {
@@ -150,6 +163,35 @@ impl LoggedWrite {
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
             Self::ChangeTables { shard, .. } => Key::Tables(*shard),
+        }
+    }
+
+    /// Whether it is about a row, and not about tables or indexes.
+    pub fn is_of_row(&self) -> bool {
+        self.row_key().is_some()
+    }
+
+    pub fn row_key(&self) -> Option<&RowKey> {
+        match self {
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Add { key, .. }
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => Some(key),
+            Self::CreateTable { .. } | Self::BuildIndex { .. } | Self::ChangeTables { .. } => None,
+        }
+    }
+
+    /// The shard that knows whether its key is taken. Every write of the key happens there.
+    pub fn shard(&self, shard_count: ShardCount) -> ShardId {
+        match self {
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Add { key, .. }
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => key.shard(shard_count),
+            Self::CreateTable { .. } => TABLES_SHARD,
+            Self::BuildIndex { shard, .. } | Self::ChangeTables { shard, .. } => *shard,
         }
     }
 
