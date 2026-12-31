@@ -200,7 +200,7 @@ SELECT DISTINCT ON (account) account, id, amount FROM entries ORDER BY account, 
 
 ## Subtotals
 
-`ROLLUP` adds rows with subtotals and a total to what `GROUP BY` returns. This shows the sum of each account, of each country, and of all:
+`ROLLUP` adds rows with subtotals and a total to what `GROUP BY` returns. This shows the sum of the entries for each name in a country, for each country, and of all:
 
 ```sql
 SELECT country, name, sum(amount), GROUPING(country, name)
