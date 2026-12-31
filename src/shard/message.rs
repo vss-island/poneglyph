@@ -71,6 +71,17 @@ pub(crate) enum PeerMessage {
     },
 }
 
+impl PeerMessage {
+    pub fn hold(&self) -> AttemptNumber {
+        match self {
+            Self::Prepare { hold, .. }
+            | Self::Vote { hold, .. }
+            | Self::Resolve { hold, .. }
+            | Self::Query { hold } => *hold,
+        }
+    }
+}
+
 /// What a read looks at, which decides the holds it waits for.
 #[derive(Clone, Debug)]
 pub(crate) enum Scope {

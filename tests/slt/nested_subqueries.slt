@@ -1,0 +1,137 @@
+# A subquery that has further subqueries in its conditions, and one of its own that needs the row around it.
+
+statement ok
+CREATE TABLE players (id bigint PRIMARY KEY, team bigint, points bigint)
+
+statement ok
+CREATE TABLE marks (id bigint PRIMARY KEY, person bigint, size bigint)
+
+statement ok
+CREATE TABLE small (n bigint PRIMARY KEY, team bigint)
+
+statement ok
+INSERT INTO players VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 2, 5), (5, NULL, 7)
+
+statement ok
+INSERT INTO marks VALUES (1, 1, 5), (2, 1, 15), (3, 2, 30), (4, 3, 1), (5, NULL, 9), (6, 4, NULL), (7, 5, 3)
+
+statement ok
+INSERT INTO small VALUES (1, 1), (3, 2), (5, NULL), (9, 1)
+
+# With a comparison that no key helps with
+query ?
+SELECT id FROM players p WHERE NOT EXISTS (SELECT 1 FROM marks m WHERE m.size > p.points AND m.person IN (SELECT n FROM small)) ORDER BY id
+----
+2
+3
+
+query ?
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.person <> p.id AND m.size < p.points AND NOT EXISTS (SELECT 1 FROM small s WHERE s.n = m.person)) ORDER BY id
+----
+
+query ?
+SELECT id, (SELECT count(*) FROM marks m WHERE m.size < p.points AND m.person IN (SELECT n FROM small)) FROM players p ORDER BY id
+----
+1 3
+2 4
+3 0
+4 2
+5 3
+
+query ?
+SELECT id, (SELECT sum(size) FROM marks m WHERE m.id >= p.id AND m.size > (SELECT min(n) FROM small)) FROM players p ORDER BY id
+----
+1 62
+2 57
+3 42
+4 12
+5 12
+
+# NULL in the list of a NOT IN
+query ?
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.id > p.id AND m.person NOT IN (SELECT team FROM small)) ORDER BY id
+----
+
+query ?
+SELECT id, p.points IN (SELECT size FROM marks m WHERE m.id > p.id AND m.person IN (SELECT n FROM small)) FROM players p ORDER BY id
+----
+1 f
+2 f
+3 NULL
+4 f
+5 f
+
+# Two levels, and two at once
+query ?
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.id > p.id AND EXISTS (SELECT 1 FROM small s WHERE s.n = m.person AND s.team IN (SELECT team FROM players WHERE points > 5))) ORDER BY id
+----
+1
+
+query ?
+SELECT id, (SELECT count(*) FROM marks m WHERE m.id <> p.id AND m.person IN (SELECT n FROM small) AND m.size < (SELECT max(points) FROM players)) FROM players p ORDER BY id
+----
+1 3
+2 3
+3 4
+4 3
+5 4
+
+# The nested one needs the outer row too
+query ?
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.id > p.id AND EXISTS (SELECT 1 FROM small s WHERE s.n = m.person AND s.team = p.team)) ORDER BY id
+----
+1
+3
+
+# The nested one stands in the condition with the outer row, in the output, in ORDER BY and in ON
+query ?
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.size > p.points - (SELECT max(n) FROM small)) ORDER BY id
+----
+1
+2
+4
+5
+
+query ?
+SELECT id, (SELECT max(size + (SELECT min(n) FROM small)) FROM marks m WHERE m.id > p.id) FROM players p ORDER BY id
+----
+1 31
+2 31
+3 10
+4 10
+5 4
+
+query error (42702)
+SELECT id, (SELECT m.id FROM marks m WHERE m.id > p.id ORDER BY m.size = (SELECT max(size) FROM marks), m.id LIMIT 1) FROM players p ORDER BY id
+
+query ?
+SELECT id, (SELECT count(*) FROM marks m JOIN small s ON s.n = m.person AND s.n IN (SELECT id FROM players WHERE points > 5) WHERE m.id >= p.id) FROM players p ORDER BY id
+----
+1 3
+2 2
+3 1
+4 1
+5 1
+
+query ?
+SELECT id, (SELECT count(*) FROM marks m LEFT JOIN small s ON s.n = m.person AND s.n < (SELECT max(id) FROM players) WHERE m.id >= p.id AND s.n IS NULL) FROM players p ORDER BY id
+----
+1 4
+2 4
+3 4
+4 3
+5 3
+
+# Changes
+statement count 3
+DELETE FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.size < p.points AND m.person IN (SELECT n FROM small WHERE n < 3))
+
+query ?
+SELECT id FROM players ORDER BY id
+----
+3
+4
+
+# More than one row from the nested one
+statement error (21000)
+SELECT id FROM players p WHERE EXISTS (SELECT 1 FROM marks m WHERE m.id > p.id AND m.size > (SELECT n FROM small))

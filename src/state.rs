@@ -30,7 +30,7 @@ use crate::sql::addition::{Addition, add_to, additions, load_row};
 use crate::sql::catalog::TableIndex;
 use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
-use crate::store::{Checkpoint, Direction, Keys, Scan, Store};
+use crate::store::{Checkpoint, Direction, Keys, Near, Scan, Store};
 use crate::types::{
     Duplicate, Redefined, Reject, RowKey, RowRange, ShardId, Steps, Unreferenced, Version,
     Versions, Write,
@@ -637,6 +637,15 @@ impl State {
         found
             .map(|taken| taken.ok_or_else(|| unreadable("a row")))
             .transpose()
+    }
+
+    /// To look at many rows of a table that are there now, which may often come in this direction.
+    pub fn rows_near(&self, table: TableNumber, direction: Direction) -> NearRows<'_> {
+        let keys = entry::row_keys(table, &RowRange::default());
+        NearRows {
+            rows: Near::new(&self.store, keys, direction),
+            table,
+        }
     }
 
     /// When a row was posted, if there is one.
@@ -2006,6 +2015,27 @@ impl Entries<'_> {
         found
             .map(Some)
             .ok_or_else(|| unreadable("an entry of an index"))
+    }
+}
+
+/// Finds rows of a table that are there now.
+pub(crate) struct NearRows<'a> {
+    rows: Near<'a>,
+    table: TableNumber,
+}
+
+impl NearRows<'_> {
+    /// Gives `take` a row, without a copy.
+    pub fn look<R>(
+        &mut self,
+        key: &[u8],
+        take: impl FnOnce(Time, &[u8]) -> R,
+    ) -> Result<Option<R>, StorageError> {
+        let take = |value: &[u8]| entry::decode_row(value).map(|(at, row)| take(at, row));
+        let found = self.rows.look(&entry::row_key_in(self.table, key), take)?;
+        found
+            .map(|taken| taken.ok_or_else(|| unreadable("a row")))
+            .transpose()
     }
 }
 

@@ -46,9 +46,11 @@ use crate::types::{Reject, ShardId, Transaction};
 
 mod combine;
 mod copy;
+mod later;
 mod signs;
 
 use combine::{Combiner, Job};
+use later::Later;
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
@@ -1467,7 +1469,7 @@ impl ActorSystem {
             .stack_size(STACK_SIZE)
             .spawn(move || {
                 let peers = started.recv().ok()?;
-                run(shard, inbox, peers)
+                run(shard, inbox, Later::default(), peers)
             })?;
         let _ = start.send(Peers {
             own_id,
@@ -1570,14 +1572,19 @@ impl Drop for Peers {
     }
 }
 
-fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Option<LogPosition> {
-    let result =
-        handle_mail(&shard.0, &inbox, &peers).and_then(|()| shard.0.change(Shard::close_log));
+fn run<S: Storage>(
+    shard: Owned<S>,
+    inbox: Receiver<Mail>,
+    mut later: Later,
+    peers: Peers,
+) -> Option<LogPosition> {
+    let result = handle_mail(&shard.0, &inbox, &mut later, &peers)
+        .and_then(|()| shard.0.change(Shard::close_log));
     let result = result.and_then(|()| peers.places.release_log(peers.own_id));
     match result {
         Ok(()) => Some(shard.0.get(Shard::position)),
         Err(e) => {
-            // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
+            // Clients see the failure when `shard`, `inbox` and `later` are dropped, which is after this.
             let mut places = peers.places.write();
             places[usize::from(peers.own_id.0)].failure = Some(e.to_string());
             None
@@ -1588,6 +1595,7 @@ fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Opti
 fn handle_mail<S: Storage>(
     shard: &Shared<S>,
     inbox: &Receiver<Mail>,
+    later: &mut Later,
     peers: &Peers,
 ) -> Result<(), StorageError> {
     let mut last_reminder = Instant::now();
@@ -1605,7 +1613,8 @@ fn handle_mail<S: Storage>(
             shard.change(Shard::maintain)?;
         }
         let first = match inbox.try_recv() {
-            Ok(mail) => mail,
+            Ok(mail) => Some(mail),
+            Err(_) if !later.is_empty() => None,
             // Use the time for work that would otherwise get in the way of later requests.
             Err(TryRecvError::Empty) if shard.is_reading() || shard.get(Shard::has_work) => {
                 shard.read_on(&Pace::time(READING_TIME));
@@ -1623,7 +1632,7 @@ fn handle_mail<S: Storage>(
                 };
                 turn = shard.wake()?;
                 match mail {
-                    Ok(mail) => mail,
+                    Ok(mail) => Some(mail),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -1632,10 +1641,7 @@ fn handle_mail<S: Storage>(
         // Whatever arrived during the last sync becomes the next batch.
         let mut inputs = Vec::new();
         let mut stopping = false;
-        for mail in std::iter::once(first)
-            .chain(inbox.try_iter())
-            .take(MAX_BATCH)
-        {
+        for mail in first.into_iter().chain(inbox.try_iter()).take(MAX_BATCH) {
             match mail {
                 Mail::Input(input) => inputs.push(input),
                 Mail::Copy(_) | Mail::Change(..) => unreachable!("there are no other copies"),
@@ -1647,10 +1653,21 @@ fn handle_mail<S: Storage>(
             }
         }
         let start = Instant::now();
-        let news = inputs.iter().filter(|input| is_news(input)).count();
-        shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
-        shard.news.fetch_sub(news, Ordering::SeqCst);
+        let handle = |inputs: Vec<_>| {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            let news = inputs.iter().filter(|input| is_news(input)).count();
+            shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
+            shard.news.fetch_sub(news, Ordering::SeqCst);
+            Ok::<_, StorageError>(())
+        };
+        handle(shard.get(|shard| later.sort(inputs, |input| shard.size_of(input))))?;
+        handle(later.take())?;
         if stopping {
+            while !later.is_empty() {
+                handle(later.take())?;
+            }
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
             }
@@ -1831,6 +1848,39 @@ mod tests {
                 (system.places()).commit(ShardId(0), change, ReplyTo::Client(channel), false);
                 assert!(reply.blocking_recv().is_err());
             });
+        }
+    }
+
+    /// Also whoever has a large change that others went before.
+    #[test]
+    fn clients_hear_why_a_shard_has_failed() {
+        for _ in 0..50 {
+            let switches = [(); 1].map(|_| std::sync::Arc::<AtomicBool>::default());
+            let shard_count = ShardCount::new(1).unwrap();
+            let shards = failing_shards(&switches);
+            let system = ActorSystem::start(shards, shard_count, Vec::new(), None).unwrap();
+            let places = system.places();
+            let (_, glass) = places.here(ShardId(0)).unwrap();
+            // Meanwhile the actor can't do anything, so it gets both at the same time.
+            let taken = glass.take_part(true).unwrap();
+            let replies = [1, 10].map(|count| {
+                let (channel, reply) = oneshot::channel();
+                let change = all_of(Vec::from_iter(
+                    (0..count).map(|n| insert(0, 100 * count + n, 1)),
+                ));
+                places.commit(ShardId(0), change, ReplyTo::Client(channel), false);
+                reply
+            });
+            switches[0].store(true, Ordering::SeqCst);
+            drop(taken);
+            for reply in replies.into_iter().rev() {
+                assert!(reply.blocking_recv().is_err());
+                assert_eq!(
+                    places.failure(ShardId(0)).as_deref(),
+                    Some("I/O error: disk failed")
+                );
+                assert!(!places.runs_here(ShardId(0)));
+            }
         }
     }
 

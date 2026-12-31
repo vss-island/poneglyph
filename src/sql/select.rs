@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use crate::pace::Pace;
 use crate::shard::Scope;
 use crate::state::{PastRow, State};
 use crate::store::Direction;
-use crate::types::{RowKey, RowRange, ShardId};
+use crate::types::{Error, RowKey, RowRange, ShardId};
 
 mod access;
 mod by_key;
@@ -55,8 +56,7 @@ use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, complete_keys, cost};
 pub(super) use dependent::{MAX_FINDING, exist_alone};
 use distinct::Distinct;
-pub(super) use large::LargeTables;
-use large::reads_everything;
+pub(super) use large::LargePlaces;
 pub(crate) use list::List;
 use list::Taken;
 pub(crate) use part::PartResult;
@@ -294,8 +294,8 @@ async fn look_quickly(
     let mut scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
     let mut parts = vec![places.own_part];
     if !scans.is_empty() {
-        let is_whole_table = reads_everything(&scans);
-        if is_whole_table && db.large_tables.has(table.number) {
+        let place = large::place_of(table, &scans);
+        if place.is_some_and(|place| db.large_places.has(place)) {
             return Ok(Quick::NeedsPause);
         }
         let mut look = db.ledger.look(&scans);
@@ -311,15 +311,15 @@ async fn look_quickly(
             Err(_) if scans.len() > 1 => return Ok(Quick::NotTried),
             Err(_) => {
                 let (shard, scan) = scans.remove(0);
-                let part = interrupt::or_interrupted(db.ledger.ask(shard, scan)).await?;
+                let part = interrupt::or_interrupted(ask_and_look(db, shard, scan)).await?;
                 let part = part.map_err(read_error)?;
                 part.map(|part| vec![part])
             }
         };
         match found {
             Err(e) if e.code == code::SERIALIZATION => {
-                if is_whole_table {
-                    db.large_tables.set(table.number, true);
+                if let Some(place) = place {
+                    db.large_places.set(place, true);
                 }
                 return Ok(Quick::NeedsPause);
             }
@@ -340,6 +340,35 @@ async fn look_quickly(
         bounds.finish(&select, parts, None)
     };
     rows.map(|(rows, _)| Quick::Done(rows))
+}
+
+/// How long to wait for a busy shard before looking at it again.
+const LOOK_AGAIN: Duration = Duration::from_millis(1);
+
+/// Asks a shard that is busy, and looks at it now and then until it answers. With a large change, it only gets to its messages
+/// after all steps of that, but between them everybody can look at it.
+async fn ask_and_look(
+    db: &Database,
+    shard: ShardId,
+    scan: Arc<Scan>,
+) -> Result<Result<PartResult, SqlError>, Error> {
+    // Programs that use the library without a server may have no timer.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return db.ledger.ask(shard, scan).await;
+    }
+    let scans = [(shard, scan.clone())];
+    let mut answer = pin!(db.ledger.ask(shard, scan));
+    loop {
+        tokio::select! {
+            biased;
+            answer = &mut answer => return answer,
+            () = tokio::time::sleep(LOOK_AGAIN) => match db.ledger.look(&scans) {
+                Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
+                Err(CantLook::Now) => {}
+                Err(CantLook::Ever) => return answer.await,
+            },
+        }
+    }
 }
 
 /// The same for a statement of a transaction, which can have a time that it reads everything as of.
@@ -952,10 +981,10 @@ fn fetch_after(
         learn_of_indexes(db, table, &parts);
         return Ok(std::iter::once(places.own_part).chain(parts).collect());
     }
-    let is_whole_table = reads_everything(&scans);
+    let place = large::place_of(table, &scans);
     let (parts, was_quick) = db.ledger.scan_each(scans).map_err(read_error)?;
-    if is_whole_table && was_quick {
-        db.large_tables.set(table.number, false);
+    if was_quick && let Some(place) = place {
+        db.large_places.set(place, false);
     }
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);

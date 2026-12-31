@@ -14,6 +14,7 @@
 pub(crate) mod cache;
 mod manifest;
 mod memtable;
+mod near;
 mod run;
 mod scan;
 
@@ -28,6 +29,7 @@ use run::{Keep, Run, RunWriter};
 use scan::Origin;
 
 pub(crate) use manifest::Checkpoint;
+pub(crate) use near::Near;
 pub(crate) use run::Filtered;
 pub(crate) use scan::{Direction, Keys, Scan};
 

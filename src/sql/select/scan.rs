@@ -460,6 +460,7 @@ impl Scan {
             range = range.beyond(entry, direction);
         }
         let mut entries = state.entries_now(*index, &range, direction)?;
+        let mut rows = state.rows_near(table.number, direction);
         while let Some(found) = entries.next()? {
             let mut size = found.entry.len();
             let progress = if self.hidden.contains(found.row_key) {
@@ -479,7 +480,7 @@ impl Scan {
                     size += row.len();
                     part.add_stored(table, row, Some(at))
                 };
-                let added = state.look_at_row(table.number, found.row_key, add)?;
+                let added = rows.look(found.row_key, add)?;
                 added.transpose()?.unwrap_or(Progress::More)
             };
             if progress.is_full() {

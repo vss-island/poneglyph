@@ -220,6 +220,16 @@ Several clients that load at the same time are still faster in Postgres. Rows pe
 
 While they load, one in a hundred `INSERT`s of a fifth client takes longer than 10 ms or 49 ms, in Postgres 5 ms or 8 ms.
 
+Since then, a shard lets small changes go before large ones that wait. A read that finds its shard busy looks at it every millisecond
+instead of only waiting for its turn. Other clients beside four that load 100,000 rows with each `COPY`, middle one / 99%, in milliseconds:
+
+| | Before | After | Postgres |
+| --- | ---: | ---: | ---: |
+| `SELECT` by key | 30 / 188 | **11 / 79** | 0.1 / 1.9 |
+| `INSERT` of a row | 41 / 200 | **15 / 106** | 0.9 / 10 |
+
+That is still far behind, because a shard makes each part of 25,000 rows in one go, and nobody else can look at it for about 28 ms.
+
 ### Queries
 
 One statement after another from one client, by turns with Postgres, the middle one of about a second of runs on 2026-12-31. There
@@ -247,7 +257,9 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 | Customers with 99 in their name, `LIKE` without an index | 3.24 | **0.97** | 1.15 |
 | Number of all orders | 4.01 | **1.66** | 2.58 |
 | Number of different customers in all orders, `count(DISTINCT)` | 10.30 | **4.39** | 5.36 |
-| Sum of the orders of a day, by an index | 0.63 | **0.44** | 0.24 |
+| Sum of the orders of a day, by an index | 0.63 | **0.36** | 0.24 |
+| Different customers in two queries of 5,000 rows, `UNION` | 4.45 | **3.60** | 3.00 |
+| 7,200 rows by an index, most of them on disk | 2.61 | **1.02** | 0.71 |
 
 - **`max` and `min` look at one end** of the key or an index, on each shard.
 - **Joins copy no rows.** A joined row is a few numbers, which say where its parts are. The table of keys is made for the smaller side,
@@ -261,10 +273,13 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 - **`OFFSET` counts the rows that it leaves out** without reading more than their keys, or what the condition and computed values need. That takes the
   shards in the common order of their rows, and lets others have them every 0.2 ms.
 - **A page in the order of the key or an index** reads only as many rows as it has, from all shards together.
+- **Rows by an index are often near each other.** Then a scan goes from one to the next, and only the others are searched.
+- **`UNION` puts rows straight from each shard into the set of all,** if a side only reads a table.
 - **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.
 - **A query of a whole table remembers that it was large.** Before, each one first tried for 1 ms to read it in one go.
 - Of 48 kinds of statements, 41 take at most 1.25 times as long as in Postgres. The slowest are a subquery for each of 200 rows (2.5
-  times), adding 100 rows with one statement (2.2), ranges in an index (1.8) and `UNION` (1.7).
+  times), adding 100 rows with one statement (2.2), deleting a row by an index
+  and ranges in an index (1.5).
 
 ### Totals that may not be there yet
 

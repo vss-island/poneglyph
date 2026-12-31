@@ -121,6 +121,25 @@ fn check(store: &Store, model: &Model) {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert!(part == want);
+
+    // Nearly one after another, with a pause, and then in no order.
+    let pattern = (0..400).chain([400, 402, 404, 409, 410, 411, 411]);
+    let pattern = pattern.chain((420..3_005).step_by(97)).chain(1_000..1_030);
+    for direction in [Direction::Ascending, Direction::Descending] {
+        let keys = Keys {
+            start: Vec::new(),
+            end: vec![u8::MAX],
+        };
+        let mut near = Near::new(store, keys, direction);
+        for n in pattern.clone() {
+            let key = match direction {
+                Direction::Ascending => key(n),
+                Direction::Descending => key(3_005 - n),
+            };
+            let found = near.look(&key, <[u8]>::to_vec).unwrap();
+            assert_eq!(found.as_ref(), model.get(&key), "{n} {direction:?}");
+        }
+    }
 }
 
 /// Some keys are too long for the short form in memory.
