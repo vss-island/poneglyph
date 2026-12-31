@@ -492,16 +492,20 @@ pub(super) const ONLY_SEQUENCE: &str = "\0sequence";
 pub(super) const ONLY_VIEW: &str = "\0view";
 pub(super) const ONLY_TYPE: &str = "\0type";
 
+/// `ALTER … SET SCHEMA s` becomes an `ALTER TABLE … RENAME TO` with this before the name of the schema.
+pub(super) const IN_SCHEMA: &str = "\0schema";
+
 /// In the number after `CACHE`, comes before the name of the sequence of an identity column.
 pub(super) const NAMED: char = '\0';
 
-/// Makes something out of `ALTER SEQUENCE`, `OWNER TO` and `SEQUENCE NAME` that the parser knows, see [`ALTERED`],
-/// [`ONLY_SEQUENCE`] and [`NAMED`].
+/// Makes something out of `ALTER SEQUENCE`, `OWNER TO`, `SET SCHEMA` and `SEQUENCE NAME` that the parser knows, see [`ALTERED`],
+/// [`ONLY_SEQUENCE`], [`IN_SCHEMA`] and [`NAMED`].
 fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     fn is(token: &TokenWithSpan, word: &str) -> bool {
         matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
     }
-    if !tokens.iter().any(|t| is(t, "sequence") || is(t, "owner")) {
+    let words = ["sequence", "owner", "schema"];
+    if !(tokens.iter()).any(|t| words.iter().any(|word| is(t, word))) {
         return tokens;
     }
     let mut result = Vec::with_capacity(tokens.len());
@@ -523,8 +527,21 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let last = last.expect("it begins with ALTER");
         let is_owner = last > 3 && has(last - 2, "owner") && has(last - 1, "to");
         let is_renamed = last > 3 && has(last - 2, "rename") && has(last - 1, "to");
+        let is_moved = last > 3 && has(last - 2, "set") && has(last - 1, "schema");
+        if is_moved {
+            words[last - 2].token = Token::make_keyword("RENAME");
+            words[last - 1].token = Token::make_keyword("TO");
+            let mark = Word {
+                value: IN_SCHEMA.into(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
+            let new = [Token::Word(mark), Token::Period];
+            words.splice(last..last, new.map(TokenWithSpan::wrap));
+        }
+        let has = |place: usize, word: &str| words.get(place).is_some_and(|t| is(t, word));
         let can_be_owned = ["view", "sequence", "type", "index"];
-        if is_owner && can_be_owned.iter().any(|what| has(1, what))
+        if (is_owner || is_moved) && can_be_owned.iter().any(|what| has(1, what))
             || is_renamed && has(1, "sequence")
         {
             let marks = [

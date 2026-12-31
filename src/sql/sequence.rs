@@ -21,8 +21,11 @@ use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored}
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
+use super::name::Name;
 use super::plan::{FIRST_ISOLATION, ISOLATION};
 use super::rights::{Kind, Rights, Role};
+use super::schema::SYSTEM;
+use super::schema::SearchPath;
 use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
 use super::user::Users;
@@ -42,7 +45,7 @@ const SOON: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Owner {
     /// The name of the table.
-    pub table: String,
+    pub table: Name,
     pub column: usize,
 }
 
@@ -53,7 +56,7 @@ pub(crate) struct Sequence {
     pub version: Version,
     /// See [`Table::is_new`].
     pub is_new: bool,
-    pub name: String,
+    pub name: Name,
     pub owner: Option<Owner>,
     /// Whether it was made together with its column, for a `serial` or an identity. Then it always has the same type.
     pub is_of_column: bool,
@@ -125,7 +128,7 @@ struct Taken {
 
 impl Sequence {
     pub fn new(
-        name: String,
+        name: Name,
         (number, version): (TableNumber, Version),
         ty: Type,
         new: NewSequence,
@@ -424,6 +427,8 @@ pub(crate) struct Numbers {
     session_user: Mutex<Option<Arc<str>>>,
     /// Whom the statement runs for.
     actor: Mutex<Arc<Actor>>,
+    /// Where it looks for names without a schema.
+    path: Mutex<SearchPath>,
     /// The rights that count now, if the transaction has its own list of tables. That can have older ones.
     rights: Mutex<Option<Arc<Catalog>>>,
     db: Arc<Database>,
@@ -505,30 +510,13 @@ fn sleep(seconds: f64) -> Result<(), SqlError> {
     })
 }
 
-/// The schemas in a `search_path` that are there, each once.
-fn schemas_in(path: &str) -> Vec<&'static str> {
-    let mut schemas = Vec::new();
-    for name in path.split(',').map(str::trim) {
-        let found = ["public", "pg_catalog"].into_iter().find(|schema| {
-            match name
-                .strip_prefix('"')
-                .and_then(|name| name.strip_suffix('"'))
-            {
-                Some(quoted) => quoted == *schema,
-                None => name.eq_ignore_ascii_case(schema),
-            }
-        });
-        schemas.extend(found.filter(|schema| !schemas.contains(schema)));
-    }
-    schemas
-}
-
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             user: Mutex::new((USER.into(), Some(Role::FIRST))),
             session_user: Mutex::default(),
             actor: Mutex::new(Actor::first().into()),
+            path: Mutex::default(),
             rights: Mutex::default(),
             db,
             session: Mutex::default(),
@@ -563,22 +551,12 @@ impl Numbers {
         lock(&self.settings).as_of = as_of;
     }
 
-    /// Whether names of tables have to be shown with their schema, because the connection doesn't look into it.
-    pub fn hides_public(&self) -> bool {
-        let shown = lock(&self.settings);
-        let path = shown.settings.get_set("search_path");
-        path.is_some_and(|path| !schemas_in(path).contains(&"public"))
+    pub fn path(&self) -> SearchPath {
+        lock(&self.path).clone()
     }
 
-    /// The schemas in which the connection looks for a name, as `current_schemas` shows them.
-    fn schemas(&self, with_system: bool) -> Vec<&'static str> {
-        let shown = lock(&self.settings);
-        let path = shown.settings.get("search_path");
-        let mut schemas = schemas_in(path.unwrap_or_default());
-        if with_system && !schemas.contains(&"pg_catalog") {
-            schemas.insert(0, "pg_catalog");
-        }
-        schemas
+    pub fn set_path(&self, path: SearchPath) {
+        *lock(&self.path) = path;
     }
 
     /// What a sequence shows as a table.
@@ -740,7 +718,13 @@ impl Numbers {
         let newest = rights.as_ref().and_then(|r| r.sequence(sequence.number));
         let access = &newest.map_or(&sequence.about, |s| &s.about).access;
         let actor = self.actor();
-        actor.check(access, Kind::Sequence, any, "sequence", &sequence.name)
+        actor.check(
+            access,
+            Kind::Sequence,
+            any,
+            "sequence",
+            sequence.name.plain(),
+        )
     }
 
     pub fn set_read_only(&self, is_read_only: bool) {
@@ -791,10 +775,11 @@ impl Numbers {
     ) -> Result<Value, SqlError> {
         match (function, args) {
             (CatalogFunction::Schemas, [Value::Bool(with_system)]) => {
-                let schemas = self
-                    .schemas(*with_system)
-                    .into_iter()
-                    .map(|name| Value::Text(name.into()));
+                let mut schemas = Vec::new();
+                let is_named = catalog.path.iter().any(|schema| schema == SYSTEM);
+                schemas.extend((*with_system && !is_named).then_some(SYSTEM));
+                schemas.extend(catalog.path.iter());
+                let schemas = schemas.into_iter().map(|name| Value::Text(name.into()));
                 return Ok(Value::Array(schemas.collect()));
             }
             (CatalogFunction::ExportSnapshot, _) => {
@@ -997,7 +982,7 @@ impl NewSequence {
     }
 
     /// The one that a new column gets its numbers from.
-    pub fn of_column(table: String, column: usize, options: Options) -> Self {
+    pub fn of_column(table: Name, column: usize, options: Options) -> Self {
         Self {
             owner: Some(Owner { table, column }),
             ty: None,
@@ -1007,9 +992,9 @@ impl NewSequence {
     }
 
     /// Gives the table that owns it another name.
-    pub fn rename_table(&mut self, name: &str) {
+    pub fn rename_table(&mut self, name: &Name) {
         if let Some(owner) = &mut self.owner {
-            owner.table = name.into();
+            owner.table = name.clone();
         }
     }
 
@@ -1024,7 +1009,7 @@ impl NewSequence {
         let optional = |n: Option<i64>| n.map_or(Value::Null, Value::Int);
         let (table, column) = match &self.owner {
             Some(owner) => (
-                Value::Text(owner.table.clone()),
+                Value::Text(owner.table.key().into()),
                 Value::Int(owner.column as i64),
             ),
             None => (Value::Null, Value::Null),
@@ -1066,7 +1051,7 @@ impl NewSequence {
         };
         let owner = match (table, column) {
             (Value::Text(table), Value::Int(column)) => Some(Owner {
-                table: table.clone(),
+                table: table.as_str().into(),
                 column: usize::try_from(*column).ok()?,
             }),
             (Value::Null, Value::Null) if *version == FREE_SEQUENCE_VERSION => None,

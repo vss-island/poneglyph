@@ -18,8 +18,8 @@ use tokio::task::block_in_place;
 use super::about::About;
 use super::addition::load_row;
 use super::catalog::{
-    self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table,
-    UniqueKind, encode_row,
+    self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Table, UniqueKind,
+    encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
 use super::clients::Client;
@@ -30,6 +30,7 @@ use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::interrupt::{self, Interrupt};
 use super::memory::Reserved;
+use super::name::Name;
 use super::needs::{self, Need};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
@@ -59,7 +60,7 @@ use copy::Copy;
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
 use sequences::{check_defaults, drop_from_column, needed_sequences};
-use settings::SetHere;
+use settings::{KnownPath, SetHere};
 use unique::{not_unique, values_of};
 use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
@@ -97,6 +98,8 @@ pub(crate) struct Session {
     settings: Settings,
     /// The role that the last statement ran for, and for which tables it was looked up.
     acting: Option<((Edition, u64), Role)>,
+    /// Where the last statement has looked for names.
+    path: Mutex<Option<KnownPath>>,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -231,26 +234,28 @@ enum Source {
     /// A row, with the values of all its columns.
     Row(Arc<Table>, Arc<[Value]>),
     /// The name of a new table.
-    Table(String),
+    Table(Name),
     /// The same for an index.
-    Index(String),
+    Index(Name),
     /// The same for a sequence.
-    Sequence(String),
+    Sequence(Name),
     /// The same for a view.
-    View(String),
+    View(Name),
     /// The same for a user.
     User(String),
     /// The rights that belong to nothing else.
     Common,
     /// The same for a type.
-    Type(String),
+    Type(Name),
+    /// The same for a schema.
+    Schema(String),
     /// The last number of a new sequence.
-    Numbers(String),
+    Numbers(Name),
     /// Tables and indexes that are dropped or altered.
     Tables,
     /// The entry of a `UNIQUE` constraint.
     Unique {
-        name: String,
+        name: Name,
         values: NamedRow,
         /// `ON CONFLICT` hasn't found it.
         was_free: bool,
@@ -266,18 +271,32 @@ enum Source {
 }
 
 impl Source {
-    /// What it is about, for the error if that is gone.
-    fn table_name(&self) -> &str {
+    /// Where something new is.
+    fn schema(&self) -> Option<String> {
         match self {
-            Self::Row(table, _) => &table.name,
+            Self::Table(name)
+            | Self::Index(name)
+            | Self::Sequence(name)
+            | Self::View(name)
+            | Self::Type(name) => Some(name.schema().into()),
+            _ => None,
+        }
+    }
+
+    /// What it is about, for the error if that is gone.
+    fn table_name(&self) -> Name {
+        match self {
+            Self::Row(table, _) => table.name.clone(),
             Self::Table(name)
             | Self::Index(name)
             | Self::Sequence(name)
             | Self::View(name)
             | Self::Numbers(name)
-            | Self::Unique { name, .. } => name,
-            Self::Referred { by: (table, _), .. } => &table.name,
-            Self::Tables | Self::User(_) | Self::Common | Self::Type(_) => "",
+            | Self::Unique { name, .. } => name.clone(),
+            Self::Referred { by: (table, _), .. } => table.name.clone(),
+            Self::Tables | Self::User(_) | Self::Common | Self::Type(_) | Self::Schema(_) => {
+                "".into()
+            }
         }
     }
 
@@ -291,6 +310,7 @@ impl Source {
             | Self::Numbers(name) => format!("\"{name}\"").into(),
             Self::User(name) => format!("role \"{name}\"").into(),
             Self::Type(name) => format!("type \"{name}\"").into(),
+            Self::Schema(name) => format!("schema \"{name}\"").into(),
             Self::Common => "the rights on the schema".to_string().into(),
             Self::Tables => "a table".to_string().into(),
             Self::Unique { values, .. } => values.clone(),
@@ -665,6 +685,7 @@ impl Session {
             copy: None,
             settings: Settings::default(),
             acting: None,
+            path: Mutex::default(),
             first_settings: Settings::default(),
             client: Arc::default(),
             can_copy: true,
@@ -984,15 +1005,24 @@ impl Session {
         let plan = |s: &Statement, catalog: &Catalog, params: &mut Vec<_>| {
             let own = self.plan_prepared(s, params);
             let (plan, needs) = needs::collect(|| own.unwrap_or_else(|| plan(s, catalog, params)));
-            plan.map(|plan| Planned { plan, needs })
+            match plan {
+                Ok(plan) => Ok(Planned { plan, needs }),
+                Err(e) => {
+                    needs::check_schemas(&needs, catalog, &self.next_actor(catalog))?;
+                    Err(e)
+                }
+            }
         };
+        needs::take_missing();
         let mut planned = statement.map(|s| plan(s, &catalog, &mut params));
-        if let (Some(statement), Some(Err(e))) = (statement, &planned)
-            && self.may_be_old(e)
+        let misses_name = needs::take_missing() && self.db.has_other_nodes;
+        let error = planned.as_ref().and_then(|planned| planned.as_ref().err());
+        if let Some(statement) = statement
+            && (misses_name || error.is_some_and(|e| self.may_be_old(e)))
         {
             // Another node may have made or altered the table.
             let result = block_in_place(|| self.db.reload_catalog());
-            if e.code == code::NO_TABLE {
+            if misses_name || error.is_some_and(|e| e.code == code::NO_TABLE) {
                 result.map_err(read_error)?;
             }
             let newer = self.catalog();
@@ -1032,16 +1062,8 @@ impl Session {
     /// tables.
     fn may_be_old(&self, e: &SqlError) -> bool {
         // Those of a value, a constraint, and a name or type.
-        let classes = ["22", "23", "42"];
+        let classes = ["22", "23", "3F", "42"];
         self.db.has_other_nodes && classes.iter().any(|class| e.code.starts_with(class))
-    }
-
-    /// All tables as the transaction sees them.
-    fn catalog(&self) -> Arc<Catalog> {
-        match &self.transaction {
-            Some(open) => open.own.catalog(&self.db),
-            None => self.db.catalog(),
-        }
     }
 
     /// After this, [`Self::catalog`] has the rights that count now.
@@ -1119,9 +1141,8 @@ impl Session {
                     // What it has changed itself could give it rights that somebody else has taken away meanwhile.
                     let open = self.transaction.as_ref();
                     let is_too_old = open.is_some_and(|open| open.own.is_too_old(&self.db));
-                    let is_allowed = match plan.changes_a_definition() {
-                        _ if is_too_old && !plan.can_end_failure() => Err(tables_changed()),
-                        true => needs::check_schema(&catalog, &actor),
+                    let is_allowed = match is_too_old && !plan.can_end_failure() {
+                        true => Err(tables_changed()),
                         false => Ok(()),
                     };
                     let is_allowed =
@@ -1148,7 +1169,7 @@ impl Session {
                 }
                 Err(e) if self.may_be_old(&e) && !plan.alters_tables() => {
                     let result = block_in_place(|| self.db.reload_catalog());
-                    if result.is_err() || self.db.catalog().edition == catalog.edition {
+                    if result.is_err() || self.catalog().edition == catalog.edition {
                         return Err(e);
                     }
                     e
@@ -1173,6 +1194,7 @@ impl Session {
                     | Plan::User(_)
                     | Plan::Grant(_)
                     | Plan::Type(_)
+                    | Plan::Schema(_)
                     | Plan::Sequence(_)
                     | Plan::Comment(_)
                     | Plan::CreateTable { .. }
@@ -1446,7 +1468,7 @@ impl Session {
                     DropKind::View => "DROP VIEW",
                     DropKind::Sequence => "DROP SEQUENCE",
                 };
-                self.change_tables(tag, |open, db| open.drop_tables(db, drop))
+                self.change_tables(tag, |open, db| open.drop_tables(db, drop, true))
                     .await?;
                 Ok(Outcome::Done(tag))
             }
@@ -1480,6 +1502,10 @@ impl Session {
                 self.change_tables(tag, |open, db| open.grant(db, plan))
                     .await?;
                 Ok(Outcome::Done(tag))
+            }
+            Plan::Schema(plan) => {
+                self.change_schemas(plan).await?;
+                Ok(Outcome::Done(plan.tag()))
             }
             Plan::Type(plan) => {
                 self.change_types(plan).await?;
@@ -1675,9 +1701,9 @@ impl Session {
         }
         let mut table = table.clone();
         let catalog = open.own.catalog(&self.db);
-        open.check_may_make(&catalog)?;
+        open.check_may_make(&catalog, name.schema())?;
         catalog.types.renew(&mut table.columns)?;
-        table.about = open.first_about(&catalog, Kind::Table);
+        table.about = open.first_about(&catalog, name.schema(), Kind::Table);
         for reference in references {
             let (other, columns) = reference.referred();
             open.check_may_refer(&catalog, other, columns)?;
@@ -1714,11 +1740,11 @@ impl Session {
             let catalog = open.own.catalog(&self.db);
             let name = sequence.name(&table, |name| catalog.has(name));
             open.writes.must_be_new.insert(open.writes.len());
-            let source = Source::Sequence(name);
             let sequence = NewSequence {
-                about: open.first_about(&catalog, Kind::Sequence),
+                about: open.first_about(&catalog, name.schema(), Kind::Sequence),
                 ..sequence.clone()
             };
+            let source = Source::Sequence(name);
             open.make(&self.db, source, sequence.encode(), Vec::new())?;
         }
         for unique in uniques {
@@ -1728,7 +1754,7 @@ impl Session {
                 table.checks.iter().any(|check| check.name == name)
                     || table.references.iter().any(|r| r.name == name)
             };
-            let name = unique.name(&table, |name| catalog.has(name) || is_used(name))?;
+            let name = unique.name(&table, |name| catalog.has(name) || is_used(name.plain()))?;
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
@@ -1774,8 +1800,8 @@ impl Session {
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
         open.check_owns(&catalog, &new.table)?;
-        open.check_may_make(&catalog)?;
-        let is_taken = |name: &str| catalog.has(name);
+        open.check_may_make(&catalog, new.table.schema())?;
+        let is_taken = |name: &Name| catalog.has(name);
         let (name, index) = new.resolve(&table, is_taken)?;
         if is_taken(&name) {
             if !new.if_not_exists {
@@ -1906,7 +1932,7 @@ impl Session {
             let mut new = Table::clone(table);
             let mut change = Pending::default();
             constraint.settle(&mut new, true, &mut change);
-            let new = (new.name.as_str().into(), new.encode());
+            let new = ((&new.name).into(), new.encode());
             change.redefined.insert(table.number, new);
             let open = self.transaction.as_mut().expect("it makes the table");
             open.change_tables(&self.db, &catalog, change)?;
@@ -1988,7 +2014,7 @@ impl Session {
         let change = |table: &Arc<Table>, catalog: &Catalog| {
             let mut change = Pending::default();
             for other in unchecked.referred(table, catalog) {
-                let same = (other.name.as_str().into(), other.encode());
+                let same = ((&other.name).into(), other.encode());
                 change.redefined.insert(other.number, same);
             }
             change
@@ -2042,7 +2068,7 @@ impl Session {
             }
             // Nobody may go on writing the entries of a UNIQUE constraint that is gone.
             if new.encode() != table.encode() || !change.dropped.is_empty() {
-                let new = (new.name.as_str().into(), new.encode());
+                let new = ((&new.name).into(), new.encode());
                 change.redefined.insert(number, new);
             }
             change
@@ -2463,6 +2489,7 @@ impl Session {
                 Source::Common => tables_changed(),
                 Source::User(name) => user::user_exists(name),
                 Source::Type(name) => type_exists(name),
+                Source::Schema(name) => schemas::schema_exists(name),
                 Source::Numbers(_) => tables_changed(),
                 Source::Unique {
                     values,
@@ -2491,7 +2518,7 @@ impl Session {
                             && !has_numbers
                             && !matches!(sources[*index], Source::Tables) =>
                     {
-                        SqlError::no_table(sources[*index].table_name())
+                        SqlError::no_table(&sources[*index].table_name())
                     }
                     _ => tables_changed(),
                 }
@@ -2513,17 +2540,12 @@ impl Session {
             false => e,
         });
         let is_change = |source: &Source| {
-            use Source::{Index, Sequence, Table, Tables, Type, User, View};
-            matches!(
+            !matches!(
                 source,
-                Table(_)
-                    | Index(_)
-                    | Sequence(_)
-                    | View(_)
-                    | User(_)
-                    | Source::Common
-                    | Type(_)
-                    | Tables
+                Source::Row(..)
+                    | Source::Numbers(_)
+                    | Source::Unique { .. }
+                    | Source::Referred { .. }
             )
         };
         if result.is_ok() {
@@ -2643,14 +2665,19 @@ impl Open {
     }
 
     /// Adds the writes that drop these. Returns `false` if there is nothing to drop.
-    fn drop_tables(&mut self, db: &Database, drop: &DropPlan) -> Result<bool, SqlError> {
+    fn drop_tables(
+        &mut self,
+        db: &Database,
+        drop: &DropPlan,
+        must_own: bool,
+    ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
         let mut tables = BTreeMap::new();
         let mut numbers = BTreeSet::new();
         let mut renewed = BTreeMap::new();
         for name in &drop.names {
             let (table, index) = (catalog.table(name), catalog.index(name));
-            let view = catalog.view(Some("public"), name);
+            let view = catalog.view(name);
             let (what, found) = match drop.kind {
                 DropKind::Table => ("table", table.is_some()),
                 DropKind::Index => ("index", index.is_some()),
@@ -2665,6 +2692,9 @@ impl Open {
                 if drop.if_exists {
                     continue;
                 }
+                if catalog.schema(name.schema()).is_err() && !name.schema().is_empty() {
+                    return Err(catalog.no_table(name));
+                }
                 let code = match drop.kind {
                     DropKind::Table | DropKind::View | DropKind::Sequence => code::NO_TABLE,
                     DropKind::Index => code::NO_SETTING,
@@ -2672,7 +2702,9 @@ impl Open {
                 let message = format!("{what} \"{name}\" does not exist");
                 return Err(SqlError::new(code, message));
             }
-            self.check_owns(&catalog, name)?;
+            if must_own {
+                self.check_owns(&catalog, name)?;
+            }
             match (drop.kind, table, index) {
                 (DropKind::Table, Some(table), _) => {
                     numbers.insert(table.number);
@@ -2691,7 +2723,7 @@ impl Open {
                 }
                 (_, _, Some((table, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
-                    if table.about.has(name) {
+                    if table.about.has(name.plain()) {
                         let new = || Table::clone(table);
                         renewed.entry(table.number).or_insert_with(new);
                     }
@@ -2715,12 +2747,12 @@ impl Open {
         let mut change = Pending::default();
         for mut table in renewed.into_values() {
             for name in drop.names.iter().filter(|_| drop.kind == DropKind::Index) {
-                Arc::make_mut(&mut table.about).forget(name);
+                Arc::make_mut(&mut table.about).forget(name.plain());
             }
-            let new = (table.name.as_str().into(), table.encode());
+            let new = ((&table.name).into(), table.encode());
             change.redefined.insert(table.number, new);
         }
-        let names: Vec<_> = drop.names.iter().map(String::as_str).collect();
+        let names: Vec<_> = drop.names.iter().collect();
         let is_view = drop.kind == DropKind::View;
         let views = views_to_drop(&catalog, &names, is_view, drop.cascade)?;
         numbers.extend(views.iter().map(|view| view.number));
@@ -2730,18 +2762,21 @@ impl Open {
                     continue;
                 }
                 if !drop.cascade {
-                    let message =
-                        format!("cannot drop table {name} because other objects depend on it");
+                    let message = format!(
+                        "cannot drop table {} because other objects depend on it",
+                        name.full()
+                    );
                     return Err(SqlError::new(code::NEEDED, message).hint(format!(
                         "Constraint {} on table {} depends on it.",
-                        reference.name, other.name
+                        reference.name,
+                        other.name.full()
                     )));
                 }
                 // The other table only loses the constraint.
                 let mut other = Table::clone(other);
                 let is_left = |r: &Reference| !tables.contains_key(&r.table);
                 other.keep_references(is_left);
-                let new = (other.name.as_str().into(), other.encode());
+                let new = ((&other.name).into(), other.encode());
                 change.redefined.insert(other.number, new);
             }
         }
@@ -2777,6 +2812,11 @@ impl Open {
                 {
                     return Ok((self.change_owner(db, name, *only, to)?, None));
                 }
+                if let [TableChange::SetSchema(schema)] = &changes[..]
+                    && (exists || catalog.is_key(name))
+                {
+                    return Ok((self.move_to_schema(db, name, *only, schema)?, None));
+                }
                 self.check_owns(&catalog, name)?;
                 let makes = |c: &TableChange| {
                     matches!(
@@ -2784,11 +2824,11 @@ impl Open {
                         TableChange::Rename { .. } | TableChange::AddUniqueIndex(_)
                     )
                 };
-                if changes.iter().any(makes) {
-                    self.check_may_make(&catalog)?;
+                if exists && changes.iter().any(makes) {
+                    self.check_may_make(&catalog, name.schema())?;
                 }
                 for change in changes {
-                    for (other, columns) in change.referred()? {
+                    for (other, columns) in change.referred(&catalog, name)? {
                         self.check_may_refer(&catalog, &other, &columns)?;
                     }
                 }
@@ -2825,7 +2865,8 @@ impl Open {
             // are still the same.
             change.redefined.retain(|number, (name, definition)| {
                 let old = catalog.table_with(*number);
-                let is_same = |old: &Arc<Table>| *old.name == **name && old.encode() == *definition;
+                let is_same =
+                    |old: &Arc<Table>| old.name.key() == &**name && old.encode() == *definition;
                 *number == unchecked.table || !old.is_some_and(is_same)
             });
         }
@@ -2854,13 +2895,13 @@ impl Open {
         }
         for (name, sequence) in sequences {
             self.writes.must_be_new.insert(self.writes.len());
-            let source = Source::Sequence(name);
             let owner = catalog.table_with(unchecked_table);
             let owner = owner.map_or(Role::FIRST, |table| table.about.access.owner);
             let sequence = NewSequence {
-                about: About::of(catalog.common.first(owner, Kind::Sequence)).into(),
+                about: About::of(catalog.first_access(owner, name.schema(), Kind::Sequence)).into(),
                 ..sequence
             };
+            let source = Source::Sequence(name);
             self.make(db, source, sequence.encode(), Vec::new())?;
         }
         Ok((is_changed, unchecked))
@@ -2993,34 +3034,30 @@ impl Open {
     fn table(
         &mut self,
         db: &Database,
-        name: &str,
+        name: &Name,
     ) -> Result<(Arc<Table>, Option<KnownTable>), SqlError> {
         // The caller has loaded the newest catalog.
         let catalog = self.own.catalog(db);
-        match catalog.find(None, name)? {
-            Relation::Table(table) => {
-                if let Some(place) = catalog.place_among_new(table.number) {
-                    // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one
-                    // with this name, whose key may be a different one.
-                    let write = self.write_that_makes(place);
-                    self.writes.must_be_new.insert(write);
-                    return Ok((table, None));
-                }
-                // If the transaction changes it, the commit fails anyway if somebody else has changed any table.
-                let known = (table.number, table.version);
-                let is_altered = self.own.has_altered(&table);
-                Ok((table, (!is_altered).then_some(known)))
-            }
-            _ => {
-                let message = format!("\"{name}\" is a system table");
-                Err(SqlError::new(code::WRONG_OBJECT, message))
-            }
+        if catalog.table(name).is_none() && !catalog.has(name) {
+            return Err(catalog.no_table(name));
         }
+        let table = catalog.table_named(name)?;
+        if let Some(place) = catalog.place_among_new(table.number) {
+            // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one with this name,
+            // whose key may be a different one.
+            let write = self.write_that_makes(place);
+            self.writes.must_be_new.insert(write);
+            return Ok((table, None));
+        }
+        // If the transaction changes it, the commit fails anyway if somebody else has changed any table.
+        let known = (table.number, table.version);
+        let is_altered = self.own.has_altered(&table);
+        Ok((table, (!is_altered).then_some(known)))
     }
 
     /// A table that somebody else has altered after the transaction has used it, and that it has then used again. Some
     /// of its rows were then written without a look at new constraints, or for constraints that are gone.
-    fn table_with_two_versions(&self) -> Option<&str> {
+    fn table_with_two_versions(&self) -> Option<&Name> {
         if let Some(table) = &self.mixed {
             return Some(&table.name);
         }
@@ -3042,7 +3079,7 @@ impl Open {
                 Source::Row(table, _) if !table.is_new => {
                     last = Some(table);
                     let first = *versions.entry(table.number).or_insert(table.version);
-                    (first != table.version).then_some(&*table.name)
+                    (first != table.version).then_some(&table.name)
                 }
                 _ => None,
             })
@@ -3151,7 +3188,7 @@ impl Open {
         let keys: Vec<_> = keys.collect();
         let mut has_waiting = false;
         for (referrer, reference) in own_catalog.referrers(&table.name).filter(is_about) {
-            if self.deferred.waits(reference) {
+            if self.deferred.waits(referrer, reference) {
                 has_waiting = true;
                 continue;
             }
@@ -3159,7 +3196,7 @@ impl Open {
             if referrer.is_new || (of.is_new && self.own.has_altered(referrer)) {
                 let columns = (referrer, &*reference.columns);
                 if let Some(key) = select::find_referrer(db, columns, (table, &keys), &self.own)? {
-                    let names = (&*referrer.name, &*reference.name);
+                    let names = (&referrer.name, &*reference.name);
                     return Err(still_referred(table, key, names));
                 }
             }
@@ -3179,7 +3216,7 @@ impl Open {
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let nothing = OwnRows::default();
             for (referrer, reference) in catalog.referrers(&table.name).filter(is_about) {
-                if self.deferred.waits(reference) {
+                if self.deferred.waits(referrer, reference) {
                     has_waiting = true;
                     continue;
                 }
@@ -3750,7 +3787,7 @@ fn steps_of(write: &mut Write) -> (&mut Vec<StepNumber>, &mut Option<Arc<[u8]>>)
 fn still_referred(
     table: &Table,
     key: Vec<Value>,
-    (referrer, constraint): (&str, &str),
+    (referrer, constraint): (&Name, &str),
 ) -> SqlError {
     let row = describe_referred(table, key);
     let message = format!(
@@ -3899,7 +3936,7 @@ fn drop_lost_references(
             for column in table.columns.iter_mut().filter(|column| is_lost(column)) {
                 column.default = None;
             }
-            let new = (table.name.as_str().into(), table.encode());
+            let new = ((&table.name).into(), table.encode());
             change.redefined.insert(table.number, new);
         }
     }
@@ -3918,7 +3955,7 @@ fn row_exists(row: &NamedRow) -> SqlError {
     SqlError::new(code::UNIQUE, message).about(row)
 }
 
-fn table_exists(name: &str) -> SqlError {
+fn table_exists(name: &Name) -> SqlError {
     let message = format!("relation \"{name}\" already exists");
     SqlError::new(code::DUPLICATE_TABLE, message)
 }
@@ -3943,6 +3980,7 @@ mod grants;
 mod new_tables;
 mod options;
 mod prepare;
+mod schemas;
 mod sequences;
 mod settings;
 mod truncate;

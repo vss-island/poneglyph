@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use super::about::About;
 use super::actor::Actor;
 use super::catalog::encode_row;
 use super::error::{SqlError, code};
@@ -501,19 +502,24 @@ impl Access {
     }
 }
 
-/// Whose default privileges they are, whether they are only for the schema `public`, and what for.
-pub(crate) type DefaultFor = (Role, bool, Kind);
+/// Whose default privileges they are, the oid of the schema that they are only for, and what for.
+pub(crate) type DefaultFor = (Role, Option<i64>, Kind);
 
 /// The rights that belong to no entry of the list of tables. They have one of their own once somebody has changed them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Common {
-    /// Of the schema `public`.
-    pub schema: Access,
+    /// Of the schema `public`. `None` if somebody has dropped it.
+    pub schema: Option<Access>,
+    /// The comment on that.
+    pub schema_comment: Option<String>,
     pub database: Access,
-    /// What `ALTER DEFAULT PRIVILEGES` has said. For all schemas, it is instead of what is built in, and for `public`, it is
+    /// What `ALTER DEFAULT PRIVILEGES` has said. For all schemas, it is instead of what is built in, and for one schema, it is
     /// added.
     pub defaults: BTreeMap<DefaultFor, Acl>,
 }
+
+/// Every database of Postgres has it, and pg_dump looks whether somebody has changed it.
+const COMMENT_ON_PUBLIC: &str = "standard public schema";
 
 impl Default for Common {
     fn default() -> Self {
@@ -523,7 +529,8 @@ impl Default for Common {
         // Everybody may look into it, but not make anything there.
         acl.grant(owner, Role::EVERYBODY, Rights::USAGE, false);
         Self {
-            schema,
+            schema: Some(schema),
+            schema_comment: Some(COMMENT_ON_PUBLIC.into()),
             database: Access::default(),
             defaults: BTreeMap::new(),
         }
@@ -533,7 +540,9 @@ impl Default for Common {
 impl Common {
     /// See [`Access::forget`].
     pub fn forget(&mut self, roles: &BTreeSet<Role>) {
-        self.schema.forget(roles);
+        if let Some(schema) = &mut self.schema {
+            schema.forget(roles);
+        }
         self.database.forget(roles);
         self.defaults.retain(|(role, ..), _| !roles.contains(role));
         self.defaults.values_mut().for_each(|acl| acl.forget(roles));
@@ -546,11 +555,16 @@ impl Common {
 
     pub fn encode(&self) -> Arc<[u8]> {
         let mut values = vec![Value::Int(Self::VERSION)];
-        self.schema.push(&mut values);
+        values.push(Value::Bool(self.schema.is_some()));
+        if let Some(schema) = &self.schema {
+            schema.push(&mut values);
+        }
+        let comment = self.schema_comment.clone();
+        values.push(comment.map_or(Value::Null, Value::Text));
         self.database.push(&mut values);
         values.push(Value::Int(self.defaults.len() as i64));
-        for ((role, in_schema, kind), acl) in &self.defaults {
-            values.extend([Value::Int(role.0), Value::Bool(*in_schema)]);
+        for ((role, schema, kind), acl) in &self.defaults {
+            values.extend([Value::Int(role.0), Value::Int(schema.unwrap_or(0))]);
             values.push(Value::Int(*kind as i64));
             acl.encode(&mut values);
         }
@@ -563,29 +577,48 @@ impl Common {
             return None;
         }
         let mut common = Self {
-            schema: Access::load(input)?,
+            schema: match Value::load(input)? {
+                Value::Bool(true) => Some(Access::load(input)?),
+                Value::Bool(false) => None,
+                _ => return None,
+            },
+            schema_comment: match Value::load(input)? {
+                Value::Text(comment) => Some(comment),
+                Value::Null => None,
+                _ => return None,
+            },
             database: Access::load(input)?,
             defaults: BTreeMap::new(),
         };
         for _ in 0..int(input)? {
             let role = Role(int(input)?);
-            let Value::Bool(in_schema) = Value::load(input)? else {
-                return None;
-            };
+            let schema = Some(int(input)?).filter(|schema| *schema != 0);
             let kind = int(input)?;
             let mut kinds = Kind::ALL.into_iter();
             let kind = kinds.find(|known| *known as i64 == kind)?;
             let acl = Acl::decode(input)?;
-            common.defaults.insert((role, in_schema, kind), acl);
+            common.defaults.insert((role, schema, kind), acl);
         }
         definition.is_empty().then_some(common)
     }
 
-    /// What something new of this role gets.
-    pub fn first(&self, owner: Role, kind: Kind) -> Access {
+    /// What there is to know about the schema `public`, if it is there.
+    pub fn about_schema(&self) -> Option<About> {
+        let mut about = About::of(self.schema.clone()?);
+        about.whole.clone_from(&self.schema_comment);
+        Some(about)
+    }
+
+    pub fn set_schema(&mut self, about: Option<&About>) {
+        self.schema = about.map(|about| about.access.clone());
+        self.schema_comment = about.and_then(|about| about.whole.clone());
+    }
+
+    /// What something new of this role gets in the schema with this oid.
+    pub fn first(&self, owner: Role, schema: i64, kind: Kind) -> Access {
         let mut access = Access::of(owner);
-        let known = |in_schema| self.defaults.get(&(owner, in_schema, kind));
-        let (everywhere, here) = (known(false), known(true));
+        let known = |schema| self.defaults.get(&(owner, schema, kind));
+        let (everywhere, here) = (known(None), known(Some(schema)));
         if everywhere.is_none() && here.is_none() {
             return access;
         }

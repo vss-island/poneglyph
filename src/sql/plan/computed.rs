@@ -106,7 +106,7 @@ impl Computed {
             })
             .unzip();
         Self {
-            name: sequence.name.clone(),
+            name: sequence.name.plain().into(),
             columns,
             source: Source::Function {
                 function: SetFunction::Unnest,

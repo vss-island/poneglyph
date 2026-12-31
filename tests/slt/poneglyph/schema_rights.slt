@@ -1,0 +1,520 @@
+# Who may do what in schemas. Postgres 16 gave the same answers, except that without USAGE, it also refuses to cast to a type and
+# to call nextval, each with "permission denied for schema".
+
+statement ok
+create role r_a
+
+statement ok
+create role r_b
+
+statement ok
+create role r_c in role r_a
+
+statement ok
+create schema sa authorization r_a
+
+statement ok
+create schema authorization r_b
+
+statement ok
+create schema if not exists authorization r_b
+
+query ?
+select nspname, pg_get_userbyid(nspowner), nspacl from pg_namespace where nspname in ('sa', 'r_b', 'public') order by 1
+----
+public pg_database_owner {pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+r_b r_b NULL
+sa r_a NULL
+
+statement ok
+set role r_a
+
+statement ok
+create table sa.t (id int primary key)
+
+statement error (42501)
+create table public.t (id int primary key)
+
+statement error (42501)
+create table r_b.t (id int primary key)
+
+statement error (42501)
+create schema mine
+
+statement ok
+create view sa.v as select * from sa.t
+
+statement ok
+create type sa.e as enum ('x')
+
+statement ok
+create sequence sa.q
+
+statement ok
+reset role
+
+statement ok
+grant select on sa.t to r_b
+
+statement ok
+set role r_b
+
+statement error (42501)
+select * from sa.t
+
+statement error (42501)
+select * from sa.nothing
+
+statement error (42501)
+insert into sa.t values (1)
+
+statement error (42501)
+select nextval('sa.q')
+
+query ?
+select 'x'::sa.e
+----
+x
+
+query ?
+show search_path
+----
+"\"$user\", public"
+
+query ?
+select current_schema()
+----
+r_b
+
+statement ok
+create table own (a int)
+
+query ?
+select 'own'::regclass, 'r_b.own'::regclass
+----
+own own
+
+statement ok
+reset role
+
+statement error (42P01)
+select 'own'::regclass
+
+query ?
+select 'r_b.own'::regclass
+----
+r_b.own
+
+statement ok
+grant usage on schema sa to r_b
+
+statement ok
+set role r_b
+
+query ?
+select * from sa.t
+----
+
+statement error (42501)
+insert into sa.t values (1)
+
+query ?
+select 'x'::sa.e
+----
+x
+
+statement error (42501)
+create table sa.x (a int)
+
+statement error (42501)
+drop schema sa
+
+statement error (42501)
+alter schema sa rename to sb
+
+statement error (42501)
+alter schema sa owner to r_b
+
+statement error (42501)
+drop table sa.t
+
+statement ok
+reset role
+
+statement ok
+grant create on schema sa to r_b with grant option
+
+query ?
+select nspacl from pg_namespace where nspname = 'sa'
+----
+{r_a=UC/r_a,r_b=UC*/r_a}
+
+statement ok
+set role r_b
+
+statement ok
+create table sa.x (a int)
+
+statement ok
+grant create on schema sa to r_c
+
+statement ok
+reset role
+
+query ?
+select has_schema_privilege('r_c', 'sa', 'create'), has_schema_privilege('r_b', 'sa', 'usage'), has_schema_privilege('r_c', 'sa', 'usage')
+----
+t t t
+
+statement error (2BP01)
+revoke create on schema sa from r_b
+
+statement ok
+revoke create on schema sa from r_b cascade
+
+query ?
+select nspacl from pg_namespace where nspname = 'sa'
+----
+{r_a=UC/r_a,r_b=U/r_a}
+
+query ?
+select has_schema_privilege('r_b', 'sa', 'create, usage')
+----
+t
+
+statement error (3F000)
+select has_schema_privilege('r_b', 'nope', 'usage')
+
+statement ok
+grant select on all tables in schema sa to r_c
+
+query ?
+select relname, relacl from pg_class where relnamespace = 'sa'::regnamespace and relkind in ('r', 'v') order by 1
+----
+t {r_a=arwdDxt/r_a,r_b=r/r_a,r_c=r/r_a}
+v {r_a=arwdDxt/r_a,r_c=r/r_a}
+x {r_b=arwdDxt/r_b,r_c=r/r_b}
+
+query ?
+select relname, pg_get_userbyid(relowner) from pg_class where relnamespace = 'sa'::regnamespace and relkind in ('r', 'v', 'S') order by 1
+----
+q r_a
+t r_a
+v r_a
+x r_b
+
+statement ok
+alter default privileges in schema sa grant select on tables to r_b
+
+statement error (0LP01)
+alter default privileges in schema sa grant usage on schemas to r_b
+
+statement error (3F000)
+alter default privileges in schema nope grant select on tables to r_b
+
+statement ok
+create table sa.y (a int)
+
+query ?
+select relacl from pg_class where oid = 'sa.y'::regclass
+----
+{poneglyph=arwdDxt/poneglyph,r_b=r/poneglyph}
+
+statement ok
+create table public.y (a int)
+
+query ?
+select relacl from pg_class where oid = 'public.y'::regclass
+----
+NULL
+
+query ?
+select pg_get_userbyid(defaclrole), defaclnamespace::regnamespace, defaclobjtype, defaclacl from pg_default_acl order by 1, 2, 3
+----
+poneglyph sa r {r_b=r/poneglyph}
+
+statement error (2BP01)
+drop role r_a
+
+statement error (2BP01)
+drop role r_b
+
+statement ok
+alter schema sa owner to r_b
+
+query ?
+select nspname, pg_get_userbyid(nspowner), nspacl from pg_namespace where nspname = 'sa'
+----
+sa r_b {r_b=UC/r_b}
+
+statement error (42704)
+alter schema sa owner to nobody
+
+statement error (3F000)
+alter schema nope owner to r_b
+
+statement error (42939)
+alter schema sa rename to pg_sa
+
+statement error (42P06)
+alter schema sa rename to public
+
+statement error (42P06)
+alter schema sa rename to r_b
+
+statement ok
+alter schema sa rename to "S B"
+
+statement error (42602)
+select 'S B'::regnamespace
+
+query ?
+select '"S B"'::regnamespace
+----
+"\"S B\""
+
+query ?
+select * from "S B".v
+----
+
+query ?
+select '"S B".v'::regclass
+----
+"\"S B\".v"
+
+statement ok
+set search_path = "S B", nope, public
+
+query ?
+show search_path
+----
+"\"S B\", nope, public"
+
+query ?
+select current_schemas(false)
+----
+"{\"S B\",public}"
+
+query ?
+select 'v'::regclass, 'e'::regtype
+----
+v e
+
+query ?
+select table_schema, table_name from information_schema.tables where table_schema not in ('pg_catalog', 'information_schema') order by 1, 2
+----
+"S B" t
+"S B" v
+"S B" x
+"S B" y
+public y
+r_b own
+
+query ?
+select schema_name, schema_owner from information_schema.schemata order by 1
+----
+"S B" r_b
+information_schema poneglyph
+pg_catalog poneglyph
+public pg_database_owner
+r_b r_b
+
+statement ok
+set search_path = nope
+
+statement error (3F000)
+create table z (a int)
+
+query ?
+select current_schema()
+----
+NULL
+
+statement error (42P01)
+select * from v
+
+statement ok
+set search_path = ''
+
+query ?
+select 1::int4, 'a'::text
+----
+1 a
+
+statement error (3F000)
+create type z as enum ('a')
+
+statement error (3F000)
+create view z as select 1
+
+statement error (3F000)
+create sequence z
+
+statement ok
+reset search_path
+
+statement ok
+begin
+
+statement ok
+create schema tx
+
+statement ok
+create table tx.a (id int primary key, b int references tx.a)
+
+statement ok
+insert into tx.a values (1, 1)
+
+statement ok
+alter schema tx rename to ty
+
+query ?
+select * from ty.a
+----
+1 1
+
+statement ok
+savepoint s
+
+statement ok
+drop schema ty cascade
+
+statement ok
+rollback to s
+
+query ?
+select * from ty.a
+----
+1 1
+
+statement ok
+drop schema ty cascade
+
+statement ok
+create schema tx
+
+statement ok
+create table tx.a (id text)
+
+statement ok
+commit
+
+query ?
+select * from tx.a
+----
+
+statement ok
+begin
+
+statement ok
+create schema gone
+
+statement ok
+create table gone.a (id int)
+
+statement ok
+rollback
+
+statement error (42P01)
+select * from gone.a
+
+statement ok
+drop schema tx cascade
+
+statement error (2BP01)
+drop schema public
+
+statement ok
+drop schema public cascade
+
+statement error (3F000)
+create table nowhere_now (a int)
+
+statement ok
+create schema public
+
+statement ok
+create table now_here (a int)
+
+query ?
+select 'now_here'::regclass
+----
+now_here
+
+statement ok
+drop table now_here
+
+query ?
+select nspname, nspacl from pg_namespace where nspname = 'public'
+----
+public NULL
+
+statement ok
+drop schema "S B", r_b cascade
+
+statement ok
+drop role r_c
+
+statement ok
+drop role r_a
+
+statement ok
+drop role r_b
+
+statement ok
+create role r_d
+
+statement ok
+create role r_e
+
+statement ok
+create schema d1 authorization r_d
+
+statement ok
+create schema d2
+
+statement ok
+grant create, usage on schema d1, d2 to r_e
+
+statement ok
+set role r_d
+
+statement ok
+alter default privileges grant usage on schemas to r_e
+
+statement error (0LP01)
+alter default privileges in schema d1 grant usage on schemas to r_e
+
+statement ok
+alter default privileges in schema d1 grant select on tables to r_e
+
+statement ok
+reset role
+
+statement error (3D000)
+grant create on database postgres to r_d
+
+statement ok
+create schema d3 authorization r_d
+
+query ?
+select nspname, nspacl from pg_namespace where nspname like 'd_' order by 1
+----
+d1 {r_d=UC/r_d,r_e=UC/r_d}
+d2 {poneglyph=UC/poneglyph,r_e=UC/poneglyph}
+d3 {r_d=UC/r_d,r_e=U/r_d}
+
+query ?
+select defaclnamespace::regnamespace, defaclobjtype, defaclacl from pg_default_acl order by 1, 2, 3
+----
+- n {r_d=UC/r_d,r_e=U/r_d}
+d1 r {r_e=r/r_d}
+
+statement ok
+drop schema d1, d2, d3
+
+statement error (2BP01)
+drop role r_e
+
+statement error (2BP01)
+drop role r_d

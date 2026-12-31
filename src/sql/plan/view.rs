@@ -12,15 +12,16 @@ use sqlparser::ast::{self, Statement as Sql};
 use super::computed::Computed;
 use super::create_table::check_name;
 use super::parse::{parse, size_of};
+use super::schema::with_schemas_of_types;
 use super::with::Tables;
 use super::with_changes::has_changes;
-use super::{Derived, Plan, plan_subquery, unsupported_clause};
-use crate::sql::bind::{name_of, split_name};
+use super::{Derived, Plan, new_name, plan_subquery, unsupported_clause};
+use crate::sql::bind::name_of;
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::needs::{self, Need};
 use crate::sql::rights::Rights;
-use crate::sql::system::SchemaTable;
 use crate::sql::view::{self, Forbidden, NewView, ParsedView, Read, View};
 
 /// How many queries all views in a statement can have together. A view can read another one several times, and that one
@@ -32,7 +33,7 @@ const MAX_DEPTH: usize = 1_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ViewPlan {
-    pub name: String,
+    pub name: Name,
     /// The names of the first columns, if they get others.
     columns: Vec<String>,
     query: Box<ast::Query>,
@@ -66,7 +67,11 @@ pub(in crate::sql) fn parse_view(sql: &str) -> Result<ParsedView, SqlError> {
     }
 }
 
-pub(super) fn plan_create_view(sql: &Sql, create: &ast::CreateView) -> Result<Plan, SqlError> {
+pub(super) fn plan_create_view(
+    sql: &Sql,
+    create: &ast::CreateView,
+    catalog: &Catalog,
+) -> Result<Plan, SqlError> {
     let Ok(Some(Sql::CreateView(mut blank))) =
         parse("CREATE VIEW v AS SELECT 1").map(|mut s| s.pop())
     else {
@@ -86,13 +91,7 @@ pub(super) fn plan_create_view(sql: &Sql, create: &ast::CreateView) -> Result<Pl
     if blank != *create || create.columns.iter().any(has_options) {
         return Err(unsupported_clause(sql));
     }
-    let name = match split_name(&create.name)? {
-        (Some(schema), _) if schema != "public" => {
-            return Err(SqlError::unsupported("a schema other than public"));
-        }
-        (_, name) => name,
-    };
-    check_name(&name)?;
+    let name = new_name(&create.name, catalog)?;
     let columns: Vec<_> = create.columns.iter().map(|c| name_of(&c.name)).collect();
     columns.iter().try_for_each(|name| check_name(name))?;
     Ok(Plan::CreateView(ViewPlan {
@@ -110,8 +109,9 @@ impl ViewPlan {
             let message = "views must not contain data-modifying statements in WITH";
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }
-        let sql = self.query.to_string();
-        let is_same = |sql: &str| matches!(parse_view(sql), Ok(view) if view.query == *self.query);
+        let query = with_schemas_of_types(&*self.query, &catalog.types);
+        let sql = query.to_string();
+        let is_same = |sql: &str| matches!(parse_view(sql), Ok(view) if view.query == query);
         if !is_same(&sql) {
             // What is stored must mean the same.
             return Err(SqlError::unsupported("a view with this query"));
@@ -186,6 +186,11 @@ impl ViewPlan {
 }
 
 impl Tables<'_> {
+    /// Whether the query is that of a view, which can be older than the names of the tables.
+    pub(super) fn is_in_view(&self) -> bool {
+        self.views.within.is_some()
+    }
+
     /// A table or view of the database.
     pub(super) fn find_lasting(
         &self,
@@ -193,34 +198,39 @@ impl Tables<'_> {
         name: &str,
     ) -> Result<Relation, SqlError> {
         let known = match &self.views.within {
-            Some(view) => match view.new.read(name) {
+            Some(view) => match view.new.read(schema, name) {
                 Some(read) => Some(read),
-                None => return Err(SqlError::no_table(name)),
+                None => return Err(SqlError::no_table(&self.catalog.resolve(schema, name))),
             },
             None => None,
         };
-        let current = known.map_or(name, |read| &read.table);
         // It can have got the name of a system table later.
-        let schema = known.map_or(schema, |_| Some("public"));
-        let mut found = match self.catalog.view(schema, current) {
-            Some(view) => Relation::Query(Arc::new(self.expand(view)?)),
-            None => match self.catalog.sequence_named(current) {
-                Some(sequence)
-                    if SchemaTable::find(schema, current).is_none()
-                        && schema.is_none_or(|schema| schema == "public") =>
-                {
+        let system = match known {
+            Some(_) => None,
+            None => self.catalog.system_table(schema, name),
+        };
+        let current = match known {
+            Some(read) => read.table.clone(),
+            None => self.catalog.resolve(schema, name),
+        };
+        let mut found = match (self.catalog.view(&current), known) {
+            _ if system.is_some() => self.catalog.find(schema, name)?,
+            (Some(view), _) => Relation::Query(Arc::new(self.expand(view)?)),
+            (None, known) => match self.catalog.sequence_named(&current) {
+                Some(sequence) => {
                     if self.views.seen.is_some() {
                         return Err(SqlError::unsupported("a view of a sequence"));
                     }
                     Relation::Computed(Arc::new(Computed::of_sequence(sequence)))
                 }
-                _ => self.catalog.find(schema, current)?,
+                None if known.is_some() => Relation::Table(self.catalog.table_named(&current)?),
+                None => self.catalog.find(schema, name)?,
             },
         };
         if !matches!(found, Relation::Schema(_)) {
             needs::note(Need {
                 by: self.views.within.as_ref().map(|view| view.name.clone()),
-                ..Need::of(current, Rights::SELECT)
+                ..Need::of(&current, Rights::SELECT)
             });
         }
         if let Some(seen) = &self.views.seen {
@@ -228,10 +238,11 @@ impl Tables<'_> {
                 return Err(SqlError::unsupported("a view of a system table"));
             }
             let mut seen = seen.borrow_mut();
-            if !seen.iter().any(|read| read.name == name) {
+            let written = Read::written(schema, name);
+            if !seen.iter().any(|read| read.name == written) {
                 seen.push(Read {
-                    name: name.into(),
-                    table: current.into(),
+                    name: written,
+                    table: current,
                     columns: found.columns().iter().map(|c| c.name.clone()).collect(),
                 });
             }
@@ -257,6 +268,7 @@ impl Tables<'_> {
         }
         self.views.selects.set(selects);
         let mut tables = Tables::new(self.catalog);
+        tables.types = self.catalog.types_in_views();
         tables.views = Views {
             selects: self.views.selects.clone(),
             depth,
@@ -271,9 +283,9 @@ impl Tables<'_> {
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }
         let names = view.new.columns.iter().map(|c| c.name.clone());
-        let derived = Derived::new(view.name.clone(), select, names.collect())?;
+        let derived = Derived::new(view.name.plain().into(), select, names.collect())?;
         Ok(Derived {
-            is_view: true,
+            view: Some(view.name.clone()),
             ..derived
         })
     }
@@ -287,5 +299,6 @@ pub(in crate::sql) fn check_view(
 ) -> Result<(), SqlError> {
     let mut tables = Tables::new(catalog);
     tables.views.forbidden = forbidden;
-    tables.find_lasting(Some("public"), &view.name).map(|_| ())
+    let (schema, name) = (view.name.schema(), view.name.plain());
+    tables.find_lasting(Some(schema), name).map(|_| ())
 }

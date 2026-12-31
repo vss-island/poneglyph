@@ -4,6 +4,7 @@ use super::{KnownTable, Open, Source, table_exists};
 use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Pending, Table};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::plan::{ViewPlan, check_view};
 use crate::sql::rights::Kind;
 use crate::sql::view::{Forbidden, View, view_needed};
@@ -17,7 +18,7 @@ impl Open {
             if !plan.or_replace {
                 return Err(table_exists(name));
             }
-            let Some(old) = catalog.view(Some("public"), name) else {
+            let Some(old) = catalog.view(name) else {
                 let message = format!("\"{name}\" is not a view");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             };
@@ -29,7 +30,7 @@ impl Open {
             if new == old.new {
                 return Ok(false);
             }
-            let new = (name.as_str().into(), new.encode()?);
+            let new = (name.into(), new.encode()?);
             let pending = Pending {
                 redefined: [(old.number, new)].into(),
                 ..Pending::default()
@@ -38,9 +39,9 @@ impl Open {
             self.check_new_view(db, name)?;
             return Ok(is_changed);
         }
-        self.check_may_make(&catalog)?;
+        self.check_may_make(&catalog, name.schema())?;
         let mut new = plan.resolve(&catalog)?;
-        new.about = self.first_about(&catalog, Kind::Table);
+        new.about = self.first_about(&catalog, name.schema(), Kind::Table);
         let definition = new.encode()?;
         let mut needs = Vec::new();
         for read in &new.reads {
@@ -53,9 +54,9 @@ impl Open {
     }
 
     /// Fails if a view that was just made can't be read. It can have too many others within it.
-    fn check_new_view(&self, db: &Database, name: &str) -> Result<(), SqlError> {
+    fn check_new_view(&self, db: &Database, name: &Name) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
-        let view = catalog.view(Some("public"), name);
+        let view = catalog.view(name);
         let view = view.ok_or_else(|| {
             let message = format!("the name \"{name}\" is taken by a table of the system");
             SqlError::new(code::RESERVED_NAME, message)
@@ -64,7 +65,7 @@ impl Open {
     }
 
     /// What the commit has to find as it is now, unless the transaction makes it.
-    fn needed_by_view(&mut self, catalog: &Catalog, name: &str) -> Option<KnownTable> {
+    fn needed_by_view(&mut self, catalog: &Catalog, name: &Name) -> Option<KnownTable> {
         let known = known(catalog, name)?;
         if let Some(place) = catalog.place_among_new(known.0) {
             // See [`Self::table`].
@@ -79,13 +80,9 @@ impl Open {
 }
 
 /// The number and the version of a table or view.
-pub(super) fn known(catalog: &Catalog, name: &str) -> Option<KnownTable> {
+pub(super) fn known(catalog: &Catalog, name: &Name) -> Option<KnownTable> {
     let table = catalog.table(name).map(|t| (t.number, t.version));
-    let view = || {
-        catalog
-            .view(Some("public"), name)
-            .map(|v| (v.number, v.version))
-    };
+    let view = || catalog.view(name).map(|v| (v.number, v.version));
     table.or_else(view)
 }
 
@@ -101,7 +98,7 @@ pub(super) fn renew_tables_of_views(before: &Catalog, change: &mut Pending) {
         .filter(|view| is_changed(view.number) && is_lasting(view.number));
     let tables = views.flat_map(|view| before.tables_of_view(view));
     let tables = tables.filter(|t| !t.is_new && !is_changed(t.number));
-    let new = tables.map(|t| (t.number, (t.name.as_str().into(), t.encode())));
+    let new = tables.map(|t| (t.number, ((&t.name).into(), t.encode())));
     let new: Vec<_> = new.collect();
     change.redefined.extend(new);
 }
@@ -146,7 +143,7 @@ pub(super) fn check_views(
             if !converted.is_empty() && check_view(view, after, Some(&forbidden)).is_err() {
                 let message = "cannot alter type of a column used by a view or rule";
                 return Err(SqlError::new(code::UNSUPPORTED, message)
-                    .hint(format!("The view {} depends on it.", view.name)));
+                    .hint(format!("The view {} depends on it.", view.name.full())));
             }
             if let Err(e) = result {
                 let message = format!("the view {} doesn't fit the change: {e}", view.name);
@@ -173,19 +170,19 @@ fn different_columns(old: &Table, new: &Table) -> (Vec<String>, Vec<usize>) {
 /// Fails if a view that is not dropped itself reads one of these. With `cascade`, returns the numbers of all such views.
 pub(super) fn views_to_drop<'a>(
     catalog: &'a Catalog,
-    names: &[&str],
+    names: &[&Name],
     is_view: bool,
     cascade: bool,
 ) -> Result<Vec<&'a View>, SqlError> {
     let views = catalog.views_of(names).into_iter();
-    let views = views.filter(|view| !names.contains(&view.name.as_str()));
+    let views = views.filter(|view| !names.contains(&&view.name));
     let views: Vec<_> = views.map(|view| &**view).collect();
     match views.first() {
         Some(view) if !cascade => {
             let read = names.iter().find(|name| view.new.reads(name));
             let what = if is_view { "view" } else { "table" };
             Err(view_needed(
-                &format!("{what} {}", read.unwrap_or(&names[0])),
+                &format!("{what} {}", read.unwrap_or(&names[0]).full()),
                 view,
             ))
         }

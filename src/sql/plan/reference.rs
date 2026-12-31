@@ -5,8 +5,9 @@ use sqlparser::ast::{self, ReferentialAction};
 use super::check::constraint_name;
 use super::create_table::{NamedKey, check_name, unsupported_constraint};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::{Action, Deferral, Reference, Table};
+use crate::sql::catalog::{Action, Catalog, Deferral, Reference, Table};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::value::Type;
 
 /// A foreign key of a new table. Whether it fits the other table is only known when the statement runs,
@@ -17,7 +18,7 @@ pub(crate) struct NewReference {
     /// The columns of the new table.
     columns: Vec<usize>,
     /// The name of the other table.
-    pub table: String,
+    pub table: Name,
     /// The columns there. If there are none, they are those of the primary key.
     referred: Vec<String>,
     deferral: Deferral,
@@ -65,6 +66,7 @@ pub(super) fn plan_references(
     table: &Table,
     others: &[String],
     constraints: &[NamedKey<'_>],
+    catalog: &Catalog,
 ) -> Result<Vec<NewReference>, SqlError> {
     let mut references: Vec<NewReference> = Vec::new();
     for (name, columns, constraint) in constraints {
@@ -77,7 +79,7 @@ pub(super) fn plan_references(
             );
         let (schema, other) = split_name(&constraint.foreign_table)?;
         let deferral = deferral(constraint.characteristics)?
-            .filter(|_| is_simple && schema.is_none_or(|s| s == "public"))
+            .filter(|_| is_simple)
             .ok_or_else(|| unsupported_constraint(*constraint))?;
         let indexes = columns.iter().map(|column| {
             let column = name_of(column);
@@ -89,6 +91,7 @@ pub(super) fn plan_references(
             })
         });
         let columns = indexes.collect::<Result<Vec<_>, _>>()?;
+        let other = catalog.resolve_beside(schema.as_deref(), &other, &table.name);
         let is_taken = |name: &str| {
             table.checks.iter().any(|check| check.name == name)
                 || table.references.iter().any(|r| r.name == name)
@@ -110,7 +113,7 @@ pub(super) fn plan_references(
             }
             None => {
                 let names: Vec<_> = columns.iter().map(|i| &*table.columns[*i].name).collect();
-                constraint_name(&table.name, Some(&names.join("_")), "fkey", is_taken)
+                constraint_name(table.name.plain(), Some(&names.join("_")), "fkey", is_taken)
             }
         };
         references.push(NewReference {
@@ -128,7 +131,7 @@ pub(super) fn plan_references(
 
 impl NewReference {
     /// The table that it refers to, with the columns there that it names.
-    pub fn referred(&self) -> (&str, &[String]) {
+    pub fn referred(&self) -> (&Name, &[String]) {
         (&self.table, &self.referred)
     }
 

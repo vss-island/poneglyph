@@ -1,5 +1,6 @@
 //! `SET`, `SET LOCAL` and `RESET`. Like in Postgres, a rollback undoes them.
 
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use tokio::task::block_in_place;
@@ -8,14 +9,24 @@ use super::{Open, Outcome, Session, can_try_again};
 use crate::numbers::Time;
 use crate::old_rows::Pin;
 use crate::sql::actor::Actor;
-use crate::sql::catalog::Catalog;
+use crate::sql::catalog::{Catalog, Edition};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{FIRST_ISOLATION, ISOLATION, Modes, Plan, SetChange};
 use crate::sql::read_error;
 use crate::sql::rights::Role;
-use crate::sql::settings::{Settings, checked, late_isolation};
-use crate::sql::user::Via;
+use crate::sql::schema::SearchPath;
+use crate::sql::settings::{Settings, checked, late_isolation, schemas_in};
+use crate::sql::user::{Users, Via};
 use crate::sql::value::Value;
+
+/// A search path, and what it was worked out from.
+pub(super) struct KnownPath {
+    /// For which tables and rights.
+    changes: (Edition, u64),
+    role: Role,
+    setting: Option<String>,
+    path: SearchPath,
+}
 
 /// The settings of a transaction that has changed some.
 #[derive(Clone, Debug)]
@@ -110,6 +121,81 @@ impl Session {
             }
         };
         self.change_settings(change, is_local)
+    }
+
+    /// The role that the statements run for now, and its name.
+    fn acting_role(&self, users: &Users) -> (Role, Arc<str>) {
+        // A role stays the same one if it gets another name, and somebody else can have its old name then.
+        match self.settings().chosen_role() {
+            Some((name, role)) => (role, users.known_name(role).unwrap_or(name).into()),
+            None => {
+                let role = self.numbers.user_role(users);
+                let known = users.known_name(role).map(Into::into);
+                (role, known.unwrap_or_else(|| self.numbers.user()))
+            }
+        }
+    }
+
+    /// Whom a statement would run for that starts now.
+    pub(super) fn next_actor(&self, catalog: &Catalog) -> Actor {
+        let (role, name) = self.acting_role(&catalog.users);
+        Actor::of(&catalog.users, role, name.to_string())
+    }
+
+    /// Where names without a schema are looked up now.
+    fn search_path(&self, catalog: &Catalog) -> SearchPath {
+        let setting = self.settings().get_set("search_path");
+        let role = match self.settings().chosen_role() {
+            Some((_, role)) => role,
+            None => self.numbers.user_role(&catalog.users),
+        };
+        if setting.is_none() && catalog.schemas.is_empty() && role == Role::FIRST {
+            return SearchPath::default();
+        }
+        let changes = (catalog.edition, catalog.rights_as_of);
+        let mut known = self.path.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = &*known
+            && known.changes == changes
+            && known.role == role
+            && known.setting.as_deref() == setting
+        {
+            return known.path.clone();
+        }
+        let (role, name) = self.acting_role(&catalog.users);
+        let setting = setting.map(str::to_string);
+        let shown = setting.as_deref().unwrap_or("\"$user\", public");
+        let schemas = schemas_in(shown).unwrap_or_default();
+        let schemas = schemas.iter().map(|schema| match schema.as_str() {
+            "$user" => &*name,
+            schema => schema,
+        });
+        let actor = Actor::of(&catalog.users, role, name.to_string());
+        let path = catalog.usable(schemas, &actor);
+        *known = Some(KnownPath {
+            changes,
+            role,
+            setting,
+            path: path.clone(),
+        });
+        path
+    }
+
+    /// All tables as the transaction sees them, for names that a statement looks up now.
+    pub(super) fn catalog(&self) -> Arc<Catalog> {
+        let catalog = match &self.transaction {
+            Some(open) => open.own.catalog(&self.db),
+            None => self.db.catalog(),
+        };
+        let path = self.search_path(&catalog);
+        if catalog.path == path {
+            // The rest of the statement gets it from there, whatever other settings there were before.
+            if self.numbers.path() != path {
+                self.numbers.set_path(path);
+            }
+            return catalog;
+        }
+        self.numbers.set_path(path.clone());
+        catalog.for_path(&path)
     }
 
     /// Works out whom the statements run for now.

@@ -295,10 +295,16 @@ Version 27 is what 13 is, for users with options or groups. After the text for t
 the number of its role, that of the role that has added the user, and whether the user can add others, has its rights without `SET ROLE`, and can use `SET ROLE`. A user of
 version 13 is a superuser.
 
-Version 28 is for the rights that belong to no table. Its name is a zero byte and `rights`. After the 28 it has the owner and rights of the schema
-`public` and those of the database, both as in version 26, and then the number of default rights, and for each the role that makes something, whether they are
-only for the schema `public`, the kind (0 for tables, 1 for sequences, 5 for types), and a list of rights.
-Older versions of Poneglyph can't open a database with any of these three.
+Version 28 is for the rights that belong to no table. Its name is a zero byte and `rights`. After the 28 it says whether there is the schema `public`, and if so, its
+owner and rights as in version 26. Then come the comment on that schema or null, the owner and rights of the database, the number of default rights, and for each the role that
+makes something, the number of the schema that they are for or 0 for all, the kind (0 for tables, 1 for sequences, 2 for schemas, 5 for types), and a list of rights.
+
+Version 29 is for a schema other than `public`. Its name is a zero byte, `schema`, a space and the name of the schema. After the 29 there is nothing more. As for tables, the
+comment, owner and rights come before it. The number of a schema is 16,384 more than twice the number of its entry in the list of tables, and that of `public` is 2,200.
+
+Whatever is in such a schema has the name of the schema, a zero byte and its own name as its name in the list, and wherever definitions refer to it. Stored SQL, such as
+that of views and `CHECK`, names the schema of each type that isn't in `public`.
+Older versions of Poneglyph can't open a database with any of these four.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

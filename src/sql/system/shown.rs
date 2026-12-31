@@ -9,7 +9,8 @@ use sqlparser::ast::{
 };
 
 use super::{SchemaTable, System};
-use crate::sql::bind::{name_of, split_name};
+use crate::sql::bind::{ANY_SCHEMA, name_of, split_name};
+use crate::sql::name::Name;
 use crate::sql::plan::{blank_query, parse_expression};
 use crate::sql::view::{Read, View};
 
@@ -22,8 +23,19 @@ struct Shown<'a> {
     hidden: Vec<Vec<String>>,
     /// The `WITH` of these queries, which are changed already.
     with: Vec<Option<ast::With>>,
-    /// What each query around calls what it reads, and whether that is a table with the schema `public`.
-    scopes: Vec<Vec<(String, bool)>>,
+    /// What each query around reads.
+    scopes: Vec<Vec<Source>>,
+}
+
+/// Something that a query reads.
+#[derive(Clone)]
+struct Source {
+    /// What the query calls it.
+    name: String,
+    /// The schema that can be in front of that, see [`NamedTable::schema`](crate::sql::bind::NamedTable).
+    schema: Option<String>,
+    /// What it is called now. It has no schema any more, so tables with the same name in different schemas get numbers.
+    shown: String,
 }
 
 impl System {
@@ -42,7 +54,9 @@ impl System {
     /// An expression of a table.
     pub(super) fn expression(&self, sql: &str) -> String {
         // Only the names of types can need something.
-        if !self.with_schemas || self.types.all().next().is_none() {
+        let all = self.types.all();
+        let mut titles = all.map(|made| (self.shown_type(made.ty), &made.ty.definition().name));
+        if titles.all(|(shown, name)| shown == super::quoted(name.plain())) {
             return sql.into();
         }
         let Ok(mut expr) = parse_expression(sql) else {
@@ -64,22 +78,16 @@ impl<'a> Shown<'a> {
         }
     }
 
-    fn scope(&self, select: &ast::Select) -> Vec<(String, bool)> {
+    fn scope(&self, select: &ast::Select) -> Vec<Source> {
         let named = tables_of(&select.from).into_iter().filter_map(|table| {
             let (alias, own) = match table {
                 TableFactor::Table {
                     name, alias, args, ..
                 } => {
                     let (schema, own) = split_name(name).ok()?;
-                    let is_ours = match schema {
-                        Some(schema) => schema == "public",
-                        None => {
-                            args.is_none()
-                                && !self.is_hidden(&own)
-                                && self.view.is_some_and(|view| view.new.read(&own).is_some())
-                        }
-                    };
-                    (alias, Some((own, is_ours)))
+                    let is_table = schema.is_some() || (args.is_none() && !self.is_hidden(&own));
+                    let schema = schema.unwrap_or_else(|| ANY_SCHEMA.into());
+                    (alias, Some((own, is_table.then_some(schema))))
                 }
                 TableFactor::Derived { alias, .. }
                 | TableFactor::TableFunction { alias, .. }
@@ -88,33 +96,91 @@ impl<'a> Shown<'a> {
                 | TableFactor::NestedJoin { alias, .. } => (alias, None),
                 _ => return None,
             };
-            let is_ours = own.as_ref().is_some_and(|(_, is_ours)| *is_ours);
             match alias {
-                Some(alias) => Some((name_of(&alias.name), is_ours)),
+                Some(alias) => Some((name_of(&alias.name), None)),
                 None => own,
             }
         });
-        named.collect()
+        let mut sources: Vec<Source> = Vec::new();
+        for (name, schema) in named {
+            let shown = name.clone();
+            sources.push(Source {
+                name,
+                schema,
+                shown,
+            });
+        }
+        // A query and its SELECT read the same, and then the same names have the same numbers.
+        let is_same = |scope: &&Vec<Source>| {
+            let names = scope.iter().map(|source| (&source.name, &source.schema));
+            names.eq(sources.iter().map(|source| (&source.name, &source.schema)))
+        };
+        if let Some(scope) = self.scopes.iter().rev().find(is_same) {
+            return scope.clone();
+        }
+        for index in 0..sources.len() {
+            let name = sources[index].name.clone();
+            let around = self.scopes.iter().flatten();
+            // One of a query around would be hidden.
+            let mut hidden = around
+                .clone()
+                .filter(|source| source.schema.is_some() && source.schema != sources[index].schema);
+            let is_table = sources[index].schema.is_some();
+            let is_same = |source: &Source| source.name == name;
+            if !sources[..index].iter().any(is_same) && !(is_table && hidden.any(is_same)) {
+                continue;
+            }
+            let is_used = |new: &String| {
+                let mut all = around.clone().chain(&sources);
+                all.any(|source| source.name == *new || source.shown == *new)
+            };
+            let mut new = (1..).map(|number| format!("{name}_{number}"));
+            let new = new.find(|new| !is_used(new));
+            sources[index].shown = new.unwrap_or(name);
+        }
+        sources
     }
 
-    /// Whether `public.t.a` means the same as `t.a`. A table that gets an alias has no schema any more, so it is shown like
-    /// that. But a query in between can call something else `t`.
-    fn is_same_without_schema(&self, schema: &Ident, table: &Ident) -> bool {
+    /// What `s.t` is called now in `s.t.a`.
+    fn source(&self, schema: &str, table: &str) -> Option<&Source> {
+        self.scopes.iter().rev().find_map(|scope| {
+            let with = |schema: &str| {
+                let mut named = scope.iter().filter(|source| source.name == table);
+                named.find(|source| source.schema.as_deref() == Some(schema))
+            };
+            with(schema).or_else(|| with(ANY_SCHEMA))
+        })
+    }
+
+    /// The names in `s.t.a` without the schema, because a table that gets an alias has none any more. A query in between can
+    /// call something else `t`. Then it stays.
+    fn without_schema(&self, schema: &Ident, table: &Ident) -> Option<Ident> {
+        let (schema, table) = (name_of(schema), name_of(table));
+        let source = self.source(&schema, &table)?;
+        let mut names = self.scopes.iter().rev().flatten();
+        let nearest = names.find(|other| other.shown == source.shown)?;
+        (std::ptr::eq(nearest, source)).then(|| quoted(&source.shown))
+    }
+
+    /// What `t` is called now in `t.a`, if that is something else.
+    fn renamed(&self, table: &Ident) -> Option<Ident> {
         let table = name_of(table);
-        let mut found = self.scopes.iter().rev().flatten();
-        name_of(schema) == "public"
-            && found
-                .find(|(name, _)| *name == table)
-                .is_none_or(|(_, is_ours)| *is_ours)
+        let mut names = self.scopes.iter().rev().flatten();
+        let source = names.find(|source| source.name == table)?;
+        (source.shown != table).then(|| quoted(&source.shown))
     }
 
-    /// Takes the schema away from `public.t` in `public.t.*`.
+    /// The same for `s.t` in `s.t.*`, and for `t` in `t.*`.
     fn shorten(&self, name: &mut ObjectName) {
-        if let [schema, table] = &name.0[..]
-            && let (Some(schema), Some(own)) = (schema.as_ident(), table.as_ident())
-            && self.is_same_without_schema(schema, own)
+        if let [table] = &name.0[..]
+            && let Some(own) = table.as_ident().and_then(|table| self.renamed(table))
         {
-            *name = ObjectName(vec![table.clone()]);
+            *name = ObjectName(vec![ast::ObjectNamePart::Identifier(own)]);
+        } else if let [schema, table] = &name.0[..]
+            && let (Some(schema), Some(own)) = (schema.as_ident(), table.as_ident())
+            && let Some(own) = self.without_schema(schema, own)
+        {
+            *name = ObjectName(vec![ast::ObjectNamePart::Identifier(own)]);
         }
     }
 
@@ -130,11 +196,12 @@ impl<'a> Shown<'a> {
                 | ast::ArrayElemTypeDef::AngleBracket(element),
             ) => self.show_type(element),
             DataType::Custom(name, _)
-                if self.system.with_schemas
-                    && let Ok((None, own)) = split_name(name)
-                    && self.system.types.get(&own).is_some() =>
+                if let Ok((schema, own)) = split_name(name)
+                    && let Some(made) = self.system.stored_type(schema.as_deref(), &own) =>
             {
-                *name = in_public(&own);
+                let own = &made.definition().name;
+                let is_visible = self.system.shown_type(made) == super::quoted(own.plain());
+                *name = written(own, !is_visible);
             }
             _ => {}
         }
@@ -149,8 +216,10 @@ fn quoted(name: &str) -> Ident {
     }
 }
 
-fn in_public(name: &str) -> ObjectName {
-    vec![Ident::new("public"), quoted(name)].into()
+fn written(name: &Name, with_schema: bool) -> ObjectName {
+    let schema = with_schema.then(|| quoted(name.schema()));
+    let parts = schema.into_iter().chain([quoted(name.plain())]);
+    parts.collect::<Vec<_>>().into()
 }
 
 fn alias(name: &str) -> ast::TableAlias {
@@ -271,7 +340,7 @@ impl VisitorMut for Shown<'_> {
         if args.is_some() || (schema.is_none() && self.is_hidden(&own)) {
             return ControlFlow::Continue(());
         }
-        let Some(read) = view.new.read(&own) else {
+        let Some(read) = view.new.read(schema.as_deref(), &own) else {
             return ControlFlow::Continue(());
         };
         let table = self.system.relation(&read.table);
@@ -293,19 +362,21 @@ impl VisitorMut for Shown<'_> {
         else {
             return ControlFlow::Continue(());
         };
+        let mut sources = self.scopes.last().into_iter().flatten();
+        let written_schema = schema.as_deref().unwrap_or(ANY_SCHEMA);
+        let source = sources
+            .find(|source| source.name == own && source.schema.as_deref() == Some(written_schema));
+        let shown = source.map_or_else(|| own.clone(), |source| source.shown.clone());
         // The new name can be one in `WITH`, or that of a system table.
-        let is_other =
-            self.is_hidden(&read.table) || SchemaTable::find(None, &read.table).is_some();
-        if schema.is_some() || self.system.with_schemas || is_other {
-            *name = in_public(&read.table);
-        } else {
-            *name = vec![quoted(&read.table)].into();
-        }
-        if read.table != own && given.is_none() {
-            *given = Some(alias(&own));
+        let plain = read.table.plain();
+        let is_other = self.is_hidden(plain) || SchemaTable::find(None, plain).is_some();
+        let is_visible = self.system.shown(&read.table) == super::quoted(plain);
+        *name = written(&read.table, schema.is_some() || is_other || !is_visible);
+        if plain != shown && given.is_none() {
+            *given = Some(alias(&shown));
         }
         if !is_same {
-            let outer = given.take().unwrap_or_else(|| alias(&own));
+            let outer = given.take().unwrap_or_else(|| alias(&shown));
             if let Some(mut derived) = with_old_names(factor.clone(), read, &there) {
                 if let TableFactor::Derived { alias, .. } = &mut derived {
                     *alias = Some(outer);
@@ -322,9 +393,16 @@ impl VisitorMut for Shown<'_> {
             Expr::CompoundIdentifier(parts)
                 if parts.len() > 2
                     && self.view.is_some()
-                    && self.is_same_without_schema(&parts[0], &parts[1]) =>
+                    && let Some(table) = self.without_schema(&parts[0], &parts[1]) =>
             {
-                parts.remove(0);
+                parts.splice(..2, [table]);
+            }
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 2
+                    && self.view.is_some()
+                    && let Some(table) = self.renamed(&parts[0]) =>
+            {
+                parts[0] = table;
             }
             Expr::QualifiedWildcard(name, _) if self.view.is_some() => self.shorten(name),
             Expr::TypedString(typed) => self.show_type(&mut typed.data_type),

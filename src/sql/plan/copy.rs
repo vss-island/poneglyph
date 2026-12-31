@@ -149,7 +149,8 @@ impl Named {
         direction: &str,
     ) -> Result<Self, SqlError> {
         let (schema, table_name) = split_name(name)?;
-        if catalog.view(schema.as_deref(), &table_name).is_some() {
+        let resolved = catalog.resolve(schema.as_deref(), &table_name);
+        if catalog.view(&resolved).is_some() {
             let message = format!("cannot copy {direction} view \"{table_name}\"");
             let error = SqlError::new(code::WRONG_OBJECT, message);
             return Err(match direction {

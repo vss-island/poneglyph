@@ -5,17 +5,19 @@ use sqlparser::ast::{
     UserDefinedTypeRepresentation,
 };
 
-use super::Plan;
 use super::create_table::check_name;
-use crate::sql::bind::{name_of, split_name};
+use super::{Plan, new_name, type_named};
+use crate::sql::bind::name_of;
+use crate::sql::catalog::Catalog;
 use crate::sql::enums::Place;
 use crate::sql::error::SqlError;
+use crate::sql::name::Name;
 
 #[derive(Clone, Debug)]
 pub(crate) enum TypePlan {
-    Create { name: String, labels: Vec<String> },
-    Alter { name: String, change: TypeChange },
-    Drop { names: Vec<String>, if_exists: bool },
+    Create { name: Name, labels: Vec<String> },
+    Alter { name: Name, change: TypeChange },
+    Drop { names: Vec<Name>, if_exists: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,7 @@ pub(super) fn plan_create_type(
     sql: &Sql,
     name: &ObjectName,
     representation: Option<&UserDefinedTypeRepresentation>,
+    catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let Some(UserDefinedTypeRepresentation::Enum { labels }) = representation else {
         let what = sql.to_string();
@@ -67,15 +70,14 @@ pub(super) fn plan_create_type(
             .trim_end();
         return Err(SqlError::unsupported(what).hint("CREATE TYPE makes only enums."));
     };
-    let name = public_name(name)?;
-    check_name(&name)?;
+    let name = new_name(name, catalog)?;
     Ok(Plan::Type(TypePlan::Create {
         name,
         labels: labels.iter().map(text_of).collect(),
     }))
 }
 
-pub(super) fn plan_alter_type(alter: &ast::AlterType) -> Result<Plan, SqlError> {
+pub(super) fn plan_alter_type(alter: &ast::AlterType, catalog: &Catalog) -> Result<Plan, SqlError> {
     let change = match &alter.operation {
         AlterTypeOperation::Rename(rename) => {
             let name = name_of(&rename.new_name);
@@ -96,13 +98,17 @@ pub(super) fn plan_alter_type(alter: &ast::AlterType) -> Result<Plan, SqlError> 
         },
     };
     Ok(Plan::Type(TypePlan::Alter {
-        name: public_name(&alter.name)?,
+        name: type_named(&alter.name, catalog)?,
         change,
     }))
 }
 
-pub(super) fn plan_drop_types(names: &[ObjectName], if_exists: bool) -> Result<Plan, SqlError> {
-    let names = names.iter().map(public_name);
+pub(super) fn plan_drop_types(
+    names: &[ObjectName],
+    if_exists: bool,
+    catalog: &Catalog,
+) -> Result<Plan, SqlError> {
+    let names = names.iter().map(|name| type_named(name, catalog));
     Ok(Plan::Type(TypePlan::Drop {
         names: names.collect::<Result<_, _>>()?,
         if_exists,
@@ -112,13 +118,4 @@ pub(super) fn plan_drop_types(names: &[ObjectName], if_exists: bool) -> Result<P
 /// What is in the quotes, as it is.
 fn text_of(label: &Ident) -> String {
     label.value.clone()
-}
-
-fn public_name(name: &ObjectName) -> Result<String, SqlError> {
-    match split_name(name)? {
-        (Some(schema), _) if schema != "public" => {
-            Err(SqlError::unsupported("a schema other than public"))
-        }
-        (_, name) => Ok(name),
-    }
 }

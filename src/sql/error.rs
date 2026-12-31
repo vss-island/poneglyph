@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::catalog::Table;
+use super::name::{Name, PUBLIC};
 use crate::numbers::TableNumber;
 use crate::storage::StorageError;
 
@@ -72,6 +73,8 @@ pub(crate) mod code {
     pub const INVALID_NAME: &str = "42602";
     pub const RESERVED_NAME: &str = "42939";
     pub const DENIED: &str = "42501";
+    pub const DUPLICATE_SCHEMA: &str = "42P06";
+    pub const AMBIGUOUS_ALIAS: &str = "42P09";
     pub const NO_SCHEMA: &str = "3F000";
     pub const BAD_GRANT: &str = "0LP01";
     pub const NEEDED: &str = "2BP01";
@@ -112,7 +115,7 @@ pub struct SqlError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NamedRow {
     /// The table. Only who may read it can know the values.
-    pub table: String,
+    pub table: Name,
     /// Its number, or that of its index that has the values.
     pub number: Option<TableNumber>,
     text: String,
@@ -146,7 +149,7 @@ impl From<String> for NamedRow {
     /// For what isn't a row.
     fn from(text: String) -> Self {
         Self {
-            table: String::new(),
+            table: Name::new(PUBLIC, ""),
             number: None,
             text,
             values: None,
@@ -171,7 +174,11 @@ impl SqlError {
     }
 
     /// Also from a shard, if the table has been dropped since the statement was planned.
-    pub(crate) fn no_table(name: &str) -> Self {
+    pub(crate) fn no_table(name: &Name) -> Self {
+        let name = match name.schema() {
+            PUBLIC | "" => name.to_string(),
+            schema => format!("{schema}.{name}"),
+        };
         let message = format!("relation \"{name}\" does not exist");
         Self::new(code::NO_TABLE, message)
     }

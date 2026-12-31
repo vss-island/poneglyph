@@ -13,6 +13,7 @@ use super::view::Views;
 use super::{Derived, Select, plan_subquery};
 use crate::sql::bind::{Around, name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Relation};
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::memory::Reserved;
 use crate::sql::value::{Type, Value};
@@ -60,6 +61,8 @@ pub(crate) struct Kept {
 pub(crate) struct Tables<'a> {
     /// What there is without `WITH`. Only these can be changed.
     pub catalog: &'a Catalog,
+    /// The types that somebody has made, as this query names them.
+    pub types: &'a Types,
     /// From `WITH`. The last one with a name counts.
     with: Vec<(String, Relation)>,
     pub(super) views: Views<'a>,
@@ -69,6 +72,7 @@ impl<'a> Tables<'a> {
     pub fn new(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
+            types: &catalog.types,
             with: Vec::new(),
             views: Views::default(),
         }

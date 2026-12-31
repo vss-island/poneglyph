@@ -1,6 +1,7 @@
 //! Running `GRANT`, `REVOKE` and `ALTER DEFAULT PRIVILEGES`, and what else changes who may do something.
 
 use std::collections::BTreeSet;
+use std::fmt::Display;
 use std::sync::Arc;
 
 use super::comments::{Entry, of_sequence, of_table, of_type, of_view};
@@ -10,6 +11,7 @@ use crate::sql::about::About;
 use crate::sql::actor::Actor;
 use crate::sql::catalog::{Catalog, Column, Pending, Table};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::needs::{self, Need};
 use crate::sql::plan::{GrantOn, GrantPlan, Only, RightsChange, RoleName, check_kind};
 use crate::sql::rights::{Access, Acl, Common, Kind, Rights, Role, denied, grantor};
@@ -25,11 +27,11 @@ enum Relation<'a> {
 }
 
 impl<'a> Relation<'a> {
-    fn find(catalog: &'a Catalog, name: &str) -> Result<Self, SqlError> {
+    fn find(catalog: &'a Catalog, name: &Name) -> Result<Self, SqlError> {
         if let Some(table) = catalog.table(name) {
             return Ok(Self::Table(table));
         }
-        if let Some(view) = catalog.view(Some("public"), name) {
+        if let Some(view) = catalog.view(name) {
             return Ok(Self::View(view));
         }
         if let Some(sequence) = catalog.sequence_named(name) {
@@ -39,10 +41,10 @@ impl<'a> Relation<'a> {
             let message = format!("\"{name}\" is an index");
             return Err(SqlError::new(code::WRONG_OBJECT, message));
         }
-        Err(SqlError::no_table(name))
+        Err(catalog.no_table(name))
     }
 
-    fn name(&self) -> &str {
+    fn name(&self) -> &Name {
         match self {
             Self::Table(table) => &table.name,
             Self::View(view) => &view.name,
@@ -106,7 +108,7 @@ impl Change<'_> {
         &self,
         access: &mut Access,
         kind: Kind,
-        (title, name): (&str, &str),
+        (title, name): (&str, &dyn Display),
     ) -> Result<(), SqlError> {
         let all = match self.what.rights {
             Some(rights) => rights,
@@ -139,7 +141,7 @@ impl Change<'_> {
         access: &mut Access,
         column: usize,
         rights: Rights,
-        (title, name): (&str, &str),
+        (title, name): (&str, &dyn Display),
     ) -> Result<(), SqlError> {
         check_kind(rights, Kind::Column)?;
         let mut acl = access.columns.get(&column).cloned().unwrap_or_default();
@@ -227,30 +229,52 @@ impl Open {
             by: plan.change.by.as_ref().map(role).transpose()?,
         };
         let relations: Vec<_> = match &plan.on {
-            GrantOn::Nothing => return Ok(false),
-            GrantOn::Schema | GrantOn::Database => {
+            GrantOn::Nothing(schemas) => {
+                find_schemas(&catalog, schemas)?;
+                return Ok(false);
+            }
+            GrantOn::Schemas(names) => {
+                find_schemas(&catalog, names)?;
                 let mut common = catalog.common.clone();
-                match plan.on {
-                    GrantOn::Schema => {
-                        change.make(&mut common.schema, Kind::Schema, ("schema", "public"))?
-                    }
-                    _ => {
-                        let name = crate::sql::catalog::DATABASE_NAME;
-                        change.make(&mut common.database, Kind::Database, ("database", name))?;
+                let mut pending = Pending::default();
+                for name in names.iter().collect::<BTreeSet<_>>() {
+                    let title = ("schema", name as &dyn Display);
+                    let Some(schema) = catalog.schemas.get(name) else {
+                        if let Some(public) = &mut common.schema {
+                            change.make(public, Kind::Schema, title)?;
+                        }
+                        continue;
+                    };
+                    let mut access = schema.about.access.clone();
+                    change.make(&mut access, Kind::Schema, title)?;
+                    if access != schema.about.access {
+                        let entry = schema.with(name, |about| about.access = access);
+                        pending.redefined.extend([entry]);
                     }
                 }
+                let is_changed = self.change_tables(db, &catalog, pending)?;
+                let catalog = self.own.catalog(db);
+                return Ok(self.keep_common(db, &catalog, &common)? || is_changed);
+            }
+            GrantOn::Database => {
+                let mut common = catalog.common.clone();
+                let name = &crate::sql::catalog::DATABASE_NAME;
+                change.make(&mut common.database, Kind::Database, ("database", name))?;
                 return self.keep_common(db, &catalog, &common);
             }
-            GrantOn::New {
-                kind,
-                by,
-                in_schema,
-            } => {
+            GrantOn::New { kind, by, schemas } => {
+                let schemas = match schemas.is_empty() {
+                    true => vec![None],
+                    false => find_schemas(&catalog, schemas)?
+                        .into_iter()
+                        .map(Some)
+                        .collect(),
+                };
                 let owners = match by.is_empty() {
                     true => vec![actor.role],
                     false => by.iter().map(role).collect::<Result<_, _>>()?,
                 };
-                return self.change_defaults(db, &catalog, &change, *kind, &owners, *in_schema);
+                return self.change_defaults(db, &catalog, &change, *kind, &owners, &schemas);
             }
             GrantOn::Named(kind, names) => {
                 let mut found = Vec::new();
@@ -267,13 +291,21 @@ impl Open {
                 }
                 found
             }
-            GrantOn::All(Kind::Sequence) => {
-                catalog.all_sequences().map(Relation::Sequence).collect()
-            }
-            GrantOn::All(_) => {
-                let views = catalog.all_views().map(Relation::View);
-                let tables = catalog.all_tables().map(Relation::Table);
-                tables.chain(views).collect()
+            GrantOn::All(kind, schemas) => {
+                find_schemas(&catalog, schemas)?;
+                let all: Vec<_> = match kind {
+                    Kind::Sequence => catalog.all_sequences().map(Relation::Sequence).collect(),
+                    _ => {
+                        let views = catalog.all_views().map(Relation::View);
+                        let tables = catalog.all_tables().map(Relation::Table);
+                        tables.chain(views).collect()
+                    }
+                };
+                let is_there = |relation: &Relation| {
+                    let schema = relation.name().schema();
+                    schemas.iter().any(|known| known == schema)
+                };
+                all.into_iter().filter(is_there).collect()
             }
         };
         let mut pending = Pending::default();
@@ -307,18 +339,21 @@ impl Open {
         change: &Change,
         kind: Kind,
         owners: &[Role],
-        in_schema: bool,
+        schemas: &[Option<i64>],
     ) -> Result<bool, SqlError> {
         let mut common = catalog.common.clone();
-        for owner in owners {
+        let all = owners
+            .iter()
+            .flat_map(|owner| schemas.iter().map(move |s| (owner, *s)));
+        for (owner, schema) in all {
             if !change.actor.is_superuser() && !change.actor.roles.contains(owner) {
                 let message = "permission denied to change default privileges";
                 return Err(SqlError::new(code::DENIED, message));
             }
-            let key = (*owner, in_schema, kind);
-            let first = match in_schema {
-                true => Acl::default(),
-                false => Acl::first(kind, *owner),
+            let key = (*owner, schema, kind);
+            let first = match schema {
+                Some(_) => Acl::default(),
+                None => Acl::first(kind, *owner),
             };
             let mut access = Access::of(*owner);
             access.acl = Some(common.defaults.get(&key).unwrap_or(&first).clone());
@@ -345,7 +380,7 @@ impl Open {
     }
 
     /// Writes the rights that belong to nothing else. Returns `false` if nothing changes.
-    fn keep_common(
+    pub(super) fn keep_common(
         &mut self,
         db: &Database,
         catalog: &Catalog,
@@ -367,28 +402,28 @@ impl Open {
         self.change_tables(db, catalog, pending)
     }
 
-    /// Fails unless the one who runs the statement may make something in the schema.
-    pub(super) fn check_may_make(&self, catalog: &Catalog) -> Result<(), SqlError> {
-        let schema = &catalog.common.schema;
+    /// Fails unless the one who runs the statement may make something in this schema.
+    pub(super) fn check_may_make(&self, catalog: &Catalog, schema: &str) -> Result<(), SqlError> {
+        let access = catalog.schema(schema)?;
         self.actor()
-            .check(schema, Kind::Schema, Rights::CREATE, "schema", "public")
+            .check(access, Kind::Schema, Rights::CREATE, "schema", schema)
     }
 
     /// Whom something new belongs to, and the rights on it.
-    pub(super) fn first_about(&self, catalog: &Catalog, kind: Kind) -> Arc<About> {
-        let access = catalog.common.first(self.actor().role, kind);
+    pub(super) fn first_about(&self, catalog: &Catalog, schema: &str, kind: Kind) -> Arc<About> {
+        let access = catalog.first_access(self.actor().role, schema, kind);
         About::of(access).into()
     }
 
     /// Fails unless a table, a view, a sequence or an index belongs to the one who runs the statement.
-    pub(super) fn check_owns(&self, catalog: &Catalog, name: &str) -> Result<(), SqlError> {
+    pub(super) fn check_owns(&self, catalog: &Catalog, name: &Name) -> Result<(), SqlError> {
         if let Some((table, _)) = catalog.index(name) {
             let access = &table.about.access;
             return self.actor().check_owner(access, "index", name);
         }
         // The name of a primary key's index is no name of its own.
         let Ok(relation) = Relation::find(catalog, name) else {
-            let of_key = |table: &&Arc<Table>| table.key_name().is_some_and(|key| key == name);
+            let of_key = |table: &&Arc<Table>| table.key_name().is_some_and(|key| key == *name);
             return match catalog.all_tables().find(of_key) {
                 Some(table) => (self.actor()).check_owner(&table.about.access, "index", name),
                 None => Ok(()),
@@ -401,7 +436,7 @@ impl Open {
     pub(super) fn check_may_refer(
         &self,
         catalog: &Catalog,
-        name: &str,
+        name: &Name,
         columns: &[String],
     ) -> Result<(), SqlError> {
         let Some(table) = catalog.table(name) else {
@@ -422,7 +457,7 @@ impl Open {
     pub(super) fn change_owner(
         &mut self,
         db: &Database,
-        name: &str,
+        name: &Name,
         only: Option<Only>,
         to: &RoleName,
     ) -> Result<bool, SqlError> {
@@ -434,7 +469,7 @@ impl Open {
         {
             let access = &made.about.access;
             self.actor().check_owner(access, "type", name)?;
-            let to = self.new_owner(&catalog, &to)?;
+            let to = self.new_owner(&catalog, &to, name.schema())?;
             if access.owner != to {
                 let (number, new) = of_type(made, |about| about.access.set_owner(to));
                 pending.redefined.insert(number, new);
@@ -442,7 +477,7 @@ impl Open {
             return self.change_tables(db, &catalog, pending);
         }
         self.check_owns(&catalog, name)?;
-        let to = self.new_owner(&catalog, &to)?;
+        let to = self.new_owner(&catalog, &to, name.schema())?;
         // An index belongs to whoever has its table.
         if catalog.index(name).is_some() {
             return Ok(false);
@@ -488,7 +523,25 @@ impl Open {
     }
 
     /// Fails unless the one who runs the statement may give something to this role.
-    pub(super) fn new_owner(&self, catalog: &Catalog, name: &str) -> Result<Role, SqlError> {
+    /// `schema` is where that is.
+    pub(super) fn new_owner(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        schema: &str,
+    ) -> Result<Role, SqlError> {
+        let role = self.may_give_to(catalog, name)?;
+        // The new owner could not have made it otherwise.
+        if !self.actor().is_superuser() {
+            let other = Actor::new(&catalog.users, name);
+            let access = catalog.schema(schema)?;
+            other.check(access, Kind::Schema, Rights::CREATE, "schema", schema)?;
+        }
+        Ok(role)
+    }
+
+    /// Fails unless the one who runs the statement may give something to the role with this name.
+    pub(super) fn may_give_to(&self, catalog: &Catalog, name: &str) -> Result<Role, SqlError> {
         use crate::sql::user::Via;
         let role = catalog.users.role(name).ok_or_else(|| no_user(name))?;
         let actor = self.actor();
@@ -498,12 +551,12 @@ impl Open {
             let message = format!("must be able to SET ROLE \"{name}\"");
             return Err(SqlError::new(code::DENIED, message));
         }
-        // The new owner could not have made it otherwise.
-        if !actor.is_superuser() {
-            let other = Actor::new(&catalog.users, name);
-            let schema = &catalog.common.schema;
-            other.check(schema, Kind::Schema, Rights::CREATE, "schema", "public")?;
-        }
         Ok(role)
     }
+}
+
+/// The oids of the schemas with these names.
+fn find_schemas(catalog: &Catalog, names: &[String]) -> Result<Vec<i64>, SqlError> {
+    let oids = names.iter().map(|name| catalog.schema_oid(name));
+    oids.collect()
 }

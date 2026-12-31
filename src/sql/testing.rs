@@ -28,7 +28,10 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
                 listings.push(Listing::Table(table));
             }
             Ok(Plan::CreateIndex(index)) => {
-                let table = tables.iter().find(|t| t.name == index.table).unwrap();
+                let table = tables
+                    .iter()
+                    .find(|t| t.name.plain() == index.table.plain())
+                    .unwrap();
                 let (name, index) = index.resolve(table, |_| false).unwrap();
                 listings.push(Listing::Index((number, 0), name, index));
             }

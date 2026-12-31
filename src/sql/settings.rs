@@ -64,7 +64,7 @@ pub(crate) const COPY_IN_PARTS: &str = "poneglyph.copy_in_parts";
 
 /// Those that can have many values.
 const OPEN_SETTINGS: [(&str, &str); 4] = [
-    ("search_path", "public"),
+    ("search_path", "\"$user\", public"),
     ("application_name", ""),
     ("extra_float_digits", "1"),
     (COPY_IN_PARTS, "off"),
@@ -280,6 +280,45 @@ fn switch(value: &str) -> Option<bool> {
     }
 }
 
+/// The schemas in a `search_path`. `None` if it isn't a list.
+pub(crate) fn schemas_in(path: &str) -> Option<Vec<String>> {
+    let mut schemas = Vec::new();
+    let mut rest = path.trim_start();
+    while !rest.is_empty() {
+        let mut name = String::new();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            rest = quoted;
+            loop {
+                let (part, after) = rest.split_once('"')?;
+                name.push_str(part);
+                rest = after;
+                let Some(after) = rest.strip_prefix('"') else {
+                    break;
+                };
+                name.push('"');
+                rest = after;
+            }
+        } else {
+            let end = rest.find(|c: char| c == ',' || c.is_whitespace());
+            let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+            name = part.to_lowercase();
+            rest = after;
+            if name.is_empty() {
+                return None;
+            }
+        }
+        schemas.push(name);
+        rest = rest.trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+        }
+    }
+    Some(schemas)
+}
+
 /// Whether a client can make up this name. It needs a dot.
 fn is_own(name: &str) -> bool {
     let is_part = |part: &str| {
@@ -347,10 +386,9 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
                 _ => Err(invalid(name, given)),
             };
         }
-        // Names without a schema are only looked for in `public`.
         "search_path" => {
-            let mut schemas = value.split(',').map(|s| s.trim().trim_matches('"'));
-            schemas.all(|s| ["public", "$user", "pg_catalog", ""].contains(&s))
+            schemas_in(given).ok_or_else(|| invalid(name, given))?;
+            true
         }
         "xmloption" => ["content", "document"].contains(&value.as_str()),
         "client_min_messages" => [

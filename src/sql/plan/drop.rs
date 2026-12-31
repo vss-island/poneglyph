@@ -2,11 +2,13 @@
 
 use sqlparser::ast::{ObjectType, Statement as Sql};
 
-use super::Plan;
+use super::schema::plan_drop_schemas;
 use super::types::plan_drop_types;
 use super::user::plan_drop_users;
-use crate::sql::bind::split_name;
+use super::{Plan, relations_named};
+use crate::sql::catalog::Catalog;
 use crate::sql::error::SqlError;
+use crate::sql::name::Name;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropKind {
@@ -20,13 +22,13 @@ pub(crate) enum DropKind {
 #[derive(Clone, Debug)]
 pub(crate) struct DropPlan {
     pub kind: DropKind,
-    pub names: Vec<String>,
+    pub names: Vec<Name>,
     pub if_exists: bool,
     /// Also drops what depends on them.
     pub cascade: bool,
 }
 
-pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
+pub(super) fn plan_drop(sql: &Sql, catalog: &Catalog) -> Result<Plan, SqlError> {
     let Sql::Drop {
         object_type,
         if_exists,
@@ -47,7 +49,10 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
     }
     if *object_type == ObjectType::Type && !has_more {
         // Whatever depends on a type keeps it, also with CASCADE.
-        return plan_drop_types(names, *if_exists);
+        return plan_drop_types(names, *if_exists, catalog);
+    }
+    if *object_type == ObjectType::Schema && !has_more {
+        return plan_drop_schemas(names, *if_exists, *cascade);
     }
     let kind = match object_type {
         ObjectType::Table => DropKind::Table,
@@ -59,14 +64,9 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
     if has_more {
         return Err(super::unsupported_clause(sql));
     }
-    let names = names.iter().map(|name| match split_name(name)? {
-        (None, name) => Ok(name),
-        (Some(schema), name) if schema == "public" => Ok(name),
-        _ => Err(SqlError::unsupported("a schema other than public")),
-    });
     Ok(Plan::Drop(DropPlan {
         kind,
-        names: names.collect::<Result<_, _>>()?,
+        names: relations_named(names, catalog)?,
         if_exists: *if_exists,
         cascade: *cascade,
     }))

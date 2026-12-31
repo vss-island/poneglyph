@@ -30,6 +30,13 @@ fn updating() -> bool {
 #[tokio::test]
 #[ignore = "needs Postgres"]
 async fn written_scripts_have_the_answers_of_postgres() {
+    // Scripts look at the types of all schemas, so those of an earlier run would be in the way.
+    let client = connect_postgres("script", true).await;
+    let old = "SELECT 'DROP SCHEMA ' || quote_ident(nspname) || ' CASCADE' FROM pg_namespace \
+               WHERE starts_with(nspname, 'poneglyph_test_script')";
+    for row in client.query(old, &[]).await.unwrap() {
+        client.batch_execute(row.get(0)).await.unwrap();
+    }
     for script in scripts("") {
         let name = script.file_stem().unwrap().to_str().unwrap();
         let schema = format!("script_{name}");

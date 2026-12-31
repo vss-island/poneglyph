@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::schemas::own_schema;
 use super::{Open, article};
-use crate::numbers::TableNumber;
 use crate::sql::Database;
 use crate::sql::about::{About, Part};
 use crate::sql::catalog::{Catalog, Column, Pending, Table};
 use crate::sql::enums::{self, Made, no_type};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::plan::{CommentPlan, Commented};
 use crate::sql::rights::not_owner;
 use crate::sql::sequence::{NewSequence, Sequence};
@@ -21,6 +22,12 @@ impl Open {
         let catalog = self.own.catalog(db);
         let text = &plan.text;
         let (number, new) = match &plan.on {
+            Commented::Schema(name) => {
+                let access = own_schema(&catalog, name)?;
+                self.actor().check_owner(access, "schema", name)?;
+                let comment = |about: &mut About| about.whole.clone_from(text);
+                return self.change_schema(db, &catalog, name, comment);
+            }
             Commented::Table(name) => {
                 let Some(table) = catalog.table(name) else {
                     return Err(not_found(&catalog, name, "table"));
@@ -28,7 +35,7 @@ impl Open {
                 of_table(table, |comments| comments.whole.clone_from(text))
             }
             Commented::View(name) => {
-                let Some(view) = catalog.view(Some("public"), name) else {
+                let Some(view) = catalog.view(name) else {
                     return Err(not_found(&catalog, name, "view"));
                 };
                 of_view(view, |comments| comments.whole.clone_from(text))?
@@ -55,7 +62,7 @@ impl Open {
                 let Some(table) = table else {
                     return Err(not_found(&catalog, name, "index"));
                 };
-                let key = (Part::Index, name.clone());
+                let key = (Part::Index, name.plain().into());
                 of_table(table, |comments| put(&mut comments.parts, key, text))
             }
             Commented::Constraint { table: of, name } => {
@@ -82,14 +89,14 @@ impl Open {
                 if let Some(table) = catalog.table(of) {
                     let index = position(&table.columns)?;
                     of_table(table, |comments| put(&mut comments.columns, index, text))
-                } else if let Some(view) = catalog.view(Some("public"), of) {
+                } else if let Some(view) = catalog.view(of) {
                     let index = position(&view.new.columns)?;
                     of_view(view, |comments| put(&mut comments.columns, index, text))?
                 } else if catalog.has(of) {
                     let message = format!("cannot set comment on relation \"{of}\"");
                     return Err(SqlError::new(code::WRONG_OBJECT, message));
                 } else {
-                    return Err(SqlError::no_table(of));
+                    return Err(catalog.no_table(of));
                 }
             }
         };
@@ -105,6 +112,7 @@ impl Open {
 impl Open {
     fn check_may_comment(&self, catalog: &Catalog, on: &Commented) -> Result<(), SqlError> {
         match on {
+            Commented::Schema(_) => Ok(()),
             Commented::Type(name) => {
                 let access = &catalog
                     .types
@@ -127,19 +135,18 @@ impl Open {
     }
 }
 
-/// The number of an entry in the list of tables, and its new name and definition.
-pub(super) type Entry = (TableNumber, (Arc<str>, Arc<[u8]>));
+pub(super) use crate::sql::schema::Entry;
 
 pub(super) fn of_table(table: &Arc<Table>, change: impl FnOnce(&mut About)) -> Entry {
     let mut new = Table::clone(table);
     change(Arc::make_mut(&mut new.about));
-    (new.number, (new.name.as_str().into(), new.encode()))
+    (new.number, ((&new.name).into(), new.encode()))
 }
 
 pub(super) fn of_sequence(sequence: &Sequence, change: impl FnOnce(&mut About)) -> Entry {
     let mut new = NewSequence::of(sequence);
     change(Arc::make_mut(&mut new.about));
-    let name = sequence.name.as_str().into();
+    let name = (&sequence.name).into();
     (sequence.number, (name, new.encode()))
 }
 
@@ -154,7 +161,7 @@ pub(super) fn of_type(made: &Made, change: impl FnOnce(&mut About)) -> Entry {
 pub(super) fn of_view(view: &View, change: impl FnOnce(&mut About)) -> Result<Entry, SqlError> {
     let mut new = view.new.clone();
     change(Arc::make_mut(&mut new.about));
-    Ok((view.number, (view.name.as_str().into(), new.encode()?)))
+    Ok((view.number, ((&view.name).into(), new.encode()?)))
 }
 
 fn put<K: Ord>(about: &mut BTreeMap<K, String>, key: K, text: &Option<String>) {
@@ -168,14 +175,14 @@ fn has_constraint(table: &Table, name: &str) -> bool {
     let mut uniques = table.uniques();
     table.checks.iter().any(|check| check.name == name)
         || table.references.iter().any(|r| r.name == name)
-        || uniques.any(|(index, unique)| index.is_constraint() && unique.name == name)
-        || table.key_name().is_some_and(|key| key == name)
+        || uniques.any(|(index, unique)| index.is_constraint() && unique.name.plain() == name)
+        || table.key_name().is_some_and(|key| key.plain() == name)
 }
 
-fn not_found(catalog: &Catalog, name: &str, what: &str) -> SqlError {
+fn not_found(catalog: &Catalog, name: &Name, what: &str) -> SqlError {
     if catalog.has(name) {
         let message = format!("\"{name}\" is not {}", article(what));
         return SqlError::new(code::WRONG_OBJECT, message);
     }
-    SqlError::no_table(name)
+    catalog.no_table(name)
 }

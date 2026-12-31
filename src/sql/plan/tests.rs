@@ -277,11 +277,9 @@ fn what_is_not_understood_is_refused() {
         "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE NULLS NOT DISTINCT (a))",
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT (SELECT 1))",
-        "CREATE TABLE other.t (id int PRIMARY KEY)",
         "CREATE TEMPORARY TABLE t AS SELECT 1",
         "CREATE UNIQUE INDEX i ON items (id) WHERE id > 1",
         "DROP MATERIALIZED VIEW items",
-        "DROP TABLE other.items",
         "TRUNCATE TABLE IF EXISTS items",
         "COMMIT AND CHAIN",
         "ROLLBACK AND CHAIN",
@@ -620,7 +618,7 @@ fn a_table_gets_its_key_and_its_place() {
         let catalog = catalog(&[&format!(
             "CREATE TABLE t (a int, b int, c int NOT NULL, {rest}"
         )]);
-        let table = catalog.table("t").unwrap();
+        let table = catalog.table(&"t".into()).unwrap();
         let not_null = table.columns.iter().map(|c| c.not_null).collect::<Vec<_>>();
         (
             table.key.clone(),
@@ -708,7 +706,9 @@ fn a_table_gets_its_key_and_its_place() {
 fn checks_have_the_names_of_postgres() {
     let names = |sql: &str| {
         let catalog = catalog(&[sql]);
-        let table = catalog.table(sql.split(' ').nth(2).unwrap()).unwrap();
+        let table = catalog
+            .table(&sql.split(' ').nth(2).unwrap().into())
+            .unwrap();
         let checks = table.checks.iter();
         let checks = checks.map(|check| format!("{}: {}", check.name, check.sql));
         checks.collect::<Vec<_>>()
@@ -779,6 +779,7 @@ fn most_settings_only_take_the_value_that_they_have() {
         "SET datestyle = 'ISO, DMY'",
         "SET search_path = \"$user\", public",
         "SET search_path TO DEFAULT",
+        "SET search_path = public, other",
         "SET standard_conforming_strings = on",
         "SET transaction_isolation = 'read committed'",
         "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
@@ -794,8 +795,6 @@ fn most_settings_only_take_the_value_that_they_have() {
         ("SET NAMES 'latin1'", code::UNSUPPORTED),
         ("SET timezone = 'Europe/Berlin'", code::UNSUPPORTED),
         ("SET datestyle = 'German'", code::UNSUPPORTED),
-        ("SET search_path = other", code::UNSUPPORTED),
-        ("SET search_path = public, other", code::UNSUPPORTED),
         ("SET standard_conforming_strings = off", code::UNSUPPORTED),
         (
             "SET transaction_isolation = 'serializable'",

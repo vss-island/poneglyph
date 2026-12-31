@@ -11,6 +11,7 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
 use crate::sql::interrupt::{self, Interrupt};
 use crate::sql::ledger_error;
+use crate::sql::name::Name;
 use crate::sql::plan::{CopyFrom, CopyTo, Insert};
 use crate::sql::settings::COPY_IN_PARTS;
 use crate::sql::value::Value;
@@ -22,7 +23,7 @@ const MAX_BYTES: usize = 128 << 10;
 
 /// A `COPY … FROM STDIN` that waits for its rows.
 pub(super) struct Copy {
-    table: String,
+    table: Name,
     /// Inserts one row, whose values are the parameters. Without values if the parameters are the row.
     insert: Insert,
     reader: CopyReader,
@@ -107,7 +108,7 @@ impl Session {
             });
         }
         self.copy = Some(Copy {
-            table: insert.table.name.to_string(),
+            table: insert.table.name.clone(),
             insert,
             reader: CopyReader::new(copy.format.clone(), copy.columns.clone()),
             now: self.now(),
@@ -209,7 +210,7 @@ impl Session {
     }
 
     /// Without BEGIN, a missing table can also mean that somebody has altered it since the COPY began.
-    fn or_altered(&self, error: SqlError, table: &str) -> SqlError {
+    fn or_altered(&self, error: SqlError, table: &Name) -> SqlError {
         match error.code == code::NO_TABLE && self.catalog().table(table).is_some() {
             true => tables_changed(),
             false => error,

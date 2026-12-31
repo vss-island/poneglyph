@@ -61,6 +61,7 @@ together can have 64 KiB.
 
 ## Other settings
 
-- `application_name`, `search_path`, `client_min_messages` and a few more are kept and shown, but change nothing.
+- `search_path` says in which [schemas](schemas.md#leave-the-schema-out) to look for a name.
+- `application_name`, `client_min_messages` and a few more are kept and shown, but change nothing.
 - [`poneglyph.copy_in_parts`](../guides/load-data.md) makes a large `COPY` commit from time to time.
 - The rest only takes the value that it has, such as `timezone`, which is `UTC`. Other values are refused with `0A000`.

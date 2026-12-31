@@ -7,6 +7,8 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Column, Pending, Table};
 use crate::sql::enums::{self, Definition, Enum, Id, label_exists, no_type, type_exists};
 use crate::sql::error::{SqlError, code};
+use crate::sql::moves::Moves;
+use crate::sql::name::Name;
 use crate::sql::plan::{TypeChange, TypePlan, check_view};
 use crate::sql::rights::Kind;
 use crate::sql::system::type_named;
@@ -17,17 +19,17 @@ impl Session {
         self.change_tables(plan.tag(), |open, db| match plan {
             TypePlan::Create { name, labels } => open.make_type(db, name, labels),
             TypePlan::Alter { name, change } => open.alter_type(db, name, change),
-            TypePlan::Drop { names, if_exists } => open.drop_types(db, names, *if_exists),
+            TypePlan::Drop { names, if_exists } => open.drop_types(db, names, *if_exists, true),
         })
         .await
     }
 }
 
 /// Fails if there is a type with this name, or a built-in one that would hide it.
-fn check_free(catalog: &Catalog, name: &str) -> Result<(), SqlError> {
+fn check_free(catalog: &Catalog, name: &Name) -> Result<(), SqlError> {
     // As in `_text`, which is another name for `text[]`.
-    let items = name.strip_prefix('_').and_then(type_named);
-    match catalog.types.get(name).is_some() || type_named(name).or(items).is_some() {
+    let items = name.plain().strip_prefix('_').and_then(type_named);
+    match catalog.types.get(name).is_some() || type_named(name.plain()).or(items).is_some() {
         true => Err(type_exists(name)),
         false => Ok(()),
     }
@@ -37,7 +39,7 @@ impl Open {
     fn make_type(
         &mut self,
         db: &Database,
-        name: &str,
+        name: &Name,
         labels: &[String],
     ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
@@ -47,10 +49,10 @@ impl Open {
         let id = ids.find(is_free).expect("it doesn't end");
         let new = Definition::new(id, name, labels)?;
         self.writes.must_be_new.insert(self.writes.len());
-        self.check_may_make(&catalog)?;
-        let about = self.first_about(&catalog, Kind::Type);
+        self.check_may_make(&catalog, name.schema())?;
+        let about = self.first_about(&catalog, name.schema(), Kind::Type);
         let new = about.encode(new.encode());
-        self.make(db, Source::Type(name.into()), new, Vec::new())?;
+        self.make(db, Source::Type(name.clone()), new, Vec::new())?;
         Ok(true)
     }
 
@@ -58,7 +60,7 @@ impl Open {
     fn alter_type(
         &mut self,
         db: &Database,
-        name: &str,
+        name: &Name,
         change: &TypeChange,
     ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
@@ -68,8 +70,13 @@ impl Open {
         let old = made.ty.definition();
         let new = match change {
             TypeChange::Name(new) => {
-                check_free(&catalog, new)?;
-                old.renamed(new)
+                let new = name.beside(new);
+                check_free(&catalog, &new)?;
+                let moves = Moves {
+                    types: [(name.clone(), new)].into(),
+                    ..Moves::default()
+                };
+                return self.change_tables(db, &catalog, moves.apply(&catalog)?);
             }
             TypeChange::AddLabel {
                 label,
@@ -98,32 +105,33 @@ impl Open {
             let mut table = Table::clone(table);
             new.renew(&mut table.columns);
             let definition = table.encode();
-            if Table::decode(table.number, &table.name, &definition).is_none() {
+            if Table::decode(table.number, table.name.key(), &definition).is_none() {
                 let what = "changing a type while a CHECK or DEFAULT has the old name";
                 return Err(SqlError::unsupported(what)
                     .hint(format!("It is one of the table \"{}\".", table.name)));
             }
-            let new = (table.name.as_str().into(), definition);
+            let new = ((&table.name).into(), definition);
             pending.redefined.insert(table.number, new);
         }
         for view in catalog.all_views() {
             if has(&view.new.columns, new) {
                 let mut view_of_new = NewView::clone(&view.new);
                 new.renew(&mut view_of_new.columns);
-                let new = (view.name.as_str().into(), view_of_new.encode()?);
+                let new = ((&view.name).into(), view_of_new.encode()?);
                 pending.redefined.insert(view.number, new);
             }
         }
-        self.check_all_views(&catalog, &pending, name)?;
+        self.check_all_views(&catalog, &pending, name.plain())?;
         self.change_tables(db, &catalog, pending)
     }
 
     /// Returns `false` if there is nothing to drop.
-    fn drop_types(
+    pub(super) fn drop_types(
         &mut self,
         db: &Database,
-        names: &[String],
+        names: &[Name],
         if_exists: bool,
+        must_own: bool,
     ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
         let mut pending = Pending::default();
@@ -134,13 +142,15 @@ impl Open {
                     false => return Err(no_type(name)),
                 }
             };
-            let access = &made.about.access;
-            self.actor().check_owner(access, "type", name)?;
+            if must_own {
+                let access = &made.about.access;
+                self.actor().check_owner(access, "type", name)?;
+            }
             for table in catalog.all_tables() {
                 let mut columns = table.columns.iter().filter(|column| !column.is_dropped());
                 if let Some(column) = columns.find(|c| c.ty.enumeration() == Some(made.ty)) {
-                    let what = format!("column {} of table {}", column.name, table.name);
-                    return Err(type_needed(name, &what));
+                    let what = format!("column {} of table {}", column.name, table.name.full());
+                    return Err(type_needed(&name.full(), &what));
                 }
             }
             pending.dropped.insert(made.entry.0);
@@ -148,6 +158,7 @@ impl Open {
         if pending.dropped.is_empty() {
             return Ok(false);
         }
+        let names: Vec<_> = names.iter().map(Name::plain).collect();
         self.check_all_views(&catalog, &pending, &names.join(", "))?;
         self.change_tables(db, &catalog, pending)
     }
@@ -166,7 +177,7 @@ impl Open {
         let after = after.map_err(super::ledger_error)?;
         for view in after.all_views() {
             if check_view(view, &after, None).is_err() {
-                return Err(type_needed(name, &format!("view {}", view.name)));
+                return Err(type_needed(name, &format!("view {}", view.name.full())));
             }
         }
         Ok(())
@@ -174,8 +185,8 @@ impl Open {
 
     /// What the commit has to find as it is now, so that the table or view with this name has the right types. Those that
     /// the transaction makes are its own.
-    pub(super) fn needed_by_types(&mut self, catalog: &Catalog, name: &str) -> Vec<KnownTable> {
-        let types: Vec<_> = match (catalog.table(name), catalog.view(Some("public"), name)) {
+    pub(super) fn needed_by_types(&mut self, catalog: &Catalog, name: &Name) -> Vec<KnownTable> {
+        let types: Vec<_> = match (catalog.table(name), catalog.view(name)) {
             (Some(table), _) => {
                 let columns = table.columns.iter().filter(|c| !c.is_dropped());
                 let types = columns.filter_map(|c| c.ty.enumeration());

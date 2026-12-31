@@ -7,6 +7,7 @@ use sqlparser::ast::{self, Expr as Ast, Ident};
 
 use super::create_table::{check_name, unsupported_constraint};
 use super::parse::parse_expression;
+use super::schema::with_schemas_of_types;
 use crate::sql::bind::{Binder, Scope, name_of};
 use crate::sql::catalog::{Check, Table};
 use crate::sql::enums::Types;
@@ -26,7 +27,7 @@ pub(super) fn plan_checks(
             return Err(unsupported_constraint(*constraint));
         }
         let condition = bind_check(table, &constraint.expr, types)?;
-        let sql = constraint.expr.to_string();
+        let sql = with_schemas_of_types(&*constraint.expr, types).to_string();
         // Only the text is stored, so it must mean the same when it is read again.
         if check_condition(table, &sql).ok().as_ref() != Some(&condition) {
             return Err(unsupported_constraint(*constraint));
@@ -50,7 +51,7 @@ pub(super) fn plan_checks(
                     [index] => Some(&*table.columns[index].name),
                     _ => None,
                 };
-                constraint_name(&table.name, column, "check", is_taken)
+                constraint_name(table.name.plain(), column, "check", is_taken)
             }
         };
         checks.push(Check::new(name, sql, condition));
@@ -102,7 +103,7 @@ pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, Sql
 }
 
 /// The text of a condition after a column or its table got another name.
-pub(super) fn renamed_condition(
+pub(in crate::sql) fn renamed_condition(
     sql: &str,
     column: Option<(&str, &str)>,
     table: Option<&str>,
@@ -140,7 +141,7 @@ fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr
     let mut binder = Binder::new(
         &mut params,
         &mut around,
-        Scope::of(&table.name, table),
+        Scope::of(table.name.plain(), table),
         None,
     );
     binder.types = types;

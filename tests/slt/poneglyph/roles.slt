@@ -521,7 +521,7 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC
 statement ok
 SET ROLE r_c
 
-statement error (42501)
+statement error (42P01)
 SELECT * FROM xv ORDER BY 1
 
 statement ok

@@ -25,8 +25,11 @@ use super::catalog::{
 };
 use super::enums::{Enum, Types};
 use super::float::Real;
+use super::name::{Name, PUBLIC as PUBLIC_NAME};
 use super::plan::parse_expression;
-use super::rights::Common;
+use super::rights::{Access, Common};
+use super::schema::SYSTEM;
+use super::schema::SearchPath;
 use super::sequence::{Owner, Sequence};
 use super::settings::{Settings, is_fixed, is_role};
 use super::user::Users;
@@ -96,6 +99,11 @@ impl SchemaTable {
     /// Where the column is that says which table a row is from.
     pub fn table_oid(&self) -> Option<usize> {
         (!self.is_view).then(|| self.columns.len() - 1)
+    }
+
+    /// Whether it is one of those that nobody can add something to.
+    pub fn is_schema(name: &str) -> bool {
+        TABLES.iter().any(|table| table.schema == name)
     }
 
     /// A table by its name. Those of Postgres are also found without a schema.
@@ -210,7 +218,7 @@ const TYPES: &[TypeRow] = &[
 /// The same for one that somebody has made.
 fn row_of_enum(ty: Enum) -> TypeRow {
     let oid = ty.id().oid().into();
-    let names = (&*ty.definition().name, ty.title());
+    let names = (ty.definition().name.plain(), ty.title());
     type_row((oid, oid + 1), names, 4, "E", "i")
 }
 
@@ -225,11 +233,10 @@ pub(crate) fn type_named(name: &str) -> Option<Type> {
 
 /// The oids of the schemas.
 const PG_CATALOG: i64 = 11;
-const PUBLIC: i64 = 2200;
+pub(super) const PUBLIC: i64 = 2200;
 const INFORMATION: i64 = 13_000;
-const SCHEMAS: [(i64, &str); 3] = [
+const SCHEMAS: [(i64, &str); 2] = [
     (PG_CATALOG, "pg_catalog"),
-    (PUBLIC, "public"),
     (INFORMATION, "information_schema"),
 ];
 
@@ -294,18 +301,28 @@ pub(crate) struct System {
     /// In the order of their oids.
     relations: BTreeMap<i64, Listed>,
     /// The tables, indexes and views by their schemas and names.
-    names: HashMap<(i64, String), i64>,
+    names: HashMap<Name, i64>,
+    /// By their names.
+    schemas: BTreeMap<String, Area>,
+    /// Where names without a schema are looked up.
+    path: SearchPath,
     constraints: BTreeMap<i64, Constraint>,
     /// The names of the tables that foreign keys refer to.
-    referred: HashSet<String>,
+    referred: HashSet<Name>,
     types: Types,
     users: Users,
     /// The rights that belong to nothing else.
     common: Common,
-    /// Whether names in `public` are shown with the schema.
-    with_schemas: bool,
     /// By the kind of what they are on, its oid and the number of the column, or 0.
     comments: BTreeMap<(Kind, i64, usize), String>,
+}
+
+/// A schema.
+#[derive(Debug)]
+struct Area {
+    oid: i64,
+    /// `None` for those of the system, which everybody can read.
+    access: Option<Access>,
 }
 
 /// What a comment can be on.
@@ -315,10 +332,11 @@ enum Kind {
     Relation,
     Constraint,
     Type,
+    Schema,
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::Relation, Self::Constraint, Self::Type];
+    const ALL: [Self; 4] = [Self::Relation, Self::Constraint, Self::Type, Self::Schema];
 
     /// The system table that lists them.
     fn table(self) -> &'static str {
@@ -326,6 +344,7 @@ impl Kind {
             Self::Relation => "pg_class",
             Self::Constraint => "pg_constraint",
             Self::Type => "pg_type",
+            Self::Schema => "pg_namespace",
         }
     }
 }
@@ -342,7 +361,7 @@ enum Listed {
 
 #[derive(Debug)]
 struct Index {
-    name: String,
+    name: Name,
     table: Arc<Table>,
     columns: Vec<usize>,
     is_unique: bool,
@@ -361,11 +380,21 @@ enum Constraint {
 impl Listed {
     fn name(&self) -> &str {
         match self {
-            Self::Table(table) => &table.name,
-            Self::Index(index) => &index.name,
-            Self::Sequence(sequence) => &sequence.name,
-            Self::View(view) => &view.name,
+            Self::Table(table) => table.name.plain(),
+            Self::Index(index) => index.name.plain(),
+            Self::Sequence(sequence) => sequence.name.plain(),
+            Self::View(view) => view.name.plain(),
             Self::Schema(table) => table.name,
+        }
+    }
+
+    fn schema(&self) -> &str {
+        match self {
+            Self::Table(table) => table.name.schema(),
+            Self::Index(index) => index.name.schema(),
+            Self::Sequence(sequence) => sequence.name.schema(),
+            Self::View(view) => view.name.schema(),
+            Self::Schema(table) => table.schema,
         }
     }
 
@@ -378,14 +407,6 @@ impl Listed {
             Self::Index(_) | Self::Sequence(_) => &[],
         }
     }
-
-    fn schema(&self) -> i64 {
-        match self {
-            Self::Table(_) | Self::Index(_) | Self::Sequence(_) | Self::View(_) => PUBLIC,
-            Self::Schema(table) if table.schema == "pg_catalog" => PG_CATALOG,
-            Self::Schema(_) => INFORMATION,
-        }
-    }
 }
 
 impl Index {
@@ -394,13 +415,12 @@ impl Index {
         names_of(&self.table, &self.columns)
     }
 
-    fn definition(&self, with_schema: bool) -> String {
+    /// `table` is how the table is called there.
+    fn definition(&self, table: &str) -> String {
         format!(
-            "CREATE {}INDEX {} ON {}{} USING btree ({})",
+            "CREATE {}INDEX {} ON {table} USING btree ({})",
             if self.is_unique { "UNIQUE " } else { "" },
-            quoted(&self.name),
-            if with_schema { "public." } else { "" },
-            quoted(&self.table.name),
+            quoted(self.name.plain()),
             self.columns()
         )
     }
@@ -422,7 +442,7 @@ fn comments(
             Listed::View(view) => &view.new.about,
             Listed::Sequence(sequence) => &sequence.about,
             Listed::Index(index) => {
-                let text = part(&index.table, Part::Index, &index.name);
+                let text = part(&index.table, Part::Index, index.name.plain());
                 comments.extend(text.map(|text| ((Kind::Relation, *oid, 0), text)));
                 continue;
             }
@@ -436,7 +456,9 @@ fn comments(
     for (oid, constraint) in constraints {
         let text = match constraint {
             Constraint::Key(index) => match relations.get(index) {
-                Some(Listed::Index(index)) => part(&index.table, Part::Constraint, &index.name),
+                Some(Listed::Index(index)) => {
+                    part(&index.table, Part::Constraint, index.name.plain())
+                }
                 _ => None,
             },
             Constraint::Check(table, check) => part(table, Part::Constraint, &check.name),
@@ -465,11 +487,11 @@ impl System {
         } else {
             ""
         };
-        let schema = match column.ty.enumeration() {
-            Some(_) => self.prefix(),
-            None => "",
+        let ty = match column.ty.enumeration() {
+            Some(ty) => self.shown_type(ty),
+            None => type_of(column).title.into(),
         };
-        let ty = format!("{schema}{}{of_items}", type_of(column).title);
+        let ty = format!("{ty}{of_items}");
         let literal = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
         match default {
             Default::Now => "now()".into(),
@@ -482,11 +504,11 @@ impl System {
             },
             Default::Number(_) | Default::Sequence(..) => {
                 let name = match default {
-                    Default::Sequence(name, _) => name,
-                    _ => table.sequence_of(index).map_or("", |s| &s.name),
+                    Default::Sequence(name, _) => Some(name),
+                    _ => table.sequence_of(index).map(|s| &s.name),
                 };
-                let name = quoted(name).replace('\'', "''");
-                format!("nextval('{}{name}'::regclass)", self.prefix())
+                let name = name.map(|name| self.shown(name).replace('\'', "''"));
+                format!("nextval('{}'::regclass)", name.unwrap_or_default())
             }
             Default::Constant(value) => match value {
                 Value::Null => format!("NULL::{ty}"),
@@ -507,23 +529,58 @@ impl System {
         }
     }
 
-    /// What is in front of the name of something in `public`.
-    fn prefix(&self) -> &'static str {
-        match self.with_schemas {
-            true => "public.",
-            false => "",
+    /// The name of a relation as in SQL, with the schema if it isn't found without that.
+    fn shown(&self, name: &Name) -> String {
+        match self.find_visible(name.plain()) == self.names.get(name).copied() {
+            true => quoted(name.plain()),
+            false => with_schema(name),
         }
     }
 
+    /// The same for a type that a user made.
+    fn shown_type(&self, ty: Enum) -> String {
+        let name = &ty.definition().name;
+        let found = self.types.find(None, name.plain());
+        match found.is_some_and(|found| found.ty == ty) {
+            true => quoted(name.plain()),
+            false => with_schema(name),
+        }
+    }
+
+    /// What a name without a schema means.
+    fn find_visible(&self, name: &str) -> Option<i64> {
+        // Those of Postgres come first there too, if the path doesn't say something else.
+        let first = (!self.path.iter().any(|schema| schema == SYSTEM)).then_some(SYSTEM);
+        let mut names = first.into_iter().chain(self.path.iter());
+        names.find_map(|schema| self.names.get(&Name::new(schema, name)).copied())
+    }
+
+    /// The type that stored SQL calls this. Without a schema, it is in `public`.
+    fn stored_type(&self, schema: Option<&str>, name: &str) -> Option<Enum> {
+        let name = Name::new(schema.unwrap_or(PUBLIC_NAME), name);
+        Some(self.types.get(&name)?.ty)
+    }
+
+    /// 0 if there is none.
+    fn schema_oid(&self, name: &str) -> i64 {
+        self.schemas.get(name).map_or(0, |schema| schema.oid)
+    }
+
+    /// The names of all schemas, in the order of their oids.
+    fn schemas_by_oid(&self) -> Vec<(&str, &Area)> {
+        let all = self.schemas.iter().map(|(name, area)| (&**name, area));
+        let mut all: Vec<_> = all.collect();
+        all.sort_by_key(|(_, area)| area.oid);
+        all
+    }
+
     /// A table or a view that a user made.
-    fn relation(&self, name: &str) -> Option<&Listed> {
-        let listed = self
-            .relations
-            .get(self.names.get(&(PUBLIC, name.into()))?)?;
+    fn relation(&self, name: &Name) -> Option<&Listed> {
+        let listed = self.relations.get(self.names.get(name)?)?;
         matches!(listed, Listed::Table(_) | Listed::View(_)).then_some(listed)
     }
 
-    pub fn new(catalog: &Catalog, with_schemas: bool) -> Self {
+    pub fn new(catalog: &Catalog) -> Self {
         let mut relations = BTreeMap::new();
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
@@ -563,7 +620,7 @@ impl System {
                     constraints.insert(oid, Constraint::Key(oid));
                 }
                 let index = Index {
-                    name: name.to_string(),
+                    name: (*name).clone(),
                     table: table.clone(),
                     columns: index.columns.clone(),
                     is_unique: kind.is_some(),
@@ -603,10 +660,31 @@ impl System {
         let is_key = |r: &Listed| matches!(r, Listed::Index(index) if index.is_primary);
         let (keys, rest): (Vec<_>, Vec<_>) = relations.iter().partition(|(_, r)| is_key(r));
         let names = keys.into_iter().chain(rest);
-        let names = names.map(|(oid, r)| ((r.schema(), r.name().into()), *oid));
-        let comments = comments(&relations, &constraints, &catalog.types);
+        let names = names.map(|(oid, r)| (Name::new(r.schema(), r.name()), *oid));
+        let mut comments = comments(&relations, &constraints, &catalog.types);
+        let of_system = SCHEMAS.map(|(oid, name)| (name.into(), Area { oid, access: None }));
+        let mut schemas = BTreeMap::from(of_system);
+        if let Some(about) = catalog.common.about_schema() {
+            let access = Some(about.access);
+            schemas.insert(
+                PUBLIC_NAME.into(),
+                Area {
+                    oid: PUBLIC,
+                    access,
+                },
+            );
+            comments.extend(about.whole.map(|text| ((Kind::Schema, PUBLIC, 0), text)));
+        }
+        for (name, schema) in &catalog.schemas {
+            let access = Some(schema.about.access.clone());
+            let oid = schema.oid();
+            schemas.insert(name.clone(), Area { oid, access });
+            let whole = schema.about.whole.clone();
+            comments.extend(whole.map(|text| ((Kind::Schema, oid, 0), text)));
+        }
         Self {
-            with_schemas,
+            schemas,
+            path: catalog.path.clone(),
             comments,
             names: names.collect(),
             relations,
@@ -639,14 +717,7 @@ impl System {
                 ("description", text(comment)),
             ])
         });
-        // Every database of Postgres has this one, and pg_dump looks whether somebody has changed it.
-        let class = SchemaTable::find(None, "pg_namespace").map_or(0, |class| class.oid);
-        let public = table.row([
-            ("objoid", Value::Int(PUBLIC)),
-            ("classoid", Value::Int(class)),
-            ("description", text("standard public schema")),
-        ]);
-        rows.chain([public]).collect()
+        rows.collect()
     }
 
     /// The indexes, in the order of their oids.
@@ -692,27 +763,17 @@ impl System {
             (_, "pg_rewrite") => self.rules(table),
             (_, "pg_enum") => label_rows(table, &self.types),
             (_, "pg_namespace") => {
-                let rows = SCHEMAS.map(|(oid, name)| {
+                let rows = self.schemas_by_oid().into_iter().map(|(name, schema)| {
+                    let access = schema.access.as_ref();
+                    let owner = access.map_or(OWNER, |access| access.owner.oid());
                     table.row([
-                        ("oid", Value::Int(oid)),
+                        ("oid", Value::Int(schema.oid)),
                         ("nspname", text(name)),
-                        (
-                            "nspowner",
-                            Value::Int(match oid {
-                                PUBLIC => self.common.schema.owner.oid(),
-                                _ => OWNER,
-                            }),
-                        ),
-                        (
-                            "nspacl",
-                            match oid {
-                                PUBLIC => self.acl(self.common.schema.acl.as_ref()),
-                                _ => Value::Null,
-                            },
-                        ),
+                        ("nspowner", Value::Int(owner)),
+                        ("nspacl", self.acl(access.and_then(|a| a.acl.as_ref()))),
                     ])
                 });
-                rows.into()
+                rows.collect()
             }
             (_, "pg_am") => {
                 let rows = [(HEAP, "heap", "t"), (BTREE, "btree", "i")];
@@ -783,7 +844,7 @@ impl System {
         let all = self.relations.values();
         let made = all.filter(|listed| matches!(listed, Listed::Table(_) | Listed::View(_)));
         let mut made: Vec<_> = made.collect();
-        made.sort_by(|a, b| a.name().cmp(b.name()));
+        made.sort_by_key(|listed| (listed.name(), listed.schema()));
         made
     }
 
@@ -798,8 +859,8 @@ impl System {
     fn views_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.views().map(|view| {
             table.row([
-                ("schemaname", text("public")),
-                ("viewname", text(&view.name)),
+                ("schemaname", text(view.name.schema())),
+                ("viewname", text(view.name.plain())),
                 ("viewowner", text(&self.owner_name(&view.new.about.access))),
                 ("definition", text(&self.definition(view))),
             ])
@@ -820,7 +881,7 @@ impl System {
             table.row([
                 ("oid", Value::Int(*oid)),
                 ("relname", text(listed.name())),
-                ("relnamespace", Value::Int(listed.schema())),
+                ("relnamespace", Value::Int(self.schema_oid(listed.schema()))),
                 ("relowner", listed.owner()),
                 (
                     "relacl",
@@ -970,7 +1031,10 @@ impl System {
                 table.row([
                     ("oid", Value::Int(*oid)),
                     ("conname", text(name)),
-                    ("connamespace", Value::Int(PUBLIC)),
+                    (
+                        "connamespace",
+                        Value::Int(self.schema_oid(of.name.schema())),
+                    ),
                     ("contype", text(kind)),
                     ("convalidated", Value::Bool(is_valid)),
                     ("conrelid", Value::Int(oid_of(of.number))),
@@ -987,7 +1051,14 @@ impl System {
                 Constraint::Key(index) => {
                     let index = self.index(*index)?;
                     let kind = if index.is_primary { "p" } else { "u" };
-                    common(&index.table, &index.name, kind, &index.columns, true, *oid)
+                    common(
+                        &index.table,
+                        index.name.plain(),
+                        kind,
+                        &index.columns,
+                        true,
+                        *oid,
+                    )
                 }
                 Constraint::Check(of, check) => {
                     let mut columns = check.reads.clone();
@@ -1044,7 +1115,7 @@ impl System {
         });
         let rows = tables.map(|listed| {
             table.row([
-                ("schemaname", text(schema_name(listed.schema()))),
+                ("schemaname", text(listed.schema())),
                 ("tablename", text(listed.name())),
                 (
                     "tableowner",
@@ -1065,10 +1136,13 @@ impl System {
     fn indexes_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.indexes().map(|(_, index)| {
             table.row([
-                ("schemaname", text("public")),
-                ("tablename", text(&index.table.name)),
-                ("indexname", text(&index.name)),
-                ("indexdef", text(&index.definition(true))),
+                ("schemaname", text(index.name.schema())),
+                ("tablename", text(index.table.name.plain())),
+                ("indexname", text(index.name.plain())),
+                (
+                    "indexdef",
+                    text(&index.definition(&with_schema(&index.table.name))),
+                ),
             ])
         });
         rows.collect()
@@ -1096,8 +1170,8 @@ impl System {
         let rows = self.sequences().map(|sequence| {
             let (min, max) = sequence.options.bounds(sequence.ty);
             table.row([
-                ("schemaname", text("public")),
-                ("sequencename", text(&sequence.name)),
+                ("schemaname", text(sequence.name.schema())),
+                ("sequencename", text(sequence.name.plain())),
                 (
                     "sequenceowner",
                     text(&self.owner_name(&sequence.about.access)),
@@ -1174,7 +1248,7 @@ impl System {
             let of = ("pg_rewrite", oid_of_rule(view));
             add(of, (oid_of(view.number), 0), "i");
             for read in &view.new.reads {
-                if let Some(oid) = self.names.get(&(PUBLIC, read.table.clone())) {
+                if let Some(oid) = self.names.get(&read.table) {
                     add(of, (*oid, 0), "n");
                 }
             }
@@ -1190,8 +1264,8 @@ impl System {
     }
 
     /// A table that a user made, with its oid.
-    fn table(&self, name: &str) -> Option<(i64, &Arc<Table>)> {
-        let oid = self.names.get(&(PUBLIC, name.into()))?;
+    fn table(&self, name: &Name) -> Option<(i64, &Arc<Table>)> {
+        let oid = self.names.get(name)?;
         match self.relations.get(oid)? {
             Listed::Table(table) => Some((*oid, table)),
             _ => None,
@@ -1253,19 +1327,20 @@ fn type_rows(table: &SchemaTable, system: &System) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     let known = TYPES.iter().map(|ty| (*ty, None));
     let made = system.types.all();
-    let made = made.map(|made| (row_of_enum(made.ty), Some(&made.about.access)));
-    for (ty, access) in known.chain(made) {
+    let made = made.map(|made| (row_of_enum(made.ty), Some(made)));
+    for (ty, made) in known.chain(made) {
         let ty = &ty;
+        let access = made.map(|made| &made.about.access);
+        let schema = made.map_or(PG_CATALOG, |made| {
+            system.schema_oid(made.ty.definition().name.schema())
+        });
         let is_enum = ty.category == "E";
         let of_both = |oid, name: &str, len, category, element, array| {
             let is_array = array == 0;
             table.row([
                 ("oid", Value::Int(oid)),
                 ("typname", text(name)),
-                (
-                    "typnamespace",
-                    Value::Int(if is_enum { PUBLIC } else { PG_CATALOG }),
-                ),
+                ("typnamespace", Value::Int(schema)),
                 (
                     "typowner",
                     Value::Int(access.map_or(OWNER, |access| access.owner.oid())),
@@ -1341,9 +1416,9 @@ fn numbers(columns: &[usize]) -> Value {
     Value::Array(columns.iter().map(|index| number(index + 1)).collect())
 }
 
-fn schema_name(oid: i64) -> &'static str {
-    let schema = SCHEMAS.iter().find(|(known, _)| *known == oid);
-    schema.map_or("", |(_, name)| name)
+/// As in SQL.
+fn with_schema(name: &Name) -> String {
+    format!("{}.{}", quoted(name.schema()), quoted(name.plain()))
 }
 
 /// The type of a column, or that of its items.
@@ -1486,7 +1561,7 @@ fn names_of(table: &Table, columns: &[usize]) -> String {
 }
 
 /// A name as it has to be written in SQL.
-pub(super) fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     let is_plain = name
         .chars()
         .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use crate::sql::catalog::Reference;
 use crate::sql::rights::Common;
+use crate::sql::schema;
 use crate::sql::system::number_of;
 use crate::types::RowRange;
 
@@ -48,10 +49,11 @@ impl Open {
             Source::Table(name)
             | Source::Index(name)
             | Source::Sequence(name)
-            | Source::View(name) => name.as_str().into(),
+            | Source::View(name) => name.into(),
             Source::User(name) => user::entry_name(name),
             Source::Common => Common::ENTRY.into(),
             Source::Type(name) => enums::entry_name(name),
+            Source::Schema(name) => schema::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
         let catalog = self.own.catalog(db);
@@ -61,7 +63,10 @@ impl Open {
             e => ledger_error(e),
         });
         let catalog = Arc::new(catalog?);
-        needs.extend(self.needed_by_types(&catalog, &name));
+        needs.extend(self.needed_by_types(&catalog, &name.clone().into()));
+        if let Some(schema) = source.schema() {
+            needs.extend(self.needed_schema(&catalog, &schema));
+        }
         if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
             let sequences = catalog.all_sequences();
             let made = sequences.map(|sequence| sequence.number).max();
@@ -102,17 +107,22 @@ impl Open {
         self.writes.must_be_new.insert(index);
         let source = match &self.sources[index] {
             _ if definition.is_empty() => Source::Tables,
-            Source::Table(_) => Source::Table(name.to_string()),
-            Source::Sequence(_) => Source::Sequence(name.to_string()),
-            Source::View(_) => Source::View(name.to_string()),
+            Source::Table(_) => Source::Table(name.clone().into()),
+            Source::Sequence(_) => Source::Sequence(name.clone().into()),
+            Source::View(_) => Source::View(name.clone().into()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
             Source::Common => Source::Common,
             Source::Type(_) => Source::Type(enums::name_in(&name).into()),
-            _ => Source::Index(name.to_string()),
+            Source::Schema(_) => Source::Schema(schema::name_in(&name).into()),
+            _ => Source::Index(name.clone().into()),
+        };
+        let mut needed = match source.schema() {
+            Some(schema) => self.needed_schema(catalog, &schema),
+            None => Vec::new(),
         };
         self.sources.set(index, source);
-        let mut needed = Vec::new();
-        if let Some(table) = catalog.table(&name) {
+        let key = Name::from(name.clone());
+        if let Some(table) = catalog.table(&key) {
             let others = table.references.iter();
             let others = others.filter_map(|reference| catalog.table(&reference.table));
             // If the transaction changes one, the commit fails anyway if somebody else has changed any table.
@@ -123,8 +133,8 @@ impl Open {
                 needed.extend(sequences.into_iter().filter(is_old));
             }
         }
-        needed.extend(self.needed_by_types(catalog, &name));
-        if let Some(view) = catalog.view(Some("public"), &name) {
+        needed.extend(self.needed_by_types(catalog, &key));
+        if let Some(view) = catalog.view(&key) {
             let others = view.new.reads.iter();
             for other in others.filter_map(|read| views::known(catalog, &read.table)) {
                 if let Some(place) = catalog.place_among_new(other.0) {
@@ -152,7 +162,7 @@ impl Open {
 
     /// Notes the values that the transaction's own rows have for a new `UNIQUE` constraint. The commit makes their
     /// entries.
-    pub(super) fn enter_own_rows(&mut self, db: &Database, name: &str) -> Result<(), SqlError> {
+    pub(super) fn enter_own_rows(&mut self, db: &Database, name: &Name) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         let (table, index) = catalog.index(name).expect("it was just made");
         let everything = RowRange::default();
@@ -165,7 +175,7 @@ impl Open {
             self.holders.add(entry.clone(), key.clone());
             if self.holders.len_of(&entry) > 1 {
                 let constraint = Constraint::Unique {
-                    name: name.into(),
+                    name: name.plain().into(),
                     index: None,
                 };
                 return Err(constraint.broken(table));
@@ -239,17 +249,18 @@ impl Open {
             Key::Row(key) => catalog.place_among_new(key.table).is_some(),
             _ => false,
         };
-        // Other entries know a role by its number, and so does SET ROLE.
+        // Other entries know a role or a schema by its number, and SET ROLE knows a role by it.
         let chosen = [settings.chosen_role(), settings.chosen_session_role()];
         let is_chosen = chosen.into_iter().flatten().any(|(_, role)| {
             let number = number_of(role.oid());
             number.is_some_and(|number| catalog.place_among_new(number).is_some())
         });
         // It can even have been dropped again, and then nobody else may get the number.
-        let has_role = is_chosen
+        let has_known = is_chosen
             || self.writes.len() > 1
-                && (self.sources.iter()).any(|source| matches!(source, Source::User(_)));
-        if !has_role && !self.writes.writes.iter().any(is_new) {
+                && (self.sources.iter())
+                    .any(|source| matches!(source, Source::User(_) | Source::Schema(_)));
+        if !has_known && !self.writes.writes.iter().any(is_new) {
             // A table that was dropped again has only kept a number for the later ones.
             self.retain_writes(|_, write| {
                 !matches!(write, Write::CreateTable { definition, .. } if definition.is_empty())

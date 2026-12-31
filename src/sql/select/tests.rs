@@ -239,7 +239,7 @@ fn no_row_that_matches_is_left_out() {
         definitions.extend(indexes.iter().map(|i| format!("CREATE INDEX ON t ({i})")));
         let definitions: Vec<_> = definitions.iter().map(|d| &**d).collect();
         let catalog = catalog(&definitions);
-        let table = catalog.table("t").unwrap().clone();
+        let table = catalog.table(&"t".into()).unwrap().clone();
         let mut rows = Vec::new();
         for n in 0..5 * 5 * 4 {
             let row = [
@@ -327,7 +327,7 @@ fn no_row_that_matches_is_left_out() {
 #[test]
 fn a_join_looks_up_only_the_keys_that_it_needs() {
     let shop = shop();
-    let table = shop.table("sales").unwrap();
+    let table = shop.table(&"sales".into()).unwrap();
     let look_up = |filter: &str, columns: &[usize], keys: &[&[i64]]| {
         let select = select(&format!("SELECT 1 FROM sales WHERE {filter}"), &shop);
         let to_values = |key: &&[i64]| key.iter().map(|n| Value::Int(*n)).collect();

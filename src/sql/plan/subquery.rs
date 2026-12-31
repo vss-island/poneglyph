@@ -11,6 +11,7 @@ use crate::sql::bind::{Aggregate, Around};
 use crate::sql::catalog::{Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
+use crate::sql::name::Name;
 use crate::sql::value::{Type, Value};
 
 /// A query in an expression.
@@ -50,8 +51,8 @@ pub(crate) enum SubqueryKind {
 pub(crate) struct Derived {
     /// What the query around it calls this. It is only for messages.
     pub name: String,
-    /// Then it has a schema.
-    pub is_view: bool,
+    /// The view that it is.
+    pub view: Option<Name>,
     pub columns: Vec<Column>,
     pub select: Select,
 }
@@ -96,7 +97,7 @@ impl Derived {
         let column = |c: &OutputColumn| Column::new(&names.next().unwrap_or(c.name.clone()), c.ty);
         Ok(Self {
             name,
-            is_view: false,
+            view: None,
             columns: select.columns.iter().map(column).collect(),
             select,
         })

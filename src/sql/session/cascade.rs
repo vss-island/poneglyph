@@ -202,7 +202,7 @@ impl Open {
                     let found = select::find_referrer(db, columns, (table, keys), &self.own)?;
                     self.forget_looked_at();
                     if let Some(key) = found {
-                        let names = (&*referrer.name, &*reference.name);
+                        let names = (&referrer.name, &*reference.name);
                         return Err(still_referred(table, key, names));
                     }
                 }

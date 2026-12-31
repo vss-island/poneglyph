@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{KnownTable, Open, Source};
 use crate::sql::Database;
-use crate::sql::catalog::{NewIndex, Pending, Relation, Table};
+use crate::sql::catalog::{NewIndex, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::TruncatePlan;
 use crate::sql::rights::{Kind, Rights};
@@ -89,19 +89,15 @@ impl Open {
             actor.check(access, Kind::Table, Rights::TRUNCATE, "table", &table.name)
         };
         let mut tables: Vec<Arc<Table>> = Vec::new();
-        for (schema, name) in &plan.names {
-            let table = match catalog.find(schema.as_deref(), name) {
-                Ok(Relation::Table(table)) => table,
-                Ok(_) => {
-                    let message = format!("\"{name}\" is a system table");
-                    return Err(SqlError::new(code::WRONG_OBJECT, message));
-                }
-                Err(_) if catalog.has(name) && schema.as_deref().is_none_or(|s| s == "public") => {
+        for name in &plan.names {
+            let Some(table) = catalog.table(name) else {
+                if catalog.has(name) {
                     let message = format!("\"{name}\" is not a table");
                     return Err(SqlError::new(code::WRONG_OBJECT, message));
                 }
-                Err(e) => return Err(e),
+                return Err(catalog.no_table(name));
             };
+            let table = table.clone();
             check(&table)?;
             if !tables.iter().any(|other| other.number == table.number) {
                 tables.push(table);

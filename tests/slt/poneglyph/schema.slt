@@ -57,7 +57,7 @@ SELECT public.t.a, t.* FROM public.t WHERE public.t.a = 1
 statement error (42P01)
 SELECT other.t.a FROM t
 
-statement error (0A000)
+statement error (3F000)
 CREATE TABLE other.t (a integer PRIMARY KEY)
 
 statement error (0A000)
@@ -106,9 +106,6 @@ SHOW server_version
 
 statement ok
 SET search_path = "$user", public
-
-statement error (0A000)
-SET search_path = other
 
 statement error (0A000)
 SET client_encoding = 'latin1'

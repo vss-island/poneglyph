@@ -13,13 +13,14 @@ use sqlparser::ast::{self, SetExpr, Statement as Sql};
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Only, TableChange, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
+pub(super) use check::renamed_condition;
 use comment::plan_comment;
 pub(crate) use comment::{CommentPlan, Commented};
 pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
 use copy::plan_copy;
 pub(crate) use copy::{CopyFrom, CopyTo};
-use create_table::plan_create_table;
 pub(crate) use create_table::stored_default;
+use create_table::{check_name, plan_create_table};
 pub(crate) use create_table_as::CreateTableAs;
 use create_table_as::{plan_create_table_as, with_table_queries};
 pub(crate) use cursor::{Declaration, Direction, FetchPlan, read_fetch};
@@ -38,6 +39,9 @@ pub(crate) use prepare::{check_preparable, parameter_types, plan_arguments};
 use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
+pub(crate) use schema::SchemaPlan;
+pub(super) use schema::rename_types;
+use schema::{plan_alter_schema, plan_create_schema};
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
 pub(crate) use settings::SetChange;
@@ -66,11 +70,12 @@ use super::bind::{Aggregate, cast, name_of, split_name};
 use super::catalog::{Catalog, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::Expr;
+use super::name::Name;
 use super::needs::{self, Need};
 use super::rights::Rights;
 use super::sequence::NewSequence;
 use super::session::Prepared;
-use super::system::{CatalogFunction, Known, SchemaTable};
+use super::system::{CatalogFunction, Known};
 use super::value::{Type, Value};
 use crate::numbers::{TableNumber, Time};
 use crate::shard::MAX_TRANSACTION;
@@ -94,6 +99,7 @@ mod prepare;
 mod query;
 mod recursive;
 mod reference;
+mod schema;
 mod sequence;
 mod settings;
 mod subquery;
@@ -129,6 +135,7 @@ pub(crate) enum Plan {
     User(UserPlan),
     Grant(GrantPlan),
     Type(TypePlan),
+    Schema(SchemaPlan),
     Alter(AlterPlan),
     /// `CREATE SEQUENCE` or `ALTER SEQUENCE`
     Sequence(SequencePlan),
@@ -167,7 +174,8 @@ pub(crate) enum Plan {
     },
     /// `SET CONSTRAINTS`. No names mean `ALL`.
     SetConstraints {
-        names: Vec<String>,
+        /// Each with its schema, if that is given.
+        names: Vec<(Option<String>, String)>,
         is_deferred: bool,
     },
     Show(String),
@@ -254,22 +262,6 @@ impl Plan {
         )
     }
 
-    /// Whether it changes something in the schema that is there already, which needs an owner instead of the rights in
-    /// [`needs`].
-    pub fn changes_a_definition(&self) -> bool {
-        match self {
-            Self::Alter(_)
-            | Self::Drop(_)
-            | Self::Truncate(_)
-            | Self::Comment(_)
-            | Self::CreateIndex(_) => true,
-            Self::Sequence(plan) => plan.alter.is_some(),
-            Self::Type(plan) => !matches!(plan, TypePlan::Create { .. }),
-            Self::Grant(plan) => matches!(plan.on, GrantOn::Named(..) | GrantOn::All(_)),
-            _ => false,
-        }
-    }
-
     /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
     pub fn alters_tables(&self) -> bool {
         match self {
@@ -280,13 +272,41 @@ impl Plan {
     }
 }
 
+/// The table, index, sequence or view that a statement calls this. Whether it is there is only looked up when the statement
+/// runs. Changing it needs an owner instead of other rights, but whoever names it must be able to look into its schema.
+fn relation_named(name: &ast::ObjectName, catalog: &Catalog) -> Result<Name, SqlError> {
+    let (schema, name) = split_name(name)?;
+    let name = catalog.resolve(schema.as_deref(), &name);
+    needs::note(Need::of(&name, Rights::NONE));
+    Ok(name)
+}
+
+fn relations_named(names: &[ast::ObjectName], catalog: &Catalog) -> Result<Vec<Name>, SqlError> {
+    let names = names.iter().map(|name| relation_named(name, catalog));
+    names.collect()
+}
+
+fn type_named(name: &ast::ObjectName, catalog: &Catalog) -> Result<Name, SqlError> {
+    let (schema, name) = split_name(name)?;
+    let name = catalog.types.resolve(schema.as_deref(), &name);
+    needs::note(Need::of(&name, Rights::NONE));
+    Ok(name)
+}
+
+/// The name of something that a statement makes.
+fn new_name(name: &ast::ObjectName, catalog: &Catalog) -> Result<Name, SqlError> {
+    let (schema, name) = split_name(name)?;
+    check_name(&name)?;
+    catalog.resolve_new(schema.as_deref(), &name)
+}
+
 /// `LOCK TABLE`. Nobody can change a table here while a transaction reads it without that one noticing, so a lock that only
 /// says so has nothing to do. It doesn't keep others from `TRUNCATE` either: reading the table then fails with 40001.
 fn plan_lock(lock: &ast::Lock, catalog: &Catalog) -> Result<Plan, SqlError> {
     for table in &lock.tables {
         check_maintained(Some(&table.name), &[], catalog)?;
-        let (schema, name) = split_name(&table.name)?;
-        if schema.is_none_or(|schema| schema == "public") && catalog.has(&name) {
+        let name = relation_named(&table.name, catalog)?;
+        if catalog.has(&name) {
             needs::note(Need::of(&name, Rights::SELECT));
         }
     }
@@ -310,17 +330,13 @@ fn check_maintained(
         return Ok(());
     };
     let (schema, name) = split_name(name)?;
-    let is_public = schema.as_deref().is_none_or(|schema| schema == "public");
-    let found = match (
-        is_public,
-        catalog.table(&name),
-        catalog.view(Some("public"), &name),
-    ) {
-        (true, Some(table), _) => table.columns.as_slice(),
-        (true, _, Some(view)) => view.new.columns.as_slice(),
-        _ => match SchemaTable::find(schema.as_deref(), &name) {
+    let known = catalog.resolve(schema.as_deref(), &name);
+    let found = match (catalog.table(&known), catalog.view(&known)) {
+        (Some(table), _) => table.columns.as_slice(),
+        (_, Some(view)) => view.new.columns.as_slice(),
+        _ => match catalog.system_table(schema.as_deref(), &name) {
             Some(table) => table.columns.as_slice(),
-            None => return Err(SqlError::no_table(&name)),
+            None => return Err(catalog.no_table(&known)),
         },
     };
     for column in columns.iter().map(name_of) {
@@ -622,27 +638,29 @@ pub(crate) fn plan(
         }
         Sql::CreateTable(create) => match &create.query {
             Some(query) => plan_create_table_as(create, query, catalog),
-            None => plan_create_table(create, &catalog.types),
+            None => plan_create_table(create, catalog),
         },
-        Sql::CreateIndex(create) => plan_create_index(create),
-        Sql::CreateView(create) => plan_create_view(sql, create),
-        Sql::Truncate(_) => plan_truncate(sql),
-        Sql::Drop { .. } => plan_drop(sql),
+        Sql::CreateIndex(create) => plan_create_index(create, catalog),
+        Sql::CreateView(create) => plan_create_view(sql, create, catalog),
+        Sql::Truncate(_) => plan_truncate(sql, catalog),
+        Sql::Drop { .. } => plan_drop(sql, catalog),
         Sql::CreateType {
             name,
             representation,
-        } => plan_create_type(sql, name, representation.as_ref()),
-        Sql::AlterType(alter) => plan_alter_type(alter),
+        } => plan_create_type(sql, name, representation.as_ref(), catalog),
+        Sql::CreateSchema { .. } => plan_create_schema(sql),
+        Sql::AlterSchema(alter) => plan_alter_schema(sql, alter),
+        Sql::AlterType(alter) => plan_alter_type(alter, catalog),
         Sql::Comment {
             object_type,
             object_name,
             comment,
             if_exists: false,
-        } => plan_comment(*object_type, object_name, comment.as_ref()),
+        } => plan_comment(*object_type, object_name, comment.as_ref(), catalog),
         Sql::CreateRole(create) => plan_create_user(create),
         Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
-        Sql::Grant(grant) => plan_grant(grant),
-        Sql::Revoke(revoke) => plan_revoke(revoke),
+        Sql::Grant(grant) => plan_grant(grant, catalog),
+        Sql::Revoke(revoke) => plan_revoke(revoke, catalog),
         Sql::AlterDefaultPrivileges(alter) => plan_default_rights(alter),
         Sql::GrantRole(grant) => plan_join(grant),
         Sql::RevokeRole(revoke) => plan_leave(revoke),
@@ -652,8 +670,8 @@ pub(crate) fn plan(
             if_not_exists,
             name,
             sequence_options,
-        } => plan_sequence(name, *if_not_exists, sequence_options, &catalog.types),
-        Sql::AlterIndex { name, operation } => plan_alter_index(name, operation),
+        } => plan_sequence(name, *if_not_exists, sequence_options, catalog),
+        Sql::AlterIndex { name, operation } => plan_alter_index(name, operation, catalog),
         Sql::StartTransaction {
             modes,
             modifier: None,

@@ -1388,6 +1388,43 @@ async fn rights_count_on_all_nodes() {
     }
 }
 
+/// A schema that one node makes, renames or drops counts on the others right away.
+#[tokio::test(flavor = "multi_thread")]
+async fn schemas_are_there_on_all_nodes() {
+    let servers = Servers::start(3).await;
+    let mut nodes = Vec::new();
+    for node in 0..3 {
+        nodes.push(servers.connect(node).await);
+    }
+    for round in 0..6 {
+        let [one, two, three] = [0, 1, 2].map(|n| &nodes[(round + n) % 3]);
+        text(one, "CREATE SCHEMA shop").await.unwrap();
+        let sql = "CREATE TYPE shop.kind AS ENUM ('a', 'b');
+                   CREATE TABLE shop.items (id serial PRIMARY KEY, kind shop.kind DEFAULT 'b')";
+        text(two, sql).await.unwrap();
+        let insert = "INSERT INTO shop.items (kind) VALUES ('a'), (DEFAULT) RETURNING kind";
+        text(three, insert).await.unwrap();
+        text(one, "ALTER SCHEMA shop RENAME TO store")
+            .await
+            .unwrap();
+        let count = "SELECT count(*) FROM store.items WHERE kind <> 'a'::store.kind";
+        assert_eq!(text(two, count).await.unwrap(), "1");
+        text(three, "CREATE TABLE store.more (id int PRIMARY KEY)")
+            .await
+            .unwrap();
+        // The other node may not have heard of the new table.
+        let e = text(two, "DROP SCHEMA store").await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::DEPENDENT_OBJECTS_STILL_EXIST));
+        text(two, "DROP SCHEMA store CASCADE").await.unwrap();
+        let e = text(one, "CREATE TABLE store.t (id int PRIMARY KEY)").await;
+        let e = e.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::INVALID_SCHEMA_NAME), "{e:?}");
+        let e = text(three, "INSERT INTO store.more VALUES (1)").await;
+        let e = e.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
+    }
+}
+
 /// A node that hasn't heard that a table is gone mustn't use what it knows of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_another_node_drops_is_gone() {

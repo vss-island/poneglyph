@@ -289,7 +289,7 @@ pub(in crate::sql) fn of_relation(
                 _ if found.is_everything => Explained::new(format!("Seq Scan on {name}"), vec![]),
                 Some(index) => {
                     let names = newest.names_of_indexes();
-                    let index = names.get(&index).copied().unwrap_or(UNKNOWN);
+                    let index = names.get(&index).map_or(UNKNOWN, |name| name.plain());
                     Explained::new(format!("Index Scan using {index} on {name}"), vec![])
                 }
                 None => {

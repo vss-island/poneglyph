@@ -212,10 +212,15 @@ pub(crate) struct Item {
 pub(crate) struct NamedTable {
     /// The name that qualifies columns, which is the alias if there is one.
     pub name: String,
+    /// The schema that can be in front of that. There is none for an alias, and [`ANY_SCHEMA`] if it isn't known.
+    pub schema: Option<String>,
     pub table: Relation,
     /// The position of the first column among those of all tables.
     pub first: usize,
 }
+
+/// The schema of a table that the query of a view names without one. It could be in another one when the view was made.
+pub(crate) const ANY_SCHEMA: &str = "\0";
 
 /// Several columns with the same name that count as one.
 #[derive(Clone)]
@@ -238,8 +243,10 @@ impl Scope {
     }
 
     pub fn of_relation(name: &str, table: Relation) -> Self {
+        let has_alias = !matches!(&table, Relation::Table(t) if t.name.plain() == name);
         let table = NamedTable {
             name: name.into(),
+            schema: (!has_alias).then(|| table.schema().into()),
             table,
             first: 0,
         };
@@ -417,7 +424,7 @@ impl<'a> Binder<'a> {
             scope,
             grouping: None,
             tables,
-            types: tables.map_or(Types::none(), |tables| &tables.catalog.types),
+            types: tables.map_or(Types::none(), |tables| tables.types),
             subqueries: Vec::new(),
             is_searching: false,
             lists_labels: false,
@@ -637,12 +644,18 @@ impl<'a> Binder<'a> {
         }
         match ast {
             ast::Expr::Nested(e) => self.bind(e),
-            // Unlike `current_user`, the parser takes it for a column.
+            // Unlike `current_user`, the parser takes these for columns.
             ast::Expr::Identifier(name)
                 if name.quote_style.is_none()
                     && name.value.eq_ignore_ascii_case("current_role") =>
             {
                 Ok(name_of_role(CatalogFunction::CurrentUser))
+            }
+            ast::Expr::Identifier(name)
+                if name.quote_style.is_none()
+                    && name.value.eq_ignore_ascii_case("current_schema") =>
+            {
+                Ok(name_of_role(CatalogFunction::CurrentSchema))
             }
             ast::Expr::Identifier(name) => self.bind_column(ast, None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -1309,7 +1322,7 @@ impl<'a> Binder<'a> {
         name: &str,
     ) -> Result<Option<usize>, SqlError> {
         let has = |scope: &Scope| match table {
-            Some((schema, table)) => Ok(find_table(scope, schema, table).is_some()),
+            Some((schema, table)) => Ok(find_table(scope, schema, table)?.is_some()),
             None => Ok::<_, SqlError>(scope.find(name)?.is_some()),
         };
         if has(&self.scope)? {
@@ -2221,7 +2234,7 @@ impl<'a> Binder<'a> {
                 Ok(Typed::new(Expr::Const(Value::Array(labels)), ty))
             }
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
-            ("current_schema", 0) => text("public"),
+            ("current_schema", 0) => Ok(name_of_role(CatalogFunction::CurrentSchema)),
             // Tools ask before they write, because a copy of a Postgres server can't.
             ("pg_is_in_recovery", 0) => Ok(Typed::new(Expr::Const(Value::Bool(false)), Type::Bool)),
             ("current_user" | "current_role" | "user", 0) => {
@@ -2469,13 +2482,10 @@ impl<'a> Binder<'a> {
             ("to_regtype", 1) => (Call::Of(F::TypeOrNull), &[TEXT][..], TYPE),
             ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
             ("pg_table_is_visible", 1) => (Call::Of(F::IsVisible), &[OID][..], Type::Bool),
-            (
-                "pg_type_is_visible"
-                | "pg_function_is_visible"
-                | "pg_collation_is_visible"
-                | "pg_opclass_is_visible",
-                1,
-            ) => (Call::Always(Value::Bool(true)), &[OID][..], Type::Bool),
+            ("pg_type_is_visible", 1) => (Call::Of(F::TypeIsVisible), &[OID][..], Type::Bool),
+            ("pg_function_is_visible" | "pg_collation_is_visible" | "pg_opclass_is_visible", 1) => {
+                (Call::Always(Value::Bool(true)), &[OID][..], Type::Bool)
+            }
             ("pg_get_indexdef", 1 | 3) => {
                 let types = &[OID, Type::Int4, Type::Bool][..args.len()];
                 (Call::Of(F::IndexDefinition), types, TEXT)
@@ -3222,7 +3232,7 @@ pub(crate) fn table_of<'a>(
     schema: Option<&str>,
     name: &str,
 ) -> Result<&'a NamedTable, SqlError> {
-    find_table(scope, schema, name).ok_or_else(|| {
+    find_table(scope, schema, name)?.ok_or_else(|| {
         let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
         let message = format!("missing FROM-clause entry for table \"{schema}{name}\"");
         SqlError::new(code::NO_TABLE, message)
@@ -3230,9 +3240,29 @@ pub(crate) fn table_of<'a>(
 }
 
 /// Finds a table by the name in front of a column.
-fn find_table<'s>(scope: &'s Scope, schema: Option<&str>, name: &str) -> Option<&'s NamedTable> {
-    let found = scope.table(name);
-    found.filter(|t| schema.is_none_or(|s| s == t.table.schema()))
+fn find_table<'s>(
+    scope: &'s Scope,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<Option<&'s NamedTable>, SqlError> {
+    let has_schema = |t: &&NamedTable| t.name == name && t.schema.as_deref() == schema;
+    // One whose schema isn't known is only meant if no other table fits.
+    let schema = schema.map(|schema| match scope.tables().any(|t| has_schema(&t)) {
+        true => schema,
+        false => ANY_SCHEMA,
+    });
+    let is_it = |t: &&NamedTable| {
+        t.name == name && schema.is_none_or(|schema| t.schema.as_deref() == Some(schema))
+    };
+    let mut found = scope.tables().filter(is_it);
+    let first = found.next();
+    match found.next() {
+        Some(_) => {
+            let message = format!("table reference \"{name}\" is ambiguous");
+            Err(SqlError::new(code::AMBIGUOUS_ALIAS, message))
+        }
+        None => Ok(first),
+    }
 }
 
 fn null() -> Typed {
@@ -3689,10 +3719,8 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
         }
         DataType::Custom(name, modifiers)
             if modifiers.is_empty()
-                && let Ok((None | Some("public"), name)) = split_name(name)
-                    .as_ref()
-                    .map(|(s, name)| (s.as_deref(), name))
-                && let Some(made) = types.get(name) =>
+                && let Ok((schema, name)) = split_name(name)
+                && let Some(made) = types.find(schema.as_deref(), &name) =>
         {
             (Type::Enum(made.ty), Limit::None)
         }

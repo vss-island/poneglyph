@@ -285,8 +285,12 @@ struct Listing<'a> {
 }
 
 impl SchemaTable {
-    /// The same as [`Self::row`], but with the only names that databases and schemas can have.
-    pub(super) fn information_row<const N: usize>(&self, values: [(&str, Value); N]) -> Vec<Value> {
+    /// The same as [`Self::row`], but with the only name that a database can have, and this one for all schemas.
+    pub(super) fn information_row<const N: usize>(
+        &self,
+        schema: &str,
+        values: [(&str, Value); N],
+    ) -> Vec<Value> {
         let mut row = self.row([]);
         for (column, value) in self.columns.iter().zip(&mut row) {
             if !column.not_null {
@@ -295,7 +299,7 @@ impl SchemaTable {
             if column.name.ends_with("_catalog") {
                 *value = text(DATABASE_NAME);
             } else if column.name.ends_with("_schema") {
-                *value = text("public");
+                *value = text(schema);
             }
         }
         for (name, value) in values {
@@ -331,29 +335,35 @@ impl System {
             "table_privileges" | "role_table_grants" => self.table_privileges(table),
             "column_privileges" | "role_column_grants" => self.column_privileges(table),
             "applicable_roles" => self.applicable_roles(table),
-            "character_sets" => vec![table.information_row([
-                ("character_set_name", text("UTF8")),
-                ("character_repertoire", text("UCS")),
-                ("form_of_use", text("UTF8")),
-                ("default_collate_schema", text("pg_catalog")),
-                ("default_collate_name", text("C")),
-            ])],
+            "character_sets" => vec![table.information_row(
+                "pg_catalog",
+                [
+                    ("character_set_name", text("UTF8")),
+                    ("character_repertoire", text("UCS")),
+                    ("form_of_use", text("UTF8")),
+                    ("default_collate_schema", text("pg_catalog")),
+                    ("default_collate_name", text("C")),
+                ],
+            )],
             _ => Vec::new(),
         }
     }
 
     fn definitions_of_views(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.views().map(|view| {
-            table.information_row([
-                ("table_name", text(&view.name)),
-                ("view_definition", text(&self.definition(view))),
-                ("check_option", text("NONE")),
-                ("is_updatable", yes(false)),
-                ("is_insertable_into", yes(false)),
-                ("is_trigger_updatable", yes(false)),
-                ("is_trigger_deletable", yes(false)),
-                ("is_trigger_insertable_into", yes(false)),
-            ])
+            table.information_row(
+                view.name.schema(),
+                [
+                    ("table_name", text(view.name.plain())),
+                    ("view_definition", text(&self.definition(view))),
+                    ("check_option", text("NONE")),
+                    ("is_updatable", yes(false)),
+                    ("is_insertable_into", yes(false)),
+                    ("is_trigger_updatable", yes(false)),
+                    ("is_trigger_deletable", yes(false)),
+                    ("is_trigger_insertable_into", yes(false)),
+                ],
+            )
         });
         rows.collect()
     }
@@ -362,12 +372,15 @@ impl System {
         let rows = self.tables_by_name().into_iter().map(|listed| {
             let is_view = matches!(listed, Listed::View(_));
             let kind = if is_view { "VIEW" } else { "BASE TABLE" };
-            table.information_row([
-                ("table_name", text(listed.name())),
-                ("table_type", text(kind)),
-                ("is_insertable_into", yes(!is_view)),
-                ("is_typed", yes(false)),
-            ])
+            table.information_row(
+                listed.schema(),
+                [
+                    ("table_name", text(listed.name())),
+                    ("table_type", text(kind)),
+                    ("is_insertable_into", yes(!is_view)),
+                    ("is_typed", yes(false)),
+                ],
+            )
         });
         rows.collect()
     }
@@ -383,43 +396,46 @@ impl System {
             let columns = columns.iter().enumerate();
             for (index, column) in columns.filter(|(_, column)| !column.is_dropped()) {
                 let nullable = if column.never_null() { "NO" } else { "YES" };
-                let mut row = table.information_row([
-                    ("table_name", text(name)),
-                    ("column_name", text(&column.name)),
-                    ("ordinal_position", number(index + 1)),
-                    ("is_nullable", text(nullable)),
-                    (
-                        "data_type",
-                        text(match column.ty.element() {
-                            Some(_) => "ARRAY",
-                            None if column.ty.enumeration().is_some() => "USER-DEFINED",
-                            None => type_of(column).title,
-                        }),
-                    ),
-                    (
-                        "udt_name",
-                        text(&match column.ty.element() {
-                            Some(_) => format!("_{}", type_of(column).name),
-                            None => type_of(column).name.into(),
-                        }),
-                    ),
-                    (
-                        "udt_schema",
-                        text(match column.ty.enumeration() {
-                            Some(_) => "public",
-                            None => "pg_catalog",
-                        }),
-                    ),
-                    ("dtd_identifier", text(&(index + 1).to_string())),
-                    ("is_self_referencing", text("NO")),
-                    ("is_identity", text("NO")),
-                    ("identity_cycle", text("NO")),
-                    ("is_generated", text("NEVER")),
-                    (
-                        "is_updatable",
-                        text(if of.is_some() { "YES" } else { "NO" }),
-                    ),
-                ]);
+                let mut row = table.information_row(
+                    name.schema(),
+                    [
+                        ("table_name", text(name.plain())),
+                        ("column_name", text(&column.name)),
+                        ("ordinal_position", number(index + 1)),
+                        ("is_nullable", text(nullable)),
+                        (
+                            "data_type",
+                            text(match column.ty.element() {
+                                Some(_) => "ARRAY",
+                                None if column.ty.enumeration().is_some() => "USER-DEFINED",
+                                None => type_of(column).title,
+                            }),
+                        ),
+                        (
+                            "udt_name",
+                            text(&match column.ty.element() {
+                                Some(_) => format!("_{}", type_of(column).name),
+                                None => type_of(column).name.into(),
+                            }),
+                        ),
+                        (
+                            "udt_schema",
+                            text(match column.ty.enumeration() {
+                                Some(ty) => ty.definition().name.schema(),
+                                None => "pg_catalog",
+                            }),
+                        ),
+                        ("dtd_identifier", text(&(index + 1).to_string())),
+                        ("is_self_referencing", text("NO")),
+                        ("is_identity", text("NO")),
+                        ("identity_cycle", text("NO")),
+                        ("is_generated", text("NEVER")),
+                        (
+                            "is_updatable",
+                            text(if of.is_some() { "YES" } else { "NO" }),
+                        ),
+                    ],
+                );
                 for (name, value) in sizes(column) {
                     table.set(&mut row, name, Value::Int(value));
                 }
@@ -457,11 +473,9 @@ impl System {
     }
 
     fn schemata(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let rows = SCHEMAS.iter().map(|(oid, name)| {
-            let owner = match *oid {
-                PUBLIC => self.common.schema.owner,
-                _ => Role::FIRST,
-            };
+        let rows = self.schemas_by_oid().into_iter().map(|(name, schema)| {
+            let access = schema.access.as_ref();
+            let owner = access.map_or(Role::FIRST, |access| access.owner);
             table.row([
                 ("catalog_name", text(DATABASE_NAME)),
                 ("schema_name", text(name)),
@@ -491,18 +505,21 @@ impl System {
                 Type::Int4 => 32,
                 _ => 64,
             };
-            table.information_row([
-                ("sequence_name", text(&sequence.name)),
-                ("data_type", text(sequence.ty.name())),
-                ("numeric_precision", Value::Int(precision)),
-                ("numeric_precision_radix", Value::Int(2)),
-                ("numeric_scale", Value::Int(0)),
-                ("start_value", text(&options.start.to_string())),
-                ("minimum_value", text(&min.to_string())),
-                ("maximum_value", text(&max.to_string())),
-                ("increment", text(&options.increment.to_string())),
-                ("cycle_option", yes(options.cycles)),
-            ])
+            table.information_row(
+                sequence.name.schema(),
+                [
+                    ("sequence_name", text(sequence.name.plain())),
+                    ("data_type", text(sequence.ty.name())),
+                    ("numeric_precision", Value::Int(precision)),
+                    ("numeric_precision_radix", Value::Int(2)),
+                    ("numeric_scale", Value::Int(0)),
+                    ("start_value", text(&options.start.to_string())),
+                    ("minimum_value", text(&min.to_string())),
+                    ("maximum_value", text(&max.to_string())),
+                    ("increment", text(&options.increment.to_string())),
+                    ("cycle_option", yes(options.cycles)),
+                ],
+            )
         });
         rows.collect()
     }
@@ -512,10 +529,10 @@ impl System {
             let (of, name) = match constraint {
                 Constraint::Key(oid) => {
                     let index = self.index(*oid)?;
-                    (&index.table, &index.name)
+                    (&index.table, index.name.plain())
                 }
-                Constraint::Check(of, check) => (of, &check.name),
-                Constraint::Reference(of, reference) => (of, &reference.name),
+                Constraint::Check(of, check) => (of, check.name.as_str()),
+                Constraint::Reference(of, reference) => (of, reference.name.as_str()),
             };
             Some(Listing {
                 of,
@@ -531,8 +548,9 @@ impl System {
             let columns = of
                 .visible_columns()
                 .filter(|(_, column)| column.never_null());
+            let schema = self.schema_oid(of.name.schema());
             columns.map(move |(index, column)| {
-                let name = format!("{PUBLIC}_{oid}_{}_not_null", index + 1);
+                let name = format!("{schema}_{oid}_{}_not_null", index + 1);
                 (name, &**of, column)
             })
         })
@@ -540,14 +558,17 @@ impl System {
 
     fn table_constraints(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let row = |name: &str, of: &Table, kind, deferral| {
-            table.information_row([
-                ("constraint_name", text(name)),
-                ("table_name", text(&of.name)),
-                ("constraint_type", text(kind)),
-                ("is_deferrable", yes(deferral != Deferral::Never)),
-                ("initially_deferred", yes(deferral == Deferral::Initially)),
-                ("enforced", yes(true)),
-            ])
+            table.information_row(
+                of.name.schema(),
+                [
+                    ("constraint_name", text(name)),
+                    ("table_name", text(of.name.plain())),
+                    ("constraint_type", text(kind)),
+                    ("is_deferrable", yes(deferral != Deferral::Never)),
+                    ("initially_deferred", yes(deferral == Deferral::Initially)),
+                    ("enforced", yes(true)),
+                ],
+            )
         };
         let named = self.listed_constraints().map(|listing| {
             let (kind, deferral) = match listing.constraint {
@@ -596,12 +617,15 @@ impl System {
                 Constraint::Check(..) => continue,
             };
             for (place, column) in columns.iter().enumerate() {
-                let mut row = table.information_row([
-                    ("constraint_name", text(name)),
-                    ("table_name", text(&of.name)),
-                    ("column_name", text(&of.columns[*column].name)),
-                    ("ordinal_position", number(place + 1)),
-                ]);
+                let mut row = table.information_row(
+                    of.name.schema(),
+                    [
+                        ("constraint_name", text(name)),
+                        ("table_name", text(of.name.plain())),
+                        ("column_name", text(&of.columns[*column].name)),
+                        ("ordinal_position", number(place + 1)),
+                    ],
+                );
                 if let Some(Some(other)) = places.get(place) {
                     table.set(&mut row, "position_in_unique_constraint", number(other + 1));
                 }
@@ -629,11 +653,15 @@ impl System {
             columns.sort_unstable();
             columns.dedup();
             rows.extend(columns.into_iter().map(|column| {
-                table.information_row([
-                    ("table_name", text(&of.name)),
-                    ("column_name", text(&of.columns[column].name)),
-                    ("constraint_name", text(listing.name)),
-                ])
+                table.information_row(
+                    of.name.schema(),
+                    [
+                        ("table_name", text(of.name.plain())),
+                        ("column_name", text(&of.columns[column].name)),
+                        ("constraint_schema", text(listing.of.name.schema())),
+                        ("constraint_name", text(listing.name)),
+                    ],
+                )
             }));
         }
         rows
@@ -646,10 +674,14 @@ impl System {
                 Constraint::Reference(_, reference) => &reference.table,
                 Constraint::Check(..) => return None,
             };
-            Some(table.information_row([
-                ("table_name", text(of)),
-                ("constraint_name", text(listing.name)),
-            ]))
+            Some(table.information_row(
+                of.schema(),
+                [
+                    ("table_name", text(of.plain())),
+                    ("constraint_schema", text(listing.of.name.schema())),
+                    ("constraint_name", text(listing.name)),
+                ],
+            ))
         });
         rows.collect()
     }
@@ -661,19 +693,23 @@ impl System {
             };
             let (_, other) = self.table(&reference.table)?;
             let rule = |action: Action| text(action.sql().unwrap_or("NO ACTION"));
-            let mut row = table.information_row([
-                ("constraint_name", text(listing.name)),
-                ("match_option", text("NONE")),
-                ("update_rule", rule(reference.on_update)),
-                ("delete_rule", rule(reference.on_delete)),
-            ]);
+            let mut row = table.information_row(
+                listing.of.name.schema(),
+                [
+                    ("constraint_name", text(listing.name)),
+                    ("match_option", text("NONE")),
+                    ("update_rule", rule(reference.on_update)),
+                    ("delete_rule", rule(reference.on_delete)),
+                ],
+            );
             let index = index_referred(reference, other);
             // It can also refer to an index that isn't a constraint.
             if let (true, Some(index)) = (self.constraints.contains_key(&index), self.index(index))
             {
+                let (schema, name) = (index.name.schema(), index.name.plain());
                 table.set(&mut row, "unique_constraint_catalog", text(DATABASE_NAME));
-                table.set(&mut row, "unique_constraint_schema", text("public"));
-                table.set(&mut row, "unique_constraint_name", text(&index.name));
+                table.set(&mut row, "unique_constraint_schema", text(schema));
+                table.set(&mut row, "unique_constraint_name", text(name));
             }
             Some(row)
         });
@@ -681,16 +717,17 @@ impl System {
     }
 
     fn conditions(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let row = |name: &str, sql: &str| {
-            table.information_row([("constraint_name", text(name)), ("check_clause", text(sql))])
+        let row = |of: &Table, name: &str, sql: &str| {
+            let values = [("constraint_name", text(name)), ("check_clause", text(sql))];
+            table.information_row(of.name.schema(), values)
         };
         let named = self.listed_constraints().filter_map(|listing| {
             let sql = self.constraint_sql(listing.constraint);
-            Some(row(listing.name, sql.strip_prefix("CHECK ")?))
+            Some(row(listing.of, listing.name, sql.strip_prefix("CHECK ")?))
         });
-        let not_nulls = self
-            .not_nulls()
-            .map(|(name, _, column)| row(&name, &format!("{} IS NOT NULL", quoted(&column.name))));
+        let not_nulls = self.not_nulls().map(|(name, of, column)| {
+            row(of, &name, &format!("{} IS NOT NULL", quoted(&column.name)))
+        });
         named.chain(not_nulls).collect()
     }
 
@@ -701,7 +738,14 @@ impl System {
             names.sort_unstable();
             names.dedup();
             rows.extend(names.into_iter().map(|name| {
-                table.information_row([("view_name", text(&view.name)), ("table_name", text(name))])
+                table.information_row(
+                    view.name.schema(),
+                    [
+                        ("view_name", text(view.name.plain())),
+                        ("table_schema", text(name.schema())),
+                        ("table_name", text(name.plain())),
+                    ],
+                )
             }));
         }
         rows

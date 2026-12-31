@@ -43,7 +43,7 @@ RESET ROLE;
 | Tables and views | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`. `TRIGGER` can be given too, but there are no triggers |
 | Single columns | `INSERT (a, b)`, `UPDATE (a)`, `REFERENCES (a)` |
 | Sequences | `USAGE`, `SELECT`, `UPDATE`. A `serial` column needs `USAGE` on its sequence, and an identity column needs nothing |
-| `SCHEMA public` | `USAGE`, which everybody has at first, and `CREATE`, which only superusers have at first |
+| [Schemas](schemas.md) | `USAGE`, which everybody has on `public` at first, and `CREATE`, which only the owner and superusers have at first |
 | `DATABASE poneglyph` | `CONNECT`, which everybody has at first, `CREATE` and `TEMPORARY` |
 
 - `UPDATE … WHERE` and `DELETE … WHERE` also need `SELECT`, because they read, and so does `RETURNING`.

@@ -633,7 +633,7 @@ pub(super) fn expand_wildcards(
             for (index, c) in t.table.columns().iter().enumerate() {
                 if !c.is_dropped() && item.is_none_or(|item| !item.is_hidden(t.first + index)) {
                     let name = t.table.name_of_position(index);
-                    result.push((qualified(&t.name, &name), c.name.clone()));
+                    result.push((qualified(t, &name), c.name.clone()));
                 }
             }
         };
