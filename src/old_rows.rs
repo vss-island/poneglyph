@@ -161,8 +161,10 @@ impl OldRows {
 
     /// Notes that `row` was replaced or deleted at a time.
     pub fn add(&mut self, key: &RowKey, row: Row, at: Time) {
-        // A part goes away as a whole, so it can't be large.
-        let is_full = |part: &Part| part.rows.len() >= PART || part.size >= self.max_size / 8;
+        // A part goes away as a whole, so it can't be large. But a read looks into each of them, so there can't be many
+        // either while more is kept.
+        let most = self.limit() / 8;
+        let is_full = |part: &Part| part.rows.len() >= PART || part.size >= most;
         if self.parts.back().is_none_or(is_full) {
             self.parts.push_back(Part::default());
         }
@@ -518,10 +520,28 @@ mod tests {
         }
         // Many that are noted late.
         let mut old = OldRows::new(1_000, t(0));
+        // Other tests can have pins too.
+        old.pinned = 1;
         for at in (1_000..1_003).chain(1..100) {
             old.add(&key(1, 1), row(at - 1), t(at));
             assert!(old.parts.len() <= 5, "{} parts", old.parts.len());
         }
+    }
+
+    #[test]
+    fn a_read_has_few_parts_to_look_into() {
+        let mut old = OldRows::new(1 << 16, t(0));
+        old.pinned = 4;
+        // All changes are later than this one, and than those of other tests.
+        let pin = Pin::new(t(1_000_000));
+        for at in 1_000_001..1_000_200 {
+            let mut row = row(at - 1);
+            row.value = vec![0; 15_000].into();
+            old.add(&key(1, at as u8), row, t(at));
+            assert!(old.parts.len() <= 10, "{} parts", old.parts.len());
+        }
+        assert!(old.size > 3 << 16);
+        drop(pin);
     }
 
     #[test]
