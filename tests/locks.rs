@@ -391,6 +391,59 @@ async fn who_listens_hears_what_others_have_committed() {
     run(&c, "NOTIFY x").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_hears_what_was_rolled_back() {
+    let server = Server::start(2);
+    let ((_a, mut heard), b) = tokio::join!(
+        async {
+            let (client, heard) = listener(&server).await;
+            run(&client, "LISTEN jobs").await;
+            (client, heard)
+        },
+        server.connect()
+    );
+    run(
+        &b,
+        "CREATE TABLE p (id int PRIMARY KEY);
+         CREATE TABLE t (n int REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    for (sql, code) in [
+        ("NOTIFY jobs, 'bad'; LISTEN x; SELECT 1 / 0", "22012"),
+        ("NOTIFY jobs, 'bad'; INSERT INTO t VALUES (1)", "23503"),
+        ("SELECT pg_notify('jobs', 'bad'); SELECT nothing", "42703"),
+        (
+            "BEGIN; NOTIFY jobs, 'bad'; INSERT INTO t VALUES (1); COMMIT",
+            "23503",
+        ),
+    ] {
+        assert_eq!(fails(&b, sql).await, code, "{sql}");
+        // Several statements begin their transaction before the first one runs.
+        run(&b, "SELECT 1; SELECT 2").await;
+    }
+    let listening = numbers(&b, "SELECT count(*) FROM pg_listening_channels()").await;
+    assert_eq!(listening, ["0"]);
+    run(&b, "NOTIFY jobs, 'good'").await;
+    let (_, said, _) = timeout(SOON, heard.recv()).await.unwrap().unwrap();
+    assert_eq!(said, "good");
+}
+
+/// Messages of others don't keep a connection that does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_only_listens_is_idle() {
+    let server = Server::start(1);
+    let (a, mut heard) = listener(&server).await;
+    let b = server.connect().await;
+    run(&a, "LISTEN jobs; SET idle_session_timeout = 500").await;
+    let start = Instant::now();
+    while !a.is_closed() {
+        assert!(start.elapsed() < SOON);
+        run(&b, "NOTIFY jobs").await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(heard.recv().await.is_some());
+}
+
 /// A statement runs again if somebody else has changed its rows meanwhile. What it does with locks counts only once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_that_runs_again_takes_each_lock_once() {

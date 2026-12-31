@@ -238,3 +238,39 @@ CREATE INDEX ffi ON ff (a) WITH (fillfactor = 70)
 
 statement error (22023)
 CREATE INDEX ffi2 ON ff (a) WITH (fillfactor = 1)
+
+# Until the first query, a transaction can still get the right to write.
+statement ok
+SET default_transaction_read_only = on
+
+statement ok
+BEGIN
+
+statement ok
+SET TRANSACTION READ WRITE
+
+statement ok
+CREATE TABLE late (a int PRIMARY KEY)
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM late
+----
+0
+
+statement error (25001)
+SET TRANSACTION READ WRITE
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET default_transaction_read_only
+
+statement ok
+DROP TABLE late

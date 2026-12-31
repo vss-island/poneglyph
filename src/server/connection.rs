@@ -136,6 +136,8 @@ pub(super) async fn serve_client(
     let mut is_busy = false;
     // It stays the same for all messages, because beginning to wait costs more than going on.
     let mut terminated = pin!(connection.client.terminated());
+    // Since when the client does nothing. What others tell it doesn't count.
+    let mut idle_since = tokio::time::Instant::now();
     loop {
         let is_signing_in = matches!(
             socket.state(),
@@ -171,8 +173,16 @@ pub(super) async fn serve_client(
             let can_hear = matches!(socket.state(), PgWireConnectionState::ReadyForQuery)
                 && matches!(socket.transaction_status(), TransactionStatus::Idle);
             if can_hear {
-                super::send_notices(&mut socket, &connection.client).await?;
-                socket.flush().await?;
+                let send = async {
+                    super::send_notices(&mut socket, &connection.client).await?;
+                    socket.flush().await
+                };
+                tokio::select! {
+                    biased;
+                    sent = send => sent?,
+                    // It doesn't read them, so there is no way to say that this is the end.
+                    () = &mut terminated => return Ok(()),
+                }
             }
             let read = read_more(socket.get_mut(), &mut buffer);
             let count = if is_signing_in {
@@ -187,7 +197,7 @@ pub(super) async fn serve_client(
                     count = read => Ok(count?),
                     () = connection.client.mailbox.arrived(), if can_hear => continue,
                     () = &mut terminated => Err(None),
-                    error = idle(limit) => Err(Some(error)),
+                    error = idle(idle_since, limit) => Err(Some(error)),
                 };
                 match error {
                     Ok(count) => count,
@@ -203,6 +213,7 @@ pub(super) async fn serve_client(
             if count == 0 {
                 return Ok(());
             }
+            idle_since = tokio::time::Instant::now();
             continue;
         };
         if matches!(message, PgWireFrontendMessage::Terminate(_)) {
@@ -252,6 +263,7 @@ pub(super) async fn serve_client(
         if is_cancel {
             return Ok(());
         }
+        idle_since = tokio::time::Instant::now();
         let is_ready = matches!(socket.state(), PgWireConnectionState::ReadyForQuery);
         if is_last && is_ready && std::mem::take(&mut is_busy) {
             connection
@@ -268,10 +280,10 @@ pub(super) fn ended() -> PgWireError {
 }
 
 /// Ends when the client has done nothing for too long, if there is a limit.
-async fn idle(limit: Option<(Duration, SqlError)>) -> SqlError {
+async fn idle(since: tokio::time::Instant, limit: Option<(Duration, SqlError)>) -> SqlError {
     match limit {
         Some((limit, error)) => {
-            tokio::time::sleep(limit).await;
+            tokio::time::sleep_until(since + limit).await;
             error
         }
         None => std::future::pending().await,

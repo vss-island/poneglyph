@@ -860,7 +860,11 @@ fn plan_as_it_is(
             ast::CloseCursor::All => None,
             ast::CloseCursor::Specific { name } => Some(name_of(name)),
         })),
-        Sql::LISTEN { channel } => Ok(Plan::Say(Event::Listen(name_of(channel).into()))),
+        Sql::LISTEN { channel } => {
+            // Nobody could say anything there if the name is too long.
+            let Notice { channel, .. } = Notice::new(&name_of(channel), "")?;
+            Ok(Plan::Say(Event::Listen(channel)))
+        }
         Sql::UNLISTEN { channel } => Ok(Plan::Say(match channel.quote_style {
             None if channel.value == "*" => Event::UnlistenAll,
             _ => Event::Unlisten(name_of(channel).into()),

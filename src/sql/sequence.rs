@@ -818,7 +818,7 @@ impl Numbers {
         }
     }
 
-    /// `pg_table_size` and the like. `None` if there is no such table.
+    /// `pg_table_size` and the like. Something that isn't there has the size 0.
     fn size_of(&self, of: SizeOf, catalog: &Catalog, args: &[Value]) -> Result<Value, SqlError> {
         let numbers = match (of, args) {
             (SizeOf::Database, [Value::Text(name)]) if name != DATABASE_NAME => {

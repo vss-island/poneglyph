@@ -780,7 +780,10 @@ impl Session {
     pub fn fail(&mut self) {
         self.copy = None;
         match &mut self.transaction {
-            Some(open) if open.implicit => self.transaction = None,
+            Some(open) if open.implicit => {
+                self.transaction = None;
+                self.numbers.events.go_back(0);
+            }
             Some(open) => {
                 open.failed = true;
                 if !open.has_savepoints() {
@@ -793,7 +796,8 @@ impl Session {
                     .map_or(0, |savepoint| savepoint.locks);
                 self.numbers.locks.keep_of_transaction(locks);
             }
-            None => {}
+            // Its commit may have failed.
+            None => self.numbers.events.go_back(0),
         }
     }
 
@@ -901,6 +905,7 @@ impl Session {
         match result {
             Err(e) if self.has_guessed && may_be_wrong_guess(&e) => {
                 self.transaction = None;
+                self.numbers.events.go_back(0);
                 outcomes.clear();
                 if let Some(last_numbers) = last_numbers {
                     self.numbers.set_last(last_numbers);
@@ -1144,10 +1149,6 @@ impl Session {
     async fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
         if interrupt::is_in_statement() {
             return self.run_part(prepared, params).await;
-        }
-        if self.transaction.is_none() {
-            // Of a transaction that has failed.
-            self.numbers.events.go_back(0);
         }
         // Not in each part, which may need what another one has set.
         let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
@@ -1522,7 +1523,8 @@ impl Session {
             Plan::SetTransaction(modes) => {
                 self.set_isolation(modes)?;
                 if let (Some(open), Some(read_only)) = (&mut self.transaction, modes.read_only) {
-                    if open.read_only && !read_only {
+                    let is_late = open.has_begun || open.has_savepoints();
+                    if open.read_only && !read_only && is_late {
                         let message = "a read-only transaction can't be made read-write";
                         return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
                     }
@@ -2703,7 +2705,6 @@ impl Session {
         })
     }
 
-    /// Ends the transaction and makes its writes.
     /// Everybody can know now what the transaction has said.
     fn publish(&self) {
         let events = self.numbers.events.take();
@@ -2711,6 +2712,7 @@ impl Session {
         self.db.channels.publish(owner, &self.client, events);
     }
 
+    /// Ends the transaction and makes its writes.
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
         let receipt = self.commit_and_clear().await?;
         self.publish();
