@@ -2730,3 +2730,21 @@ async fn an_execute_can_be_prepared_itself() {
     run("PREPARE x AS SELECT 'a'").await;
     assert_eq!(code(find().await.unwrap_err()), "0A000");
 }
+
+/// A statement can begin with the old definition of a table and come to its rows when there is a new one. It must notice that,
+/// and begin again.
+#[tokio::test]
+async fn a_table_that_is_altered_during_a_statement_is_planned_again() {
+    let server = Server::start(3);
+    let (one, two) = (server.connect().await, server.connect().await);
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int, b int); INSERT INTO t VALUES (1, 10, 20), (2, 11, 21)";
+    one.batch_execute(sql).await.unwrap();
+    let slow = "SELECT a, b FROM t WHERE (SELECT 1 WHERE pg_sleep(1) IS NOT NULL) = 1 ORDER BY id";
+    let alter = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let sql = "BEGIN; ALTER TABLE t RENAME a TO c; ALTER TABLE t RENAME b TO a; ALTER TABLE t RENAME c TO b; COMMIT";
+        two.batch_execute(sql).await.unwrap();
+    };
+    let (rows, ()) = tokio::join!(text(&one, slow), alter);
+    assert_eq!(rows.unwrap(), "20|10 21|11");
+}

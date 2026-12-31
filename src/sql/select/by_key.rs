@@ -152,11 +152,6 @@ pub(super) fn look(
         return look_by_key(db, select, table, &wanted, (params, now), own);
     }
     let newest = with_newest_indexes(&db.catalog(), table)?;
-    // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
-    // keeps the others as they were, so that isn't rare.
-    if newest.version != table.version {
-        return None;
-    }
     look_by_index(db, select, &newest, &wanted, (params, now), own)
 }
 
