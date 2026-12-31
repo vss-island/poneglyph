@@ -8,7 +8,7 @@ const ROWS_AT_ONCE: u32 = 16;
 
 /// The same for a read that can meet a few large rows, where so many bytes count as another row.
 const STRICT_ROWS_AT_ONCE: u32 = 8;
-const BYTES_PER_ROW: usize = 512;
+pub(crate) const BYTES_PER_ROW: usize = 512;
 
 /// How long a read may go on before it has to pause.
 pub(crate) struct Pace {

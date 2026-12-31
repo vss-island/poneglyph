@@ -1,6 +1,7 @@
 //! Groups and sorts the rows of one shard, and puts the results of all shards together.
 
 use super::*;
+use crate::pace::BYTES_PER_ROW;
 use crate::sql::float::{Double, Real};
 use crate::sql::helpers;
 use crate::sql::interrupt::{self, Steps};
@@ -240,6 +241,12 @@ impl<S: Deref<Target = Select>> Part<S> {
         progress
     }
 
+    /// With `GROUPING SETS`, a row is added to so many groups that it counts as more bytes for [`Pace`](crate::pace::Pace).
+    pub fn work_of_sets(&self) -> usize {
+        let sets = self.select.grouping.as_ref().map_or(0, |g| g.sets.len());
+        sets * BYTES_PER_ROW
+    }
+
     /// Adds a row that isn't from a shard.
     pub fn add(&mut self, row: Row) -> Result<Progress, SqlError> {
         self.steps.next()?;
@@ -301,6 +308,7 @@ impl<S: Deref<Target = Select>> Part<S> {
                 debug_assert!(number.columns().is_empty());
                 compute_into(keys, row, &mut self.key)?;
                 for (number, set) in grouping.sets.iter().enumerate() {
+                    self.steps.next()?;
                     let value = |(i, value): (usize, &Value)| match set.contains(&i) {
                         true => value.clone(),
                         false => Value::Null,

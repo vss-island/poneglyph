@@ -1211,9 +1211,25 @@ async fn huge_expressions_do_not_stop_the_server() {
         text_of(20),
         format!("SELECT ({})", text_of(20)),
         format!("SELECT {columns} FROM ({}) x", text_of(12)),
-        format!("SELECT 1 FROM ({}) x GROUP BY {keys}", text_of(12)),
     ] {
         assert_eq!(failure(&client, &sql).await.0, "54000", "{sql}");
+    }
+    for keys in [keys.clone(), format!("ROLLUP ({keys})")] {
+        let sql = format!("SELECT 1 FROM ({}) x GROUP BY {keys}", text_of(11));
+        let (code, message) = failure(&client, &sql).await;
+        assert_eq!(code, "54000", "{sql}");
+        assert!(message.contains("a row can't have more than"), "{message}");
+    }
+    // Every set of these would have all the keys before it.
+    for list in [
+        format!("ROLLUP (a{})", ", a".repeat(50_000)),
+        format!(
+            "GROUPING SETS (a{})",
+            ", CUBE (a, a, a, a, a, a, a, a, a, a, a, a)".repeat(50)
+        ),
+    ] {
+        let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {list}");
+        assert_eq!(failure(&client, &sql).await.0, "54001");
     }
     // A shard computes this one.
     client

@@ -1,7 +1,7 @@
 //! Reads SQL text: splits it into statements, and finds `BACKUP TO`, `SET CONSTRAINTS`, `ALTER SEQUENCE` and
 //! `CREATE USER`, which the parser doesn't know.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -133,7 +133,7 @@ fn parse_with<T: VisitMut>(
     let tokens = with_items(with_users(with_copies(with_vacuums(with_modes(
         with_explained(tokens),
     )))));
-    let tokens = with_table_queries(tokens);
+    let tokens = with_sets(with_table_queries(tokens));
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(MAX_NESTED)
         .with_tokens_with_locations(tokens);
@@ -890,6 +890,75 @@ pub(super) fn keyword(token: &Token) -> Keyword {
         Token::Word(w) if w.quote_style.is_none() => w.keyword,
         _ => Keyword::NoKeyword,
     }
+}
+
+/// Writes `ROLLUP ((a + b) * 2, (SELECT 1))` as `ROLLUP (((a + b) * 2), ((SELECT 1)))`, also for `CUBE` and `GROUPING SETS`.
+/// The parser takes a parenthesis at the start for that of a list of keys.
+fn with_sets(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    use Keyword::{CUBE, GROUPING, NoKeyword, ROLLUP, SELECT, SETS, VALUES, WITH};
+    /// What is between parentheses.
+    #[derive(Default)]
+    struct List {
+        has_sets: bool,
+        /// Whether there was something of the current item.
+        is_begun: bool,
+        /// Where the current item begins, if that is with a parenthesis.
+        begin: Option<usize>,
+        /// Whether this parenthesis isn't that of a list of keys.
+        is_other: bool,
+    }
+    if !(tokens.iter()).any(|t| matches!(keyword(&t.token), ROLLUP | CUBE | SETS)) {
+        return tokens;
+    }
+    let mut added = HashMap::new();
+    let mut open: Vec<List> = Vec::new();
+    let (mut before_last, mut last) = (NoKeyword, NoKeyword);
+    for (place, token) in tokens.iter().enumerate() {
+        let now = keyword(&token.token);
+        match &token.token {
+            Token::Whitespace(_) => continue,
+            Token::Comma | Token::RParen => {
+                if let Some(list) = open.last_mut() {
+                    if let Some(begin) = list.begin.filter(|_| list.is_other) {
+                        added.insert(begin, Token::LParen);
+                        added.insert(place, Token::RParen);
+                    }
+                    (list.is_begun, list.begin, list.is_other) = (false, None, false);
+                }
+            }
+            token => {
+                let is_query = matches!(now, SELECT | VALUES | WITH);
+                if let [.., around, list] = &mut open[..] {
+                    around.is_other |= is_query && !list.is_begun;
+                }
+                if let Some(list) = open.last_mut() {
+                    if !list.is_begun && list.has_sets && *token == Token::LParen {
+                        list.begin = Some(place);
+                    } else {
+                        list.is_other = true;
+                    }
+                    list.is_begun = true;
+                }
+            }
+        }
+        match &token.token {
+            Token::LParen => open.push(List {
+                has_sets: matches!(last, ROLLUP | CUBE) || last == SETS && before_last == GROUPING,
+                ..List::default()
+            }),
+            Token::RParen => drop(open.pop()),
+            _ => {}
+        }
+        (before_last, last) = (last, now);
+    }
+    let mut new = Vec::with_capacity(tokens.len() + added.len());
+    for (place, token) in tokens.into_iter().enumerate() {
+        if let Some(parenthesis) = added.remove(&place) {
+            new.push(TokenWithSpan::new(parenthesis, token.span));
+        }
+        new.push(token);
+    }
+    new
 }
 
 /// Writes `LIKE ANY (…)` as `~~ ANY (…)`, which means the same and which the parser knows.

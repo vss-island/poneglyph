@@ -265,7 +265,9 @@ impl Select {
     pub fn is_only_distinct(&self) -> bool {
         self.having.is_none()
             && self.grouping.as_ref().is_some_and(|grouping| {
-                grouping.aggregates.is_empty() && grouping.keys.len() == self.output.len()
+                grouping.sets.is_empty()
+                    && grouping.aggregates.is_empty()
+                    && grouping.keys.len() == self.output.len()
             })
             && are_the_first_columns(&self.output)
     }

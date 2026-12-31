@@ -2,7 +2,7 @@
 
 use sqlparser::ast::{self, Expr as Ast};
 
-use super::query::{output_alias, position};
+use super::query::{MAX_OUTPUT, output_alias, position};
 use crate::sql::bind::{Binder, Grouping, Typed, function_name};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
@@ -12,8 +12,8 @@ use crate::sql::value::Type;
 const MAX_SETS: usize = 4096;
 const MAX_CUBE: usize = 12;
 
-/// The expressions of a set.
-type Set<'a> = Vec<&'a Ast>;
+/// The positions of the keys of a set, each one once.
+type Set = Vec<usize>;
 
 /// Resolves the keys. `items` is what the query returns.
 pub(super) fn plan_groups(
@@ -21,44 +21,24 @@ pub(super) fn plan_groups(
     items: &[(Ast, String)],
     binder: &mut Binder,
 ) -> Result<Grouping, SqlError> {
+    let mut keys = Keys {
+        items,
+        grouping: Grouping::default(),
+        binder,
+    };
     let mut sets: Vec<Set> = vec![Vec::new()];
     for e in group_by {
         // A row belongs to each combination of these sets and those before.
-        let more = sets_of(e)?;
-        if sets.len() * more.len() > MAX_SETS {
-            let message = format!("too many grouping sets present (maximum {MAX_SETS})");
-            return Err(SqlError::new(code::TOO_COMPLEX, message));
-        }
-        let combined = sets.iter().flat_map(|set| {
-            more.iter()
-                .map(move |other| set.iter().chain(other).copied().collect())
-        });
+        let more = keys.sets_of(e)?;
+        check_count(sets.len() * more.len())?;
+        let combined = sets
+            .iter()
+            .flat_map(|set| more.iter().map(move |other| union([set, other])));
         sets = combined.collect();
     }
-    let mut result = Grouping::default();
-    // The same expression is most often in several sets.
-    let mut known: Vec<(&Ast, usize)> = Vec::new();
-    for set in sets {
-        let mut keys = Vec::with_capacity(set.len());
-        for e in set {
-            let found = known.iter().find(|(other, _)| std::ptr::eq(*other, e));
-            let key = match found {
-                Some((_, key)) => *key,
-                None => {
-                    let key = add_key(e, items, &mut result, binder)?;
-                    known.push((e, key));
-                    key
-                }
-            };
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        result.sets.push(keys);
-    }
-    if result.sets.len() == 1 {
-        result.sets.clear();
-    } else {
+    let mut result = keys.grouping;
+    if sets.len() > 1 {
+        result.sets = sets;
         // Nobody can write something that is taken for this one.
         result
             .keys
@@ -67,100 +47,153 @@ pub(super) fn plan_groups(
     Ok(result)
 }
 
-fn add_key(
-    e: &Ast,
-    items: &[(Ast, String)],
-    grouping: &mut Grouping,
-    binder: &mut Binder,
-) -> Result<usize, SqlError> {
-    let e = match position(e, items.len(), "GROUP BY")? {
-        Some(index) => &items[index].0,
-        None => output_alias(e, items, binder).unwrap_or(e),
-    };
-    if let Some((_, key)) = grouping.with_subqueries.iter().find(|(key, _)| key == e) {
-        return Ok(*key);
+/// Must be called before the sets are made, because a short text can stand for more of them than fit into the memory.
+fn check_count(sets: usize) -> Result<(), SqlError> {
+    if sets <= MAX_SETS {
+        return Ok(());
     }
-    let before = binder.subqueries.len();
-    let key = binder.bind_key(e)?;
-    let index = grouping.keys.len();
-    if binder.subqueries.len() > before {
-        grouping.with_subqueries.push((e.clone(), index));
-    } else if let Some(known) = grouping.keys.iter().position(|k| k.is_identical(&key)) {
-        return Ok(known);
-    }
-    grouping.keys.push(key);
-    Ok(index)
+    let message = format!("too many grouping sets present (maximum {MAX_SETS})");
+    Err(SqlError::new(code::TOO_COMPLEX, message))
 }
 
-/// What a part of `GROUP BY` stands for. That is one set, unless it is one of the words for several.
-fn sets_of(e: &Ast) -> Result<Vec<Set<'_>>, SqlError> {
-    Ok(match e {
-        Ast::Rollup(list) => rollup(list.iter().map(|set| items_of(set)).collect()),
-        Ast::Cube(list) => cube(list.iter().map(|set| items_of(set)).collect())?,
-        Ast::GroupingSets(list) => {
-            let mut sets = Vec::new();
-            for set in list {
-                match &set[..] {
-                    // Within the others, the parser takes these for functions.
-                    [Ast::Function(f)] if let Some((name, list)) = call_of(f) => {
-                        sets.extend(match name {
-                            "rollup" => rollup(list),
-                            _ => cube(list)?,
-                        });
-                    }
-                    set => sets.push(items_of(set)),
+/// The keys found so far.
+struct Keys<'a, 'b, 'c> {
+    items: &'a [(Ast, String)],
+    grouping: Grouping,
+    binder: &'b mut Binder<'c>,
+}
+
+impl Keys<'_, '_, '_> {
+    /// Returns the position of this key, which can be there already.
+    fn add(&mut self, e: &Ast) -> Result<usize, SqlError> {
+        let e = match position(e, self.items.len(), "GROUP BY")? {
+            Some(index) => &self.items[index].0,
+            None => output_alias(e, self.items, self.binder).unwrap_or(e),
+        };
+        let grouping = &mut self.grouping;
+        if let Some((_, key)) = grouping.with_subqueries.iter().find(|(key, _)| key == e) {
+            return Ok(*key);
+        }
+        let before = self.binder.subqueries.len();
+        let key = self.binder.bind_key(e)?;
+        let index = grouping.keys.len();
+        if self.binder.subqueries.len() > before {
+            grouping.with_subqueries.push((e.clone(), index));
+        } else if let Some(known) = grouping.keys.iter().position(|k| k.is_identical(&key)) {
+            return Ok(known);
+        }
+        if index >= MAX_OUTPUT {
+            let message = format!("a query can have at most {MAX_OUTPUT} keys in GROUP BY");
+            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        }
+        grouping.keys.push(key);
+        Ok(index)
+    }
+
+    /// `(a, b)` is the same as without the parentheses.
+    fn set_of(&mut self, list: &[Ast]) -> Result<Set, SqlError> {
+        let mut set = Vec::new();
+        for mut e in list {
+            while let Ast::Nested(inner) = e {
+                e = inner;
+            }
+            let items = match e {
+                Ast::Tuple(items) => &items[..],
+                e => std::slice::from_ref(e),
+            };
+            for e in items {
+                let key = self.add(e)?;
+                if !set.contains(&key) {
+                    set.push(key);
                 }
             }
-            sets
         }
-        e => vec![items_of(std::slice::from_ref(e))],
-    })
-}
-
-fn rollup(list: Vec<Set>) -> Vec<Set> {
-    let first = |count: usize| list[..count].concat();
-    (0..=list.len()).rev().map(first).collect()
-}
-
-fn cube(list: Vec<Set>) -> Result<Vec<Set>, SqlError> {
-    if list.len() > MAX_CUBE {
-        let message = format!("CUBE is limited to {MAX_CUBE} elements");
-        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        Ok(set)
     }
-    let some = |chosen: usize| {
-        let is_chosen = |(i, _): &(usize, &Set)| chosen >> i & 1 == 1;
-        let chosen = list.iter().enumerate().filter(is_chosen);
-        chosen.flat_map(|(_, set)| set.iter().copied()).collect()
-    };
-    Ok((0..1 << list.len()).rev().map(some).collect())
+
+    /// What a part of `GROUP BY` stands for. That is one set, unless it is one of the words for several.
+    fn sets_of(&mut self, e: &Ast) -> Result<Vec<Set>, SqlError> {
+        let list = match e {
+            Ast::Rollup(list) => return self.rollup(list.iter().map(|set| &set[..])),
+            Ast::Cube(list) => return self.cube(list.iter().map(|set| &set[..])),
+            Ast::GroupingSets(list) => list,
+            e => return Ok(vec![self.set_of(std::slice::from_ref(e))?]),
+        };
+        let mut sets = Vec::new();
+        for set in list {
+            match &set[..] {
+                // Within the others, the parser takes these for functions.
+                [Ast::Function(f)] if let Some((is_cube, list)) = call_of(f) => {
+                    let list = list.into_iter().map(std::slice::from_ref);
+                    sets.extend(match is_cube {
+                        true => self.cube(list)?,
+                        false => self.rollup(list)?,
+                    });
+                }
+                set => sets.push(self.set_of(set)?),
+            }
+            check_count(sets.len())?;
+        }
+        Ok(sets)
+    }
+
+    fn rollup<'e>(
+        &mut self,
+        list: impl ExactSizeIterator<Item = &'e [Ast]>,
+    ) -> Result<Vec<Set>, SqlError> {
+        check_count(list.len() + 1)?;
+        let mut sets = vec![Vec::new()];
+        for more in list {
+            let more = self.set_of(more)?;
+            sets.push(union([&sets[sets.len() - 1], &more]));
+        }
+        sets.reverse();
+        Ok(sets)
+    }
+
+    fn cube<'e>(
+        &mut self,
+        list: impl ExactSizeIterator<Item = &'e [Ast]>,
+    ) -> Result<Vec<Set>, SqlError> {
+        if list.len() > MAX_CUBE {
+            let message = format!("CUBE is limited to {MAX_CUBE} elements");
+            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        }
+        let list = list.map(|set| self.set_of(set));
+        let list = list.collect::<Result<Vec<_>, _>>()?;
+        let some = |chosen: usize| {
+            let is_chosen = |(i, _): &(usize, &Set)| chosen >> i & 1 == 1;
+            let chosen = list.iter().enumerate().filter(is_chosen);
+            union(chosen.map(|(_, set)| set))
+        };
+        Ok((0..1 << list.len()).rev().map(some).collect())
+    }
 }
 
-/// The name and the arguments, if it is `rollup` or `cube`.
-fn call_of(function: &ast::Function) -> Option<(&'static str, Vec<Set<'_>>)> {
-    let name = function_name(&function.name)?;
-    let name = ["rollup", "cube"].into_iter().find(|n| *n == name)?;
+/// The keys of all of these.
+fn union<'a>(sets: impl IntoIterator<Item = &'a Set>) -> Set {
+    let mut all = Vec::new();
+    for key in sets.into_iter().flatten() {
+        if !all.contains(key) {
+            all.push(*key);
+        }
+    }
+    all
+}
+
+/// Whether it is `cube`, and the arguments, if it is `rollup` or `cube`.
+fn call_of(function: &ast::Function) -> Option<(bool, Vec<&Ast>)> {
+    let is_cube = match &*function_name(&function.name)? {
+        "rollup" => false,
+        "cube" => true,
+        _ => return None,
+    };
     let ast::FunctionArguments::List(list) = &function.args else {
         return None;
     };
     let args = list.args.iter().map(|arg| match arg {
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-            Some(items_of(std::slice::from_ref(e)))
-        }
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
         _ => None,
     });
-    Some((name, args.collect::<Option<_>>()?))
-}
-
-/// `(a, b)` is the same as without the parentheses.
-fn items_of(list: &[Ast]) -> Set<'_> {
-    let items = list.iter().flat_map(|mut e| {
-        while let Ast::Nested(inner) = e {
-            e = inner;
-        }
-        match e {
-            Ast::Tuple(items) => &items[..],
-            e => std::slice::from_ref(e),
-        }
-    });
-    items.collect()
+    Some((is_cube, args.collect::<Option<_>>()?))
 }
