@@ -311,7 +311,7 @@ impl<S: Storage, T> Shard<S, T> {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold)?;
             pending.sent_back += u32::from(votes.start_again);
-            if votes.start_again && votes.duplicates.is_empty() {
+            if votes.start_again {
                 pending = match self.hand_over(pending) {
                     Some(pending) => pending,
                     None => return Ok(()),
