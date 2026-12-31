@@ -214,9 +214,18 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.look(key, <[u8]>::to_vec)
+    }
+
+    /// The same for what `take` takes from the value.
+    pub fn look<R>(
+        &self,
+        key: &[u8],
+        take: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, StorageError> {
         for table in self.tables() {
             if let Some(value) = table.get(key) {
-                return Ok(value.map(<[u8]>::to_vec));
+                return Ok(value.map(take));
             }
         }
         let hash = (self.filtered.one)(key).map(run::hash_of);
@@ -226,7 +235,7 @@ impl Store {
             }
             let cursor = run::Cursor::at_or_after(Arc::clone(run), key, Keep::Yes)?;
             if cursor.is_valid() && cursor.entry().0 == key {
-                return Ok(cursor.entry().1.map(<[u8]>::to_vec));
+                return Ok(cursor.entry().1.map(take));
             }
         }
         Ok(None)

@@ -614,9 +614,18 @@ impl State {
     }
 
     pub fn row(&self, key: &RowKey) -> Result<Option<Row>, StorageError> {
-        let found = self.store.get(&entry::row_key(key))?;
+        let found = self.store.look(&entry::row_key(key), to_row)?;
         found
-            .map(|value| to_row(&value).ok_or_else(|| unreadable("a row")))
+            .map(|row| row.ok_or_else(|| unreadable("a row")))
+            .transpose()
+    }
+
+    /// When a row was posted, if there is one.
+    fn posted_at(&self, key: &RowKey) -> Result<Option<Time>, StorageError> {
+        let time = |value: &[u8]| entry::decode_row(value).map(|(at, _)| at);
+        let found = self.store.look(&entry::row_key(key), time)?;
+        found
+            .map(|at| at.ok_or_else(|| unreadable("a row")))
             .transpose()
     }
 
@@ -1259,23 +1268,23 @@ impl State {
     ) -> Result<Result<Option<Time>, Reject>, StorageError> {
         Ok(match write {
             // What a row or a table contains is up to the SQL layer. Here only the key counts.
-            LoggedWrite::InsertRow { key, .. } => Ok(self.row(key)?.map(|r| r.posted_at)),
+            LoggedWrite::InsertRow { key, .. } => Ok(self.posted_at(key)?),
             LoggedWrite::ChangeRow { key, expected, .. } => {
-                match (self.row(key)?.map(|r| r.posted_at), expected) {
+                match (self.posted_at(key)?, expected) {
                     (found, expected) if found == *expected => Ok(None),
                     (_, None) => Err(Reject::AlreadyExists(index)),
                     (_, Some(_)) => Err(Reject::RowChanged(index)),
                 }
             }
-            LoggedWrite::Add { key, .. } => match self.row(key)? {
+            LoggedWrite::Add { key, .. } => match self.posted_at(key)? {
                 Some(_) => Ok(None),
                 None => Err(Reject::RowChanged(index)),
             },
-            LoggedWrite::Unchanged { key, version } => match self.row(key)? {
-                Some(row) if row.posted_at == *version => Ok(None),
+            LoggedWrite::Unchanged { key, version } => match self.posted_at(key)? {
+                Some(posted_at) if posted_at == *version => Ok(None),
                 _ => Err(Reject::RowChanged(index)),
             },
-            LoggedWrite::Exists { key } => match self.row(key)? {
+            LoggedWrite::Exists { key } => match self.posted_at(key)? {
                 Some(_) => Ok(None),
                 None => Err(Reject::Missing(index)),
             },
