@@ -146,7 +146,7 @@ pub(crate) struct Running {
     without_index: bool,
     /// Whether the values of an entry were cut off, so that the order of the entries says nothing.
     is_cut: bool,
-    /// Whether the entries of the index are read as they are now.
+    /// Whether the entries of the index are read as they are now, because nothing is newer.
     by_entries: bool,
     /// `None` before it is known, or nothing if the rows of the entries have to be read.
     covering: Option<Option<Covering>>,
@@ -221,6 +221,10 @@ impl Running {
             by_entries: false,
             covering: None,
         }
+    }
+
+    pub fn scan(&self) -> &Arc<Scan> {
+        &self.scan
     }
 
     /// Runs the same query on several shards as of one moment, without a pause. The scans differ only in what they read.
@@ -343,17 +347,22 @@ impl Running {
             self.seen = Seen::Nothing;
             self.is_cut = false;
             self.without_index = false;
-            self.by_entries = false;
             part.has_new_index |= state.has_other_indexes(table.number, &table.indexes);
             if let Some(Access::Index { index, .. }) = scan.accesses.first() {
                 let usable = state.usable(*index, at);
                 self.without_index = usable != Usable::Yes;
                 part.lacks_index |= usable == Usable::Unknown;
-                self.by_entries = at == Time::MAX && usable == Usable::Yes;
-                if self.by_entries && self.covering.is_none() {
-                    self.covering = Some(Covering::new(table, &scan.select, *index));
-                }
             }
+        }
+        // After a pause, something can have changed.
+        self.by_entries = state.is_same_since(at)
+            && !self.without_index
+            && matches!(scan.accesses.first(), Some(Access::Index { .. }));
+        if self.by_entries
+            && self.covering.is_none()
+            && let Some(Access::Index { index, .. }) = scan.accesses.first()
+        {
+            self.covering = Some(Covering::new(table, &scan.select, *index));
         }
         let accesses = match self.without_index {
             true => &[Access::Everything],

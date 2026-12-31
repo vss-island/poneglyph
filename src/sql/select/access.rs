@@ -138,16 +138,20 @@ pub(super) fn choose_places(
     }
     if own == [Access::Everything]
         && lookup.is_none()
-        && select.filter.is_none()
         && !has_order(None)
-        && let Some(index) = table.indexes.iter().find(|i| has_order(Some(i)))
+        && let Some(index) = table
+            .indexes
+            .iter()
+            .find(|index| has_order(Some(index)) && known.is_all_of(index, select.filter.as_ref()))
     {
+        let everything = || Access::Index {
+            index: index.number,
+            place: None,
+            range: RowRange::default(),
+        };
+        let accesses = known.index_accesses(table, index);
         return Choice {
-            accesses: vec![Access::Index {
-                index: index.number,
-                place: None,
-                range: RowRange::default(),
-            }],
+            accesses: accesses.unwrap_or_else(|| vec![everything()]),
             direction: direction(Some(index)),
             together: None,
         };
@@ -429,6 +433,8 @@ struct KnownValues {
     /// The lowest and highest value of a column, and whether it can have that value itself.
     low: Vec<Option<(Value, bool)>>,
     high: Vec<Option<(Value, bool)>>,
+    /// The columns that must not be null.
+    not_null: Vec<usize>,
     rows: Vec<RowBound>,
 }
 
@@ -447,6 +453,7 @@ impl KnownValues {
             choices: vec![None; count],
             low: vec![None; count],
             high: vec![None; count],
+            not_null: Vec::new(),
             rows: Vec::new(),
         };
         let mut conditions: Vec<&Expr> = filter.into_iter().collect();
@@ -464,6 +471,9 @@ impl KnownValues {
                 Expr::Between(value, low, high) => {
                     known.compare(value, CompareOp::GreaterOrEqual, low);
                     known.compare(value, CompareOp::LessOrEqual, high);
+                }
+                Expr::Not(e) if let Expr::IsNull(e) = &**e => {
+                    known.not_null.extend(column_of(e));
                 }
                 Expr::In(value, list) => {
                     let list = list.iter().map(|e| e.constant()?.ok());
@@ -486,6 +496,19 @@ impl KnownValues {
             }
         }
         known
+    }
+
+    /// Whether nearly all rows match the filter, as far as an index can tell: if it only leaves out the null values of its
+    /// first column.
+    fn is_all_of(&self, index: &TableIndex, filter: Option<&Expr>) -> bool {
+        match filter {
+            None => true,
+            Some(Expr::Not(e)) if matches!(**e, Expr::IsNull(_)) => index
+                .columns
+                .first()
+                .is_some_and(|i| self.not_null.contains(i)),
+            Some(_) => false,
+        }
     }
 
     fn choose(&mut self, column: usize, values: Vec<Value>) {
@@ -689,7 +712,8 @@ impl KnownValues {
             Some(next) => (&self.low[*next], &self.high[*next]),
             None => none,
         };
-        if known.is_empty() && (low, high) == none {
+        let not_null = (rest.first()).is_some_and(|next| self.not_null.contains(next));
+        if known.is_empty() && (low, high) == none && !not_null {
             return None;
         }
         // The columns that decide about the shard can also be known without being in the index.
@@ -705,19 +729,28 @@ impl KnownValues {
             });
             Some(place_of(values.collect::<Option<Vec<_>>>()?.into_iter()))
         };
-        let accesses: HashSet<_> = rows
-            .iter()
-            .map(|row| Access::Index {
+        let accesses = rows.iter().map(|row| {
+            let values = known.iter().map(|i| &row[*i]);
+            let mut range = range_of(
+                values.clone(),
+                (low, high),
+                &self.bounds_of(&index.columns, found, row),
+                |value, out| put_value(Some(value), out),
+            );
+            if not_null {
+                // Null is the last.
+                let mut null = Vec::new();
+                values.for_each(|value| put_value(Some(value), &mut null));
+                put_value(None, &mut null);
+                range.end = Some(range.end.map_or(null.clone(), |end| end.min(null)));
+            }
+            Access::Index {
                 index: index.number,
                 place: place(row),
-                range: shortened(range_of(
-                    known.iter().map(|i| &row[*i]),
-                    (low, high),
-                    &self.bounds_of(&index.columns, found, row),
-                    |value, out| put_value(Some(value), out),
-                )),
-            })
-            .collect();
+                range: shortened(range),
+            }
+        });
+        let accesses: HashSet<_> = accesses.collect();
         Some(without_empty(accesses))
     }
 

@@ -2,15 +2,48 @@
 
 use super::*;
 use crate::sql::float::{Double, Real};
+use crate::sql::helpers;
 use crate::sql::interrupt::{self, Steps};
 use crate::sql::interval;
+use crate::sql::memory::ALLOCATION;
+use bigdecimal::ToPrimitive;
 use hashbrown::hash_map::{Entry as GroupEntry, EntryRef};
+use hashbrown::{DefaultHashBuilder, Equivalent};
+use std::borrow::Cow;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// An output row with the values that it is sorted by. If the output can't be computed, that only
 /// matters if the row is in the result.
 type Sortable = (Vec<Value>, Result<Vec<Value>, SqlError>);
 /// With a hash function that is several times as fast as that of the standard library for short keys.
 type Groups = hashbrown::HashMap<Vec<Value>, Vec<Total>>;
+
+/// The key of a group in a row that has the values already, so that nobody has to copy them to find the group.
+struct KeyIn<'a> {
+    columns: &'a [usize],
+    row: Row<'a>,
+}
+
+impl KeyIn<'_> {
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        let look = |i: &usize| self.row.look(*i).expect("the row has it");
+        self.columns.iter().map(look)
+    }
+}
+
+/// The same as that of a list of the values.
+impl Hash for KeyIn<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.columns.len());
+        self.values().for_each(|value| value.hash(state));
+    }
+}
+
+impl Equivalent<Vec<Value>> for KeyIn<'_> {
+    fn equivalent(&self, key: &Vec<Value>) -> bool {
+        self.values().eq(key)
+    }
+}
 
 /// The result so far on one shard.
 pub(in crate::sql) struct Part<S> {
@@ -22,12 +55,16 @@ pub(in crate::sql) struct Part<S> {
     pub(super) lacks_index: bool,
     /// The shard has an index that the node which asks doesn't know, because another node has made it.
     pub(super) has_new_index: bool,
+    /// Instead of `rows`, if the query needs no more than this.
+    taken: Option<Taken>,
     pub(super) rows: Vec<Sortable>,
     /// How many of the rows are from other shards, and so in no order with those of this one.
     others: usize,
     /// The first row for each value of `DISTINCT ON`, if the rows don't come in order.
     firsts: HashMap<Vec<Value>, Sortable>,
     groups: Groups,
+    /// What the groups are by, or empty if these aren't all columns. `None` before the first row.
+    group_columns: Option<Vec<usize>>,
     /// For joins, the size of the result.
     memory: Option<Reserved>,
     /// For each column of a stored row up to the last one that matters, whether it does.
@@ -118,6 +155,7 @@ impl Progress {
 impl<S: Deref<Target = Select>> Part<S> {
     pub fn new(select: S, needed: Option<usize>, memory: Option<Reserved>) -> Self {
         Self {
+            taken: Taken::new(&select),
             select,
             needed,
             is_ordered: false,
@@ -127,6 +165,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             others: 0,
             firsts: HashMap::new(),
             groups: Groups::new(),
+            group_columns: None,
             memory,
             reads: None,
             whole: None,
@@ -168,6 +207,15 @@ impl<S: Deref<Target = Select>> Part<S> {
         table
             .decode_columns(stored, &reads.others, &mut row.values)
             .ok_or_else(damaged)?;
+        if let Some(taken) = &mut self.taken
+            && self.needed != Some(0)
+        {
+            let mut values = std::mem::take(&mut row.values);
+            let taking = taken.take(&mut values, |i| row.value(i), self.memory.as_mut());
+            row.values = values;
+            taking?;
+            return Ok(self.after_taking());
+        }
         let row = std::mem::take(&mut self.row);
         let progress = self.add_matching(&row);
         self.row = row;
@@ -183,6 +231,15 @@ impl<S: Deref<Target = Select>> Part<S> {
             return Ok(Progress::More);
         }
         self.add_matching(row)
+    }
+
+    /// After a row of [`Taken`].
+    fn after_taking(&self) -> Progress {
+        let count = self.taken.as_ref().map_or(0, |taken| taken.list.len());
+        match self.needed {
+            Some(needed) if count >= needed => Progress::Full,
+            _ => Progress::More,
+        }
     }
 
     /// Adds a row for which the filter holds.
@@ -201,25 +258,42 @@ impl<S: Deref<Target = Select>> Part<S> {
                 }
             } else {
                 // Most rows belong to a group that is there already, and then this copies nothing.
-                compute_into(&grouping.keys, row, &mut self.key)?;
-                match self.groups.entry_ref(&self.key[..]) {
-                    EntryRef::Occupied(e) => e.into_mut(),
-                    EntryRef::Vacant(e) => e.insert(new(&self.key, &mut self.memory)?),
+                let columns = self.group_columns.get_or_insert_with(|| {
+                    let columns = grouping.keys.iter().map(|e| match e {
+                        Expr::Column(column) => Some(*column),
+                        _ => None,
+                    });
+                    columns.collect::<Option<_>>().unwrap_or_default()
+                });
+                if !columns.is_empty() && columns.iter().all(|i| row.look(*i).is_some()) {
+                    let key = KeyIn { columns, row };
+                    match self.groups.entry_ref(&key) {
+                        EntryRef::Occupied(e) => e.into_mut(),
+                        EntryRef::Vacant(e) => {
+                            let key = compute(&grouping.keys, row)?;
+                            let totals = new(&key, &mut self.memory)?;
+                            e.insert_with_key(key, totals)
+                        }
+                    }
+                } else {
+                    compute_into(&grouping.keys, row, &mut self.key)?;
+                    match self.groups.entry_ref(&self.key[..]) {
+                        EntryRef::Occupied(e) => e.into_mut(),
+                        EntryRef::Vacant(e) => e.insert(new(&self.key, &mut self.memory)?),
+                    }
                 }
             };
             for (total, aggregate) in totals.iter_mut().zip(&grouping.aggregates) {
                 match &aggregate.arg {
-                    None => total.add(Value::Bool(true))?,
+                    None => total.add(Cow::Owned(Value::Bool(true)))?,
                     Some(arg) => {
                         let before = total.size_of_values();
                         match &aggregate.listing {
                             None if let Some(n) = total.integer_of(arg) => {
-                                total.add(n.integer(row)?.map_or(Value::Null, Value::Int))?
+                                let value = n.integer(row)?.map_or(Value::Null, Value::Int);
+                                total.add(Cow::Owned(value))?
                             }
-                            None => match *arg.look(row)? {
-                                Value::Int(n) => total.add(Value::Int(n))?,
-                                ref value => total.add(value.clone())?,
-                            },
+                            None => total.add(arg.look(row)?)?,
                             Some(plan) => total.add_to_list(arg, plan, aggregate.distinct, row)?,
                         }
                         if let Some(memory) = &mut self.memory {
@@ -238,6 +312,13 @@ impl<S: Deref<Target = Select>> Part<S> {
                 Some(needed) if is_any && self.groups.len() >= needed => Progress::Full,
                 _ => Progress::More,
             });
+        }
+        if let Some(taken) = &mut self.taken {
+            if self.needed == Some(0) {
+                return Ok(Progress::Full);
+            }
+            taken.add(row, self.memory.as_mut())?;
+            return Ok(self.after_taking());
         }
         let sorted = !self.select.order.is_empty() && !self.is_ordered;
         let (needed, others) = (self.needed, self.others);
@@ -336,7 +417,8 @@ impl<S: Deref<Target = Select>> Part<S> {
 
     /// The number of rows that it holds.
     pub fn len(&self) -> usize {
-        self.rows.len() + self.firsts.len()
+        let taken = self.taken.as_ref().map_or(0, |taken| taken.list.len());
+        taken + self.rows.len() + self.firsts.len()
     }
 
     /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
@@ -349,6 +431,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             sort(&self.select, &mut self.rows, self.needed);
         }
         PartResult {
+            list: self.taken.map(|taken| taken.list),
             rows: self.rows,
             groups: self.groups,
             lacks_index: self.lacks_index,
@@ -361,6 +444,8 @@ impl<S: Deref<Target = Select>> Part<S> {
 /// What a shard sends back.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PartResult {
+    /// See [`Taken`].
+    pub(super) list: Option<List>,
     pub(super) rows: Vec<Sortable>,
     groups: Groups,
     /// See [`Part::lacks_index`].
@@ -375,7 +460,8 @@ pub(crate) struct PartResult {
 impl PartResult {
     /// The number of rows and groups that it holds.
     pub fn len(&self) -> usize {
-        self.rows.len() + self.groups.len()
+        let list = self.list.as_ref().map_or(0, List::len);
+        list + self.rows.len() + self.groups.len()
     }
 
     /// The memory that it takes.
@@ -384,22 +470,32 @@ impl PartResult {
             let values = totals.iter().map(Total::size_of_values).sum::<usize>();
             size_of_group(key, totals.len()) + values
         });
-        self.rows.iter().map(size_of_row).sum::<usize>() + groups.sum::<usize>()
+        let list = self.list.as_ref().map_or(0, List::size);
+        list + self.rows.iter().map(size_of_row).sum::<usize>() + groups.sum::<usize>()
     }
 
     #[cfg(test)]
     pub fn into_values(self) -> Vec<Vec<Value>> {
-        self.rows.into_iter().map(|(_, row)| row.unwrap()).collect()
+        let list = self.list.into_iter().flat_map(List::into_rows);
+        let rows = self.rows.into_iter().map(|(_, row)| row.unwrap());
+        list.chain(rows).collect()
     }
 
     /// Returns the rows, and the memory that they count for in a join.
-    pub fn into_rows(self, meter: &Meter) -> Result<(Vec<Vec<Value>>, Reserved), SqlError> {
+    pub fn into_list(self, meter: &Meter) -> Result<(List, Reserved), SqlError> {
         let memory = match self.memory {
             Some(memory) => memory,
-            None => meter.reserve(self.rows.iter().map(size_of_row).sum())?,
+            None => meter.reserve(self.size())?,
         };
-        let rows = self.rows.into_iter().map(|(_, output)| output);
-        Ok((rows.collect::<Result<_, _>>()?, memory))
+        let mut list = self.list.unwrap_or_default();
+        for (_, output) in self.rows {
+            let output = output?;
+            if list.len() == 0 {
+                list = List::new(output.len());
+            }
+            list.push(output);
+        }
+        Ok((list, memory))
     }
 }
 
@@ -418,15 +514,25 @@ fn compute_into(exprs: &[Expr], row: Row, values: &mut Vec<Value>) -> Result<(),
     let mut size = 0;
     for e in exprs {
         let value = e.eval(row)?;
-        size += match &value {
-            Value::Text(text) => text.len(),
-            Value::Array(items) => size_of_values(items),
-            _ => 0,
-        };
+        size += size_of_text(&value);
         check_row_size(size)?;
         values.push(value);
     }
     Ok(())
+}
+
+/// What a value counts for the limit on a row.
+fn size_of_text(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Array(items) => size_of_values(items),
+        _ => 0,
+    }
+}
+
+/// Refuses a row with too much text in it.
+pub(super) fn check_values(row: &[Value]) -> Result<(), SqlError> {
+    check_row_size(row.iter().map(size_of_text).sum())
 }
 
 fn sort_keys(select: &Select) -> impl Iterator<Item = &Expr> {
@@ -539,10 +645,8 @@ pub(super) fn merge_counted(
     meter: Option<&Meter>,
 ) -> Result<(Vec<Vec<Value>>, Option<Reserved>), SqlError> {
     let mut rows = Vec::new();
-    let mut groups = Groups::new();
+    let mut groups = Vec::new();
     let mut memory: Option<Reserved> = None;
-    // Putting many groups together and in order can take longer than finding them.
-    let mut steps = Steps::new();
     for part in parts {
         let counted = match (part.memory.is_some(), meter) {
             (false, Some(meter)) => Some(meter.reserve(part.size())?),
@@ -552,8 +656,88 @@ pub(super) fn merge_counted(
             (Some(memory), Some(more)) => memory.add(more),
             (memory, more) => *memory = memory.take().or(more),
         }
+        let list = part.list.into_iter().flat_map(List::into_rows);
+        rows.extend(list.map(|row| (Vec::new(), Ok(row))));
         rows.extend(part.rows);
-        for (key, totals) in part.groups {
+        groups.push(part.groups);
+    }
+    if let Some(grouping) = &select.grouping {
+        rows.extend(merge_groups(select, grouping, groups, needed, &mut memory)?);
+    }
+    interrupt::check()?;
+    sort(select, &mut rows, needed);
+    interrupt::check()?;
+    let rows = rows.into_iter().map(|(_, output)| output);
+    Ok((rows.collect::<Result<_, _>>()?, memory))
+}
+
+/// With fewer groups for each, more threads don't merge them faster.
+const MIN_FOR_THREAD: usize = if cfg!(test) { 2 } else { 5_000 };
+
+/// Puts the groups of all shards together, and computes their rows.
+fn merge_groups(
+    select: &Select,
+    grouping: &GroupPlan,
+    parts: Vec<Groups>,
+    needed: Option<usize>,
+    memory: &mut Option<Reserved>,
+) -> Result<Vec<Sortable>, SqlError> {
+    let count: usize = parts.iter().map(Groups::len).sum();
+    let threads = (count / MIN_FOR_THREAD).min(helpers::most());
+    if threads < 2 || grouping.keys.is_empty() {
+        let parts = parts.into_iter().map(Groups::into_iter);
+        return merge_some(select, grouping, parts, memory.as_mut());
+    }
+    // Each thread gets some of the groups, and those from all parts.
+    let hasher = DefaultHashBuilder::default();
+    let split = |part: Groups| {
+        let mut shares: Vec<Vec<_>> = (0..threads).map(|_| Vec::new()).collect();
+        let mut steps = Steps::new();
+        for (key, totals) in part {
+            steps.next()?;
+            shares[hasher.hash_one(&key) as usize % threads].push((key, totals));
+        }
+        Ok(shares)
+    };
+    let mut shares: Vec<Vec<Vec<_>>> = (0..threads).map(|_| Vec::new()).collect();
+    for part in helpers::each(parts, split)? {
+        for (share, more) in shares.iter_mut().zip(part) {
+            share.push(more);
+        }
+    }
+    let counts = &*memory;
+    let merged = helpers::each(shares, |share| {
+        let mut memory = counts.as_ref().map(Reserved::beside).transpose()?;
+        let parts = share.into_iter().map(Vec::into_iter);
+        let mut rows = merge_some(select, grouping, parts, memory.as_mut())?;
+        if needed.is_some() {
+            sort(select, &mut rows, needed);
+        }
+        Ok((rows, memory))
+    })?;
+    let mut rows = Vec::with_capacity(merged.iter().map(|(rows, _)| rows.len()).sum());
+    for (more, counted) in merged {
+        rows.extend(more);
+        if let (Some(memory), Some(more)) = (&mut *memory, counted) {
+            memory.add(more);
+        }
+    }
+    Ok(rows)
+}
+
+/// The same on one thread.
+fn merge_some(
+    select: &Select,
+    grouping: &GroupPlan,
+    parts: impl Iterator<Item = impl Iterator<Item = (Vec<Value>, Vec<Total>)>>,
+    mut memory: Option<&mut Reserved>,
+) -> Result<Vec<Sortable>, SqlError> {
+    let mut groups = Groups::new();
+    // Putting many groups together can take longer than finding them.
+    let mut steps = Steps::new();
+    for part in parts {
+        groups.reserve(part.size_hint().0.saturating_sub(groups.capacity()));
+        for (key, totals) in part {
             steps.next()?;
             match groups.entry(key) {
                 GroupEntry::Vacant(e) => {
@@ -567,51 +751,66 @@ pub(super) fn merge_counted(
             }
         }
     }
-    if let Some(grouping) = &select.grouping {
-        if grouping.keys.is_empty() && groups.is_empty() {
-            // Without GROUP BY there is always one result, even for no rows.
-            let totals = grouping.aggregates.iter().map(Total::new);
-            groups.insert(Vec::new(), totals.collect());
-        }
-        for (mut group, totals) in groups {
-            steps.next()?;
-            for (total, aggregate) in totals.into_iter().zip(&grouping.aggregates) {
-                group.push(total.result(aggregate)?);
-            }
-            let row = |i: usize| group[i].clone();
-            if let Some(having) = &select.having
-                && !having.holds(&row)?
-            {
-                continue;
-            }
-            let row = sortable(select, &row)?;
-            if let Some(memory) = &mut memory {
-                memory.grow(size_of_row(&row))?;
-            }
-            rows.push(row);
-        }
+    if grouping.keys.is_empty() && groups.is_empty() {
+        // Without GROUP BY there is always one result, even for no rows.
+        let totals = grouping.aggregates.iter().map(Total::new);
+        groups.insert(Vec::new(), totals.collect());
     }
     interrupt::check()?;
-    sort(select, &mut rows, needed);
-    interrupt::check()?;
-    let rows = rows.into_iter().map(|(_, output)| output);
-    Ok((rows.collect::<Result<_, _>>()?, memory))
+    // Then the row of a group is there already.
+    let width = grouping.keys.len() + grouping.aggregates.len();
+    let is_done = select.order.is_empty()
+        && select.output.len() == width
+        && (select.output.iter().enumerate())
+            .all(|(i, e)| matches!(e, Expr::Column(at) if *at == i));
+    let mut rows = Vec::with_capacity(groups.len());
+    for (mut group, totals) in groups {
+        steps.next()?;
+        group.reserve_exact(totals.len());
+        for (total, aggregate) in totals.into_iter().zip(&grouping.aggregates) {
+            group.push(total.result(aggregate)?);
+        }
+        let row = &group[..];
+        if let Some(having) = &select.having
+            && !having.holds(&row)?
+        {
+            continue;
+        }
+        let row = match is_done {
+            true => (Vec::new(), check_values(&group).map(|()| group)),
+            false => sortable(select, &row)?,
+        };
+        if let Some(memory) = &mut memory {
+            memory.grow(size_of_row(&row))?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
-/// An aggregate that is being computed.
+/// An aggregate that is being computed. There can be one for each group on each shard, so it has no room for what is rare.
 #[derive(Debug, Serialize, Deserialize)]
 struct Total {
     kind: AggregateKind,
+    /// The decimal places of `sum`.
+    scale: u32,
     /// The number of values that were not null.
     count: u64,
-    /// The sum of the integers.
-    integer: i128,
+    /// The sum of the integers and numerics, without the decimal point. What has no room here is in `rest`.
+    sum: i128,
+    /// The smallest or largest value.
+    best: Option<Value>,
+    rest: Option<Box<Rest>>,
+}
+
+/// What only some aggregates need.
+#[derive(Debug, Serialize, Deserialize)]
+struct Rest {
+    /// The sum of the numerics that are too long for [`Total::sum`].
     #[serde(with = "numeric")]
     numeric: BigDecimal,
     interval: interval::Sum,
     float: FloatSum,
-    /// The smallest or largest value.
-    best: Option<Value>,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
     values: Option<HashSet<Value>>,
     /// What `array_agg` and `string_agg` put together, in no order yet.
@@ -740,27 +939,99 @@ mod numeric {
     }
 }
 
+impl Rest {
+    fn new() -> Self {
+        Self {
+            numeric: BigDecimal::default(),
+            interval: interval::Sum::default(),
+            float: FloatSum::EMPTY,
+            values: None,
+            list: Vec::new(),
+            size: 0,
+        }
+    }
+
+    /// Keeps a value for `DISTINCT` if it isn't there yet.
+    fn keep(&mut self, value: Cow<Value>) {
+        let values = self.values.get_or_insert_default();
+        if !values.contains(&*value) {
+            // The set can be half empty.
+            self.size += size_of::<Value>() + size_of_values(std::slice::from_ref(&*value));
+            values.insert(value.into_owned());
+        }
+    }
+
+    /// The memory that it takes.
+    fn size(&self) -> usize {
+        let digits = self.numeric.as_bigint_and_scale().0.bits() as usize / 8;
+        size_of::<Self>() + ALLOCATION + digits + self.size
+    }
+}
+
 impl Total {
     fn new(aggregate: &Aggregate) -> Self {
         Self {
             kind: aggregate.kind,
+            scale: 0,
             count: 0,
-            integer: 0,
-            numeric: BigDecimal::default(),
-            interval: interval::Sum::default(),
-            float: FloatSum::EMPTY,
+            sum: 0,
             best: None,
-            values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
-            list: Vec::new(),
-            size: 0,
+            rest: (aggregate.distinct && aggregate.listing.is_none()).then(|| {
+                Box::new(Rest {
+                    values: Some(HashSet::new()),
+                    ..Rest::new()
+                })
+            }),
         }
+    }
+
+    fn rest(&mut self) -> &mut Rest {
+        self.rest.get_or_insert_with(|| Box::new(Rest::new()))
+    }
+
+    fn has_values(&self) -> bool {
+        self.rest.as_ref().is_some_and(|rest| rest.values.is_some())
+    }
+
+    /// Adds a number with so many decimal places. Changes nothing if there is no room for the sum.
+    fn add_digits(&mut self, digits: i128, scale: u32) -> Option<()> {
+        let longer = |digits: i128, places| digits.checked_mul(10_i128.checked_pow(places)?);
+        let sum = match scale.cmp(&self.scale) {
+            Ordering::Equal => self.sum.checked_add(digits)?,
+            Ordering::Less => self.sum.checked_add(longer(digits, self.scale - scale)?)?,
+            Ordering::Greater => longer(self.sum, scale - self.scale)?.checked_add(digits)?,
+        };
+        (self.sum, self.scale) = (sum, self.scale.max(scale));
+        Some(())
+    }
+
+    fn add_numeric(&mut self, n: &BigDecimal) -> Result<(), SqlError> {
+        let (digits, scale) = n.as_bigint_and_scale();
+        let short = digits.to_i128().zip(u32::try_from(scale).ok());
+        if short.is_some_and(|(digits, scale)| self.add_digits(digits, scale).is_some()) {
+            return Ok(());
+        }
+        self.add_long(n.clone())
+    }
+
+    /// Adds a number that has no room in [`Total::sum`], which goes to the long ones too. So the limit is checked for
+    /// the whole sum, and not for a part that can be larger.
+    fn add_long(&mut self, n: BigDecimal) -> Result<(), SqlError> {
+        let (sum, scale) = (
+            std::mem::take(&mut self.sum),
+            std::mem::take(&mut self.scale),
+        );
+        let sum = BigDecimal::new(sum.into(), scale.into());
+        let numeric = &mut self.rest().numeric;
+        *numeric = check_numeric(add(add(std::mem::take(numeric), sum), n))?;
+        Ok(())
     }
 
     /// Integers are added up as such, and only their sum becomes a numeric.
     fn integer_of<'a>(&self, arg: &'a Expr) -> Option<&'a Expr> {
         match (self.kind, arg) {
             (AggregateKind::Sum | AggregateKind::Avg, Expr::Cast(e, from, Type::Numeric))
-                if from.is_integer() && self.values.is_none() =>
+                if from.is_integer() && !self.has_values() =>
             {
                 Some(e)
             }
@@ -769,41 +1040,41 @@ impl Total {
     }
 
     /// The sum of the numerics and the integers.
-    fn sum(&self) -> Result<BigDecimal, SqlError> {
-        check_numeric(add(self.numeric.clone(), self.integer.into()))
+    fn total(&self) -> Result<BigDecimal, SqlError> {
+        let sum = BigDecimal::new(self.sum.into(), self.scale.into());
+        check_numeric(match &self.rest {
+            Some(rest) => add(rest.numeric.clone(), sum),
+            None => sum,
+        })
     }
 
-    fn add(&mut self, value: Value) -> Result<(), SqlError> {
+    fn add(&mut self, value: Cow<Value>) -> Result<(), SqlError> {
         if value.is_null() {
             return Ok(());
         }
-        if let Some(values) = &mut self.values {
-            // The set can be half empty.
-            let size = size_of::<Value>() + size_of_values(std::slice::from_ref(&value));
-            if values.insert(value) {
-                self.size += size;
-            }
+        if self.has_values() {
+            self.rest().keep(value);
             return Ok(());
         }
         self.count += 1;
-        match (self.kind, value) {
+        match (self.kind, &*value) {
             (AggregateKind::Count, _) => {}
-            // It would take 2^64 rows to overflow this.
+            // It would take 2^64 rows to overflow the sum.
             (AggregateKind::Sum | AggregateKind::Avg, Value::Int(n)) => {
-                self.integer += i128::from(n)
+                if self.add_digits((*n).into(), 0).is_none() {
+                    self.add_numeric(&(*n).into())?;
+                }
             }
-            (AggregateKind::Sum | AggregateKind::Avg, Value::Numeric(n)) => {
-                self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), n))?;
-            }
-            (AggregateKind::Min | AggregateKind::Max, value) => self.keep_best(value),
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Numeric(n)) => self.add_numeric(n)?,
+            (AggregateKind::Min | AggregateKind::Max, _) => self.keep_best(value),
             (AggregateKind::Sum | AggregateKind::Avg, Value::Interval(span)) => {
-                self.interval.add(span)
+                self.rest().interval.add(*span)
             }
             (AggregateKind::Sum | AggregateKind::Avg, Value::Real(n)) => {
-                self.float.add(n.0.into());
+                self.rest().float.add(n.0.into());
             }
             (AggregateKind::Sum | AggregateKind::Avg, Value::Double(n)) => {
-                self.float.add(n.0);
+                self.rest().float.add(n.0);
             }
             (kind, value) => unreachable!("{kind:?} of {value:?}"),
         }
@@ -840,15 +1111,16 @@ impl Total {
             value,
         };
         // The list can be half empty.
-        self.size += size_of::<Listed>()
+        let rest = self.rest();
+        rest.size += size_of::<Listed>()
             + size_of_values(&listed.order)
             + size_of_values(std::slice::from_ref(&listed.value))
             + size_of_values(std::slice::from_ref(&listed.delimiter));
-        self.list.push(listed);
+        rest.list.push(listed);
         Ok(())
     }
 
-    fn keep_best(&mut self, value: Value) {
+    fn keep_best(&mut self, value: Cow<Value>) {
         let better = match self.kind {
             AggregateKind::Min => Ordering::Less,
             _ => Ordering::Greater,
@@ -858,7 +1130,7 @@ impl Total {
             .as_ref()
             .is_none_or(|best| value.order(best) == better)
         {
-            self.best = Some(value);
+            self.best = Some(value.into_owned());
         }
     }
 
@@ -866,50 +1138,59 @@ impl Total {
     fn size_of_values(&self) -> usize {
         let best = self.best.as_ref();
         let best = best.map_or(0, |v| size_of_values(std::slice::from_ref(v)));
-        self.size + best + self.numeric.as_bigint_and_scale().0.bits() as usize / 8
+        best + self.rest.as_ref().map_or(0, |rest| rest.size())
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {
-        for value in other.values.into_iter().flatten() {
-            self.add(value)?;
-        }
-        if self.kind == AggregateKind::List {
-            self.list.extend(other.list);
-            self.size += other.size;
-        }
         self.count += other.count;
-        self.integer += other.integer;
-        self.interval.merge(other.interval);
-        self.float.merge(other.float);
-        self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
+        if self.add_digits(other.sum, other.scale).is_none() {
+            self.add_numeric(&BigDecimal::new(other.sum.into(), other.scale.into()))?;
+        }
         if let Some(value) = other.best {
-            self.keep_best(value);
+            self.keep_best(Cow::Owned(value));
+        }
+        let Some(other) = other.rest else {
+            return Ok(());
+        };
+        let rest = self.rest();
+        for value in other.values.into_iter().flatten() {
+            rest.keep(Cow::Owned(value));
+        }
+        if !other.list.is_empty() {
+            rest.list.extend(other.list);
+            rest.size += other.size;
+        }
+        rest.interval.merge(other.interval);
+        rest.float.merge(other.float);
+        if other.numeric.as_bigint_and_scale() != BigDecimal::default().as_bigint_and_scale() {
+            self.add_long(other.numeric)?;
         }
         Ok(())
     }
 
     fn result(mut self, aggregate: &Aggregate) -> Result<Value, SqlError> {
-        for value in self.values.take().into_iter().flatten() {
-            self.add(value)?;
+        let values = self.rest.as_mut().and_then(|rest| rest.values.take());
+        for value in values.into_iter().flatten() {
+            self.add(Cow::Owned(value))?;
         }
         Ok(match self.kind {
             AggregateKind::Count => Value::Int(self.count as i64),
-            AggregateKind::List => put_together(self.list, aggregate)?,
+            AggregateKind::List => put_together(std::mem::take(&mut self.rest().list), aggregate)?,
             _ if self.count == 0 => Value::Null,
             AggregateKind::Sum if aggregate.ty == Type::Int8 => {
-                let sum = i64::try_from(self.integer);
+                let sum = i64::try_from(self.sum);
                 integer(sum.map_err(|_| out_of_range(Type::Int8))?, Type::Int8)?
             }
             AggregateKind::Sum | AggregateKind::Avg if aggregate.ty.is_float() => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count);
-                self.float.total(count, aggregate.ty)?
+                self.rest().float.total(count, aggregate.ty)?
             }
             AggregateKind::Sum | AggregateKind::Avg if aggregate.ty == Type::Interval => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count);
-                self.interval.result(count)?
+                self.rest().interval.result(count)?
             }
-            AggregateKind::Sum => Value::Numeric(self.sum()?),
-            AggregateKind::Avg => Value::Numeric(divide(&self.sum()?, &self.count.into())),
+            AggregateKind::Sum => Value::Numeric(self.total()?),
+            AggregateKind::Avg => Value::Numeric(divide(&self.total()?, &self.count.into())),
             AggregateKind::Min | AggregateKind::Max => self.best.unwrap_or(Value::Null),
         })
     }
@@ -917,6 +1198,8 @@ impl Total {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
+
     use super::*;
 
     /// The sum of what two shards have.
@@ -928,6 +1211,63 @@ mod tests {
         });
         a.merge(b);
         Some(a.total(None, Type::Double).ok()?.to_string())
+    }
+
+    #[test]
+    fn a_group_is_found_by_the_values_of_a_row() {
+        let row = [Value::Int(1), Value::from("a"), Value::Null, Value::Int(2)];
+        let row = &row[..];
+        for columns in [&[0][..], &[1, 2], &[3, 0, 1], &[2, 2]] {
+            let key = KeyIn { columns, row: &row };
+            let list: Vec<_> = columns.iter().map(|i| row[*i].clone()).collect();
+            let groups = Groups::from([(list.clone(), Vec::new())]);
+            assert!(groups.contains_key(&key) && groups.contains_key(&list[..]));
+            let hasher = groups.hasher();
+            assert_eq!(hasher.hash_one(&key), hasher.hash_one(&list));
+            assert!(!key.equivalent(&vec![Value::Int(7)]));
+        }
+    }
+
+    #[test]
+    fn sums_are_exact_however_long_they_are() {
+        let max = i128::MAX.to_string();
+        let long = "1".repeat(60);
+        let lists: [&[&str]; 8] = [
+            &["1", "2.50", "-0.125"],
+            &["0.00", "0.0"],
+            &[&max, "1", "0.01"],
+            &[&max, "-1", &max, "3.7"],
+            &["-1e-30", "123456789012345678901234567890", "5"],
+            &[&long, "0.5", "-7", &long],
+            &["0.0000000000000000000000000000000000000000000001", "9"],
+            &["99.99", "-99.99"],
+        ];
+        for list in lists {
+            let list: Vec<BigDecimal> = list.iter().map(|n| n.parse().unwrap()).collect();
+            let wanted = list.iter().cloned().reduce(add).unwrap();
+            let wanted = (wanted.to_string(), wanted.fractional_digit_count());
+            for cut in 0..=list.len() {
+                let parts = [&list[..cut], &list[cut..]].map(|part| {
+                    let mut total = Total {
+                        kind: AggregateKind::Sum,
+                        scale: 0,
+                        count: 0,
+                        sum: 0,
+                        best: None,
+                        rest: None,
+                    };
+                    for n in part {
+                        total.add(Cow::Owned(Value::Numeric(n.clone()))).unwrap();
+                    }
+                    total
+                });
+                let [mut a, b] = parts;
+                a.merge(b).unwrap();
+                let sum = a.total().unwrap();
+                assert_eq!((sum.to_string(), sum.fractional_digit_count()), wanted);
+                assert_eq!(a.count, list.len() as u64);
+            }
+        }
     }
 
     #[test]

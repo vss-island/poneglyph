@@ -22,11 +22,17 @@ fn describe(node: &Node) -> String {
         Node::Outer {
             left,
             right,
-            is_full,
+            kind,
             on,
             after,
         } => {
-            let kind = if *is_full { "full" } else { "left" };
+            let kind = match kind {
+                Kind::Inner => "inner",
+                Kind::Left => "left",
+                Kind::Full => "full",
+                Kind::Semi => "semi",
+                Kind::Anti => "anti",
+            };
             let (left, right) = (describe(left), describe(right));
             format!(
                 "[{left} {kind} {right} on {} after {}]",
@@ -42,6 +48,9 @@ fn with_join<T>(rest: &str, f: impl FnOnce(&mut Join, Joined, Vec<Condition>) ->
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create(dir.path(), 1).unwrap();
     let mut select = select(&format!("SELECT 1 FROM {rest}"), &catalog(&TABLES));
+    if let Some(joined) = crate::sql::select::with_partners(&select) {
+        select = joined;
+    }
     let own = OwnRows::default();
     let mut join = Join::new(&db, select.tables, &own, Reading::Now).unwrap();
     let mut conditions = Vec::new();
@@ -70,6 +79,19 @@ fn conditions_are_checked_as_early_as_they_may() {
         (
             "a JOIN b USING (id) JOIN c USING (id) WHERE c.x = 1",
             "{a0 b0 c1 2}",
+        ),
+        // What a subquery asks for.
+        (
+            "a WHERE x = 1 AND EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.x = 2 AND a.x < 5)",
+            "[a2 semi b1 on 1 after 0]",
+        ),
+        (
+            "a WHERE x = 1 AND NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.x = 2 AND a.x < 5)",
+            "[a1 anti b1 on 2 after 0]",
+        ),
+        (
+            "a, b WHERE a.x = b.x AND a.id IN (SELECT id FROM c WHERE c.x = b.x)",
+            "[{a0 b0 1} semi c0 on 2 after 0]",
         ),
         // OR can't be split.
         ("a, b WHERE a.x = 1 OR b.x = 1", "{a0 b0 1}"),

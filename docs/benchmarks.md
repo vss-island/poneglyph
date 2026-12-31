@@ -220,6 +220,42 @@ Several clients that load at the same time are still faster in Postgres. Rows pe
 
 While they load, one in a hundred `INSERT`s of a fifth client takes longer than 10 ms or 49 ms, in Postgres 5 ms or 8 ms.
 
+### Queries
+
+One statement after another from one client, by turns with Postgres, the middle one of about a second of runs on 2026-12-31. There
+are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prepared statements, and Postgres has just run
+`VACUUM ANALYZE`. Milliseconds:
+
+| | Before | After | Postgres |
+| --- | ---: | ---: | ---: |
+| `max` of the key | 4.50 | **0.06** | 0.06 |
+| `max` of a column with an index | 5.05 | **0.07** | 0.06 |
+| An order with its customer | 0.21 | **0.08** | 0.07 |
+| The orders of a customer with their lines | 0.25 | **0.09** | 0.08 |
+| Sum of all lines for each status of their orders | 101.80 | **29.14** | 42.14 |
+| Sum of all lines for each product, the 10 largest | 90.39 | **25.07** | 27.72 |
+| Sum of all orders for each country of the customers | 55.61 | **13.40** | 22.56 |
+| Sum of all orders for each of 20,000 customers | 59.82 | **28.15** | 27.61 |
+| the same, only the 10 largest | 36.98 | **15.15** | 19.18 |
+| Sum of all orders for each day | 8.85 | **9.86** | 25.12 |
+| Customers without orders, `NOT EXISTS` | 35.44 | **7.27** | 9.75 |
+| Customers with an open order, `EXISTS` | 20.84 | **6.93** | 6.69 |
+| `IN` with the customers of a country | 2.63 | **1.99** | 1.50 |
+| 200 customers, each with a subquery that counts its orders | 1.42 | **0.95** | 0.38 |
+| 50 orders after the first 10,000, `OFFSET` | 11.15 | **9.71** | 0.70 |
+
+- **`max` and `min` look at one end** of the key or an index, on each shard.
+- **Joins copy no rows.** A joined row is a few numbers, which say where its parts are. The table of keys is made for the smaller side,
+  and several threads look things up in it. All queries together get as many of these threads as there are CPUs, less one.
+- **Small joins look at the shards directly,** as searches by key do, also as of one time.
+- **Groups of all shards come together on several threads,** and finding the group of a row copies nothing.
+- **`EXISTS`, `NOT EXISTS` and `IN`** that compare a column with the row around them by `=` are joins that only ask whether
+  there is a partner. If there are at most three rows, each still looks for itself, and stops at the first one that it finds. That goes
+  for up to 100 rows if an index helps with the other conditions.
+- **An index is enough by itself** also in queries of several tables, unless something has changed since the time that they read.
+- Of 48 kinds of statements, 36 take at most 1.25 times as long as in Postgres. The slowest beside `OFFSET` are `LIKE` on a column
+  without an index (2.6 times), ranges in an index (2.3), and adding 100 rows with one statement (2.2).
+
 ### Totals that may not be there yet
 
 A payment that is stored, and added to a daily total with `ON CONFLICT DO UPDATE`, sent as four statements by 128 clients of
