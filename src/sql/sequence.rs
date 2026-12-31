@@ -136,6 +136,7 @@ impl Sequence {
             number,
             version,
             is_new: false,
+            newer: None,
             shows_time: false,
             name: name.clone(),
             columns: vec![

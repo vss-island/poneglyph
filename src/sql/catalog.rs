@@ -62,6 +62,11 @@ pub(crate) struct Table {
     /// still go to another table, if somebody else is faster. Then the commit fails.
     #[serde(skip)]
     pub is_new: bool,
+    /// The version that others have given it since the transaction that uses it made or altered a table. The transaction goes
+    /// on with the older definition, and reads the rows by that, unless new columns are in the way. Its changes of the rows
+    /// still have the older version, so that the shards refuse them.
+    #[serde(skip)]
+    pub newer: Option<Version>,
     /// Whether the last column is the posting time, see [`Self::with_time`].
     pub shows_time: bool,
     pub name: Name,
@@ -188,6 +193,7 @@ impl Unique {
             number,
             version,
             is_new: false,
+            newer: None,
             shows_time: false,
             name: table.name.clone(),
             columns: all.collect(),
@@ -939,6 +945,7 @@ impl Table {
             number,
             version: 0,
             is_new: false,
+            newer: None,
             shows_time: false,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
@@ -1458,6 +1465,7 @@ impl Table {
             number,
             version: 0,
             is_new: false,
+            newer: None,
             shows_time: false,
             name: name.into(),
             columns,
@@ -1929,8 +1937,8 @@ impl Catalog {
     /// one is of a transaction, and `newest` is the shared one.
     ///
     /// Without this, a transaction that makes a table would keep the rights from when it did. One that has changed something
-    /// older can't go on when this returns something, see [`Self::is_too_old`].
-    pub fn with_rights_of(&self, newest: &Self) -> Option<Self> {
+    /// older can't go on when this returns something, see [`Self::is_too_old`]. `view` must be a number that is only used for this.
+    pub fn with_rights_of(&self, newest: &Self, view: u64) -> Option<Self> {
         if newest.changes == self.rights_as_of {
             return None;
         }
@@ -1938,6 +1946,8 @@ impl Catalog {
         let is_same = |number: TableNumber| self.place_among_new(number).is_none();
         let mut new = self.clone();
         new.rights_as_of = newest.changes;
+        // What was planned before doesn't know the newer versions of the tables.
+        new.edition.view = view;
         new.system = OnceLock::new();
         let later = newest.users.all().filter(|(_, user)| !is_same(user.number));
         let later: BTreeSet<_> = later.map(|(_, user)| Role::of(user.number)).collect();
@@ -1996,6 +2006,13 @@ impl Catalog {
         for view in new.views.values_mut() {
             if let Some(access) = newer(view.number, &view.new.about.access) {
                 Arc::make_mut(&mut Arc::make_mut(view).new.about).access = access;
+            }
+        }
+        for table in new.tables.values_mut() {
+            let newest = newest.newest(table).filter(|_| is_same(table.number));
+            let newer = newest.map(|t| t.version).filter(|v| *v > table.version);
+            if table.newer != newer {
+                Arc::make_mut(table).newer = newer;
             }
         }
         new.referrers = referrers(&new.tables);
@@ -2304,6 +2321,7 @@ mod tests {
         ];
         let mut table = Table {
             is_new: false,
+            newer: None,
             shows_time: false,
             number: TableNumber::new(3),
             version: 0,
