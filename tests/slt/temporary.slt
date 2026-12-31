@@ -1,0 +1,788 @@
+# Temporary tables, views, sequences and types.
+
+statement ok
+create table t (id int primary key, x text)
+
+statement ok
+insert into t values (1, 'lasting')
+
+statement ok
+create temp table t (id int primary key, x text, n serial)
+
+query ?
+insert into t (id, x) values (1, 'temp'), (2, 'more') returning *
+----
+1 temp 1
+2 more 2
+
+query ?
+select * from t order by id
+----
+1 temp 1
+2 more 2
+
+query ?
+select * from pg_temp.t order by id
+----
+1 temp 1
+2 more 2
+
+statement ok
+create temporary table if not exists t (a int)
+
+statement error (42P07)
+create temp table t (a int)
+
+statement ok
+create temp table pg_temp.zz (a int)
+
+statement ok
+create table pg_temp.yy (a int)
+
+statement ok
+create local temp table ll (a int)
+
+statement ok
+create index on t (x)
+
+statement ok
+create unique index tu on t (x)
+
+statement error (23505)
+insert into t (id, x) values (3, 'more')
+
+statement ok
+alter table t add column extra int default 5
+
+query ?
+select * from t order by id
+----
+1 temp 1 5
+2 more 2 5
+
+statement ok
+alter table t rename to u
+
+query ?
+select * from t
+----
+1 lasting
+
+query ?
+select extra from u order by id
+----
+5
+5
+
+statement ok
+alter table u rename to t
+
+statement error (42P16)
+create table r (t int references t)
+
+statement ok
+create temp table r (t int references t)
+
+statement ok
+insert into r values (1)
+
+statement error (23503)
+insert into r values (9)
+
+query ?
+select relname, relpersistence, relnamespace = pg_my_temp_schema() as mine from pg_class where relname in ('t', 'r', 'zz') and relkind = 'r' and relnamespace in (pg_my_temp_schema(), (select oid from pg_namespace where nspname = current_schema())) order by 1, 2
+----
+r t t
+t p f
+t t t
+zz t t
+
+query ?
+select table_type, count(*) from information_schema.tables where table_name in ('t','r') and (table_schema = current_schema() or table_schema like 'pg_temp%') group by 1 order by 1
+----
+"BASE TABLE" 1
+"LOCAL TEMPORARY" 2
+
+statement ok
+create table lasting (a int)
+
+statement ok
+create view v as select * from t
+
+query ?
+select relpersistence from pg_class where relname = 'v' and pg_table_is_visible(oid)
+----
+t
+
+statement ok
+create or replace temp view v as select *, 5 as five from t
+
+query ?
+select * from v order by id
+----
+1 temp 1 5 5
+2 more 2 5 5
+
+statement ok
+create temp view w as select 1 as one
+
+query ?
+select * from w
+----
+1
+
+statement ok
+create temp sequence sq start 7
+
+query ?
+select nextval('sq'), nextval('pg_temp.sq')
+----
+7 8
+
+statement ok
+create temp table made as select id, x from t
+
+query ?
+select * from made order by 1
+----
+1 temp
+2 more
+
+statement ok
+create temp table made2 on commit drop as select id, x from t
+
+query error (42P01)
+select * from made2
+
+statement ok
+create temp table keeps (a int) on commit preserve rows
+
+statement ok
+insert into keeps values (1)
+
+query ?
+select * from keeps
+----
+1
+
+statement ok
+create temp table dels (a int) on commit delete rows
+
+statement ok
+insert into dels values (1)
+
+query ?
+select * from dels
+----
+
+statement ok
+begin
+
+statement ok
+insert into dels values (1), (2)
+
+query ?
+select * from dels order by 1
+----
+1
+2
+
+statement ok
+commit
+
+query ?
+select * from dels
+----
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int) on commit drop
+
+statement ok
+insert into inner_t select generate_series(1, 5)
+
+query ?
+select sum(a) from inner_t
+----
+15
+
+statement ok
+insert into dels select a from inner_t
+
+query ?
+select count(*) from dels
+----
+5
+
+statement ok
+commit
+
+query error (42P01)
+select * from inner_t
+
+query ?
+select count(*) from dels
+----
+0
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int) on commit drop
+
+statement ok
+insert into inner_t select generate_series(1, 5)
+
+statement ok
+rollback
+
+query error (42P01)
+select * from inner_t
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int primary key)
+
+statement ok
+savepoint s
+
+statement ok
+insert into inner_t values (1), (2)
+
+statement ok
+rollback to s
+
+statement ok
+insert into inner_t values (3)
+
+statement ok
+commit
+
+query ?
+select * from inner_t
+----
+3
+
+statement error (42P16)
+create table oc (a int) on commit drop
+
+statement ok
+begin read only
+
+statement ok
+insert into t (id, x) values (50, 'ro')
+
+statement ok
+update t set x = 'ro2' where id = 50
+
+statement ok
+rollback
+
+statement ok
+begin read only
+
+statement error (25006)
+create temp table ro (a int)
+
+statement ok
+rollback
+
+statement ok
+drop table t cascade
+
+query ?
+select * from t
+----
+1 lasting
+
+statement ok
+drop table t
+
+statement ok
+create table in_temp (a int)
+
+query ?
+select relpersistence from pg_class where relname = 'in_temp'
+----
+p
+
+statement ok
+create table t (id int primary key, x text)
+
+statement ok
+create temp table t (id int primary key, x text)
+
+query ?
+select * from t
+----
+
+query ?
+select * from t
+----
+
+statement ok
+create type pg_temp.mood as enum ('a', 'b')
+
+statement ok
+create temp table tm (m mood)
+
+statement ok
+insert into tm values ('b')
+
+query ?
+select * from tm
+----
+b
+
+statement ok
+truncate t
+
+statement ok
+truncate made
+
+query ?
+select * from made
+----
+
+statement ok
+drop table made
+
+statement ok
+comment on table tm is 'hello'
+
+query ?
+select obj_description('tm'::regclass)
+----
+hello
+
+statement ok
+discard temp
+
+query error (42P01)
+select * from tm
+
+statement ok
+create temp table tm (a int)
+
+query ?
+select * from tm
+----
+
+query ?
+select * from tm
+----
+
+statement ok
+begin
+
+statement error (42P07)
+create temp table tm (a int)
+
+statement error (25P02)
+discard temp
+
+statement ok
+rollback
+
+statement ok
+create temp table a (id int generated always as identity primary key, b int unique, check (b > 0))
+
+query ?
+insert into a (b) values (1), (2) returning *
+----
+1 1
+2 2
+
+query ?
+insert into a (b) values (2) on conflict (b) do update set b = a.b + 5 returning *
+----
+2 7
+
+statement error (23514)
+insert into a (b) values (0)
+
+query ?
+select conname from pg_constraint where conrelid = 'a'::regclass order by 1
+----
+a_b_check
+a_b_key
+a_pkey
+
+statement ok
+analyze a
+
+statement error (25P01)
+lock table a in access share mode
+
+query ?
+with ins as (insert into a (b) values (33) returning b) select * from ins
+----
+33
+
+statement ok
+delete from a where b = 33
+
+query ?
+update a set b = b * 2 where id = 1 returning *
+----
+1 2
+
+query ?
+select nspname ~ '^pg_temp_[0-9]+$' from pg_namespace where oid = pg_my_temp_schema()
+----
+t
+
+query ?
+select pg_is_other_temp_schema(pg_my_temp_schema()), pg_is_other_temp_schema(2200)
+----
+f f
+
+query ?
+select has_table_privilege('a', 'select')
+----
+t
+
+statement ok
+discard temp
+
+# What ON COMMIT says is about the table that was made, not about its name.
+statement ok
+create temp table kept (a int)
+
+statement ok
+insert into kept values (1)
+
+statement ok
+create temp table if not exists kept (a int) on commit drop
+
+statement error (42P07)
+create temp table kept (a int) on commit drop
+
+statement ok
+create temp table if not exists kept on commit delete rows as select 5 as a
+
+statement ok
+insert into kept values (2)
+
+query ?
+select * from kept order by 1
+----
+1
+2
+
+statement ok
+begin
+
+statement ok
+drop table kept
+
+statement ok
+create temp table kept (a int) on commit drop
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+savepoint s
+
+statement ok
+drop table kept
+
+statement ok
+create temp table kept (a int) on commit delete rows
+
+statement ok
+rollback to s
+
+statement ok
+insert into kept values (3)
+
+statement ok
+commit
+
+statement ok
+insert into kept values (4)
+
+query ?
+select count(*) from kept
+----
+4
+
+statement ok
+create temp table emptied (a int) on commit delete rows
+
+statement error (42P07)
+create temp table emptied (a int)
+
+statement ok
+begin
+
+statement ok
+drop table emptied
+
+statement ok
+create temp table emptied (a int)
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+alter table emptied rename to other
+
+statement ok
+rollback
+
+statement ok
+insert into emptied values (1)
+
+query ?
+select count(*) from emptied
+----
+0
+
+statement ok
+drop table emptied
+
+statement ok
+alter table kept rename to emptied
+
+statement ok
+insert into emptied values (5)
+
+query ?
+select count(*) from emptied
+----
+5
+
+statement ok
+begin
+
+statement ok
+create temp table before (a int) on commit delete rows
+
+statement ok
+create temp table gone_before (a int) on commit drop
+
+statement ok
+insert into before values (1)
+
+statement ok
+alter table before rename to later
+
+statement ok
+alter table gone_before rename to gone_later
+
+query ?
+select count(*) from later
+----
+1
+
+statement ok
+commit
+
+query ?
+select count(*) from later
+----
+0
+
+statement error (42P01)
+select * from gone_later
+
+# A commit can't empty a table if rows that stay refer to it.
+statement ok
+create temp table parent (id int primary key) on commit delete rows
+
+statement ok
+create temp table child (id int references parent) on commit delete rows
+
+statement error (0A000)
+create temp table lasting_child (id int references parent)
+
+statement ok
+begin
+
+statement ok
+insert into parent values (1)
+
+statement ok
+insert into child values (1)
+
+query ?
+select * from child
+----
+1
+
+statement ok
+commit
+
+query ?
+select count(*) from child
+----
+0
+
+statement ok
+begin read only
+
+query ?
+select a from emptied where a = 5 for update
+----
+5
+
+statement ok
+delete from emptied where a = 5
+
+statement ok
+commit
+
+query ?
+select count(*) from emptied
+----
+4
+
+statement ok
+discard temp
+
+# The query still means the table that was there before.
+statement ok
+create table refilled (id int, m text)
+
+statement ok
+insert into refilled values (1, 'a'), (2, 'b')
+
+statement ok
+create temp table refilled as select x.id, m from refilled x join refilled using (id, m) where exists (select from refilled where id = 2)
+
+statement ok
+insert into refilled values (3, 'c')
+
+query ?
+select * from refilled order by id
+----
+1 a
+2 b
+3 c
+
+statement ok
+discard temp
+
+query ?
+select * from refilled order by id
+----
+1 a
+2 b
+
+# The first temporary table can refer to itself.
+statement ok
+create temp table self (id int primary key, parent int references self (id))
+
+statement ok
+insert into self values (1, 1), (2, 1)
+
+statement error (23503)
+insert into self values (3, 5)
+
+statement ok
+create type pg_temp.e as enum ('a', 'b')
+
+statement ok
+create temp view typed as select 'a'::pg_temp.e as x, 'pg_temp.self' as y
+
+query ?
+select * from typed
+----
+a pg_temp.self
+
+statement ok
+create temp table et (x pg_temp.e check (x <> 'b'::pg_temp.e), y pg_temp.e default 'a'::pg_temp.e)
+
+query ?
+insert into et values ('a') returning *
+----
+a a
+
+statement error (23514)
+insert into et values ('b')
+
+statement ok
+create view over_et as select e.x from pg_temp.et as e
+
+query ?
+select * from over_et
+----
+a
+
+query ?
+select 'pg_temp.et'::regclass::text
+----
+et
+
+statement ok
+discard temp
+
+statement error (42P01)
+select * from over_et
+
+statement ok
+drop table refilled
+
+statement ok
+create temp table pg_namespace as select nspname from pg_namespace where nspname = 'pg_catalog'
+
+query ?
+select * from pg_temp.pg_namespace
+----
+pg_catalog
+
+statement ok
+drop table pg_temp.pg_namespace
+
+# Every way to write CREATE TABLE AS works for temporary tables too.
+statement ok
+create temp table named (x, "Y z") as select 1, 2 with data
+
+query ?
+select x, "Y z" from named
+----
+1 2
+
+statement ok
+create temporary table if not exists named_too (x) on commit delete rows as select 1 with no data
+
+statement ok
+begin
+
+query ?
+insert into named_too values (5) returning x
+----
+5
+
+statement ok
+commit
+
+query ?
+select count(*) from named_too
+----
+0
+
+statement ok
+create local temp table named_drop (x) on commit drop as select 1
+
+statement error (42P01)
+select * from named_drop
+
+statement error (42601)
+create local transient temp table named_drop (x) as select 1
+
+statement ok
+discard temp

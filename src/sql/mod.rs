@@ -84,8 +84,10 @@ pub(crate) const USER: &str = "poneglyph";
 pub struct Database {
     pub(crate) ledger: Ledger,
     catalog: RwLock<Arc<Catalog>>,
-    /// Whether a table can be made without this node noticing.
-    has_other_nodes: bool,
+    /// The number of this node, if there are others. Then a table can be made without this one noticing.
+    node: Option<u16>,
+    /// The schemas for the temporary tables of the clients here.
+    taken_schemas: session::TakenSchemas,
     /// What the joins that are running use.
     join_memory: memory::Meter,
     templates: templates::Templates,
@@ -99,18 +101,18 @@ impl Database {
     /// Creates a database in `dir`. The number of shards can't be changed later, so choose more than you
     /// have machines: shards can move between machines but not split.
     pub fn create(dir: impl AsRef<Path>, shard_count: u16) -> Result<Self, Error> {
-        Self::new(Ledger::create(dir, shard_count)?, false)
+        Self::new(Ledger::create(dir, shard_count)?, None)
     }
 
     /// Opens an existing database. Anything that a crash interrupted is finished before this returns.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::new(Ledger::open(dir)?, false)
+        Self::new(Ledger::open(dir)?, None)
     }
 
     /// Like [`Self::open`], but each shard keeps only about this many bytes of new data in memory. No
     /// answer depends on it. With very little, a test reaches the code for data on disk soon.
     pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
-        Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?, false)
+        Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?, None)
     }
 
     /// Creates one node of a database on several machines. Do this once for every node, and use
@@ -124,7 +126,10 @@ impl Database {
         node: u16,
         listener: TcpListener,
     ) -> Result<Self, Error> {
-        Self::new(Ledger::create_node(dir, cluster, node, listener)?, true)
+        Self::new(
+            Ledger::create_node(dir, cluster, node, listener)?,
+            Some(node),
+        )
     }
 
     /// Opens one node of a database on several machines, which [`Self::create_node`] made. Until another
@@ -137,12 +142,13 @@ impl Database {
         node: u16,
         listener: TcpListener,
     ) -> Result<Self, Error> {
-        Self::new(Ledger::open_node(dir, cluster, node, listener)?, true)
+        Self::new(Ledger::open_node(dir, cluster, node, listener)?, Some(node))
     }
 
     /// Shards may be moving, and other nodes may come and go. So this tries again until there is an
     /// answer, unless one of the shards here has failed, because that doesn't get better.
-    fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
+    fn new(ledger: Ledger, node: Option<u16>) -> Result<Self, Error> {
+        let has_other_nodes = node.is_some();
         let load = || loop {
             match load_catalog(&ledger, None, has_other_nodes) {
                 // Without a cause, the shard has failed just now, and the next try says why.
@@ -166,7 +172,8 @@ impl Database {
         Ok(Self {
             ledger,
             catalog: RwLock::new(Arc::new(catalog)),
-            has_other_nodes,
+            node,
+            taken_schemas: session::TakenSchemas::default(),
             join_memory: memory::Meter::default(),
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
@@ -217,7 +224,7 @@ impl Database {
 
     /// Whoever can connect now.
     pub(crate) fn users(&self) -> user::Users {
-        if self.has_other_nodes {
+        if self.has_other_nodes() {
             // If the shard with the list of tables is away, those that were there last can still connect.
             let _ = block_in_place(|| self.reload_catalog());
         }
@@ -263,7 +270,7 @@ impl Database {
     }
 
     pub(crate) fn has_other_nodes(&self) -> bool {
-        self.has_other_nodes
+        self.node.is_some()
     }
 
     /// Loads the list of tables again if another node has changed it.
@@ -292,7 +299,7 @@ impl Database {
         let at = self.ledger.snapshot()?;
         // The clocks of some shards can be behind that time. So a table that somebody makes from now on could
         // still get rows with an earlier one.
-        if self.has_other_nodes {
+        if self.has_other_nodes() {
             self.reload_catalog_at(Some(at))?;
         } else {
             // Whoever writes later to a table that isn't in the catalog yet does that after this.
@@ -307,7 +314,7 @@ impl Database {
     }
 
     fn reload_catalog_at(&self, as_of: Option<Time>) -> Result<(), Error> {
-        let new = load_catalog(&self.ledger, as_of, self.has_other_nodes)?;
+        let new = load_catalog(&self.ledger, as_of, self.has_other_nodes())?;
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         // Another connection may have loaded a newer one in the meantime.
         if (new.changes, new.as_of) > (catalog.changes, catalog.as_of) {
@@ -337,7 +344,7 @@ fn load_catalog(
     let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
-    Catalog::load(tables, as_of)
+    Catalog::load(&tables, as_of)
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which
@@ -416,7 +423,7 @@ mod tests {
         let node_1 = std::thread::spawn(move || {
             let mut answers = vec![
                 Response::Clock(Time::new(1)),
-                Response::Read(Ok(Answer::Tables(Vec::new()))),
+                Response::Read(Ok(Answer::Tables(std::sync::Arc::default()))),
                 Response::Clock(Time::new(1)),
                 Response::Read(Err(ReadError::Stopped(ShardId(1)))),
                 Response::Clock(Time::new(1)),
@@ -439,7 +446,7 @@ mod tests {
             }
             true
         });
-        let database = Database::new(ledger, true);
+        let database = Database::new(ledger, Some(1));
         assert!(database.is_ok(), "{:?}", database.err());
         drop(database);
         assert!(node_1.join().unwrap(), "it didn't ask again");
@@ -451,7 +458,7 @@ mod tests {
         let ledger = Ledger::create(dir.path(), 1).unwrap();
         let places = ledger.actors.places();
         places.ask(ShardId(0), Tables { until: None }, |_| panic!("a bug"));
-        let error = Database::new(ledger, false).err().unwrap().to_string();
+        let error = Database::new(ledger, None).err().unwrap().to_string();
         assert!(error.contains("shard 0 gave no answer"), "{error}");
         assert!(error.contains("hit a bug"), "{error}");
     }

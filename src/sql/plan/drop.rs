@@ -48,8 +48,7 @@ pub(super) fn plan_drop(sql: &Sql, catalog: &Catalog) -> Result<Plan, SqlError> 
         return plan_drop_users(names, *if_exists);
     }
     if *object_type == ObjectType::Type && !has_more {
-        // Whatever depends on a type keeps it, also with CASCADE.
-        return plan_drop_types(names, *if_exists, catalog);
+        return plan_drop_types(names, *if_exists, *cascade, catalog);
     }
     if *object_type == ObjectType::Schema && !has_more {
         return plan_drop_schemas(names, *if_exists, *cascade);

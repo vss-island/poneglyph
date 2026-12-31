@@ -58,9 +58,10 @@ impl Database {
                         Request::Statement(sql, params) => query(&mut session, &sql, &params),
                     };
                     if outbox.send(answer).is_err() {
-                        return;
+                        break;
                     }
                 }
+                block_on(session.end());
             })?;
         Ok(Connection {
             requests: Some(requests),

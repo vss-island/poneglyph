@@ -1255,7 +1255,7 @@ fn a_lost_shard_does_not_get_in_the_way_of_deletions_from_others() {
         while !ledger.has_failed(lost) {
             std::thread::yield_now();
         }
-        let db = Arc::new(Database::new(ledger, has_other_nodes).unwrap());
+        let db = Arc::new(Database::new(ledger, has_other_nodes.then_some(1)).unwrap());
         let mut session = Session::new(db);
         let sql = format!("BEGIN; DELETE FROM items WHERE id = {}; COMMIT", ids[0]);
         // With other nodes, the first try can fail.
@@ -1272,7 +1272,7 @@ fn a_new_table_has_no_rows_from_before_a_search() {
     for has_other_nodes in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
-        let open = |ledger| Arc::new(Database::new(ledger, has_other_nodes).unwrap());
+        let open = |ledger| Arc::new(Database::new(ledger, has_other_nodes.then_some(1)).unwrap());
         let db = open(Ledger::create(&path, 4).unwrap());
         let mut session = Session::new(db.clone());
         let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;

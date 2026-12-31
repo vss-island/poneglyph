@@ -9,6 +9,15 @@ use sqlparser::ast::{Ident, ObjectName};
 /// The schema that every database has.
 pub(crate) const PUBLIC: &str = "public";
 
+/// What a client calls the schema of its own temporary tables.
+pub(crate) const TEMPORARY: &str = "pg_temp";
+
+/// Whether a schema has the temporary tables of some client. Nobody else can make one with such a name.
+pub(crate) fn is_temporary(schema: &str) -> bool {
+    let number = schema.strip_prefix(TEMPORARY);
+    number.is_some_and(|number| number.starts_with('_'))
+}
+
 /// Between the name of the schema and the rest. No client can write such a character.
 const SEPARATOR: char = '\0';
 
@@ -58,6 +67,11 @@ impl Name {
     pub fn written(&self) -> ObjectName {
         let quoted = |name| Ident::with_quote('"', name);
         vec![quoted(self.schema()), quoted(self.plain())].into()
+    }
+
+    /// Whether it is gone when a client leaves.
+    pub fn is_temporary(&self) -> bool {
+        is_temporary(self.schema())
     }
 
     /// Another name in the same schema.

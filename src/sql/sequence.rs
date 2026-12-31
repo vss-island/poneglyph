@@ -24,7 +24,6 @@ use super::interrupt::{self, Reason};
 use super::name::Name;
 use super::plan::{FIRST_ISOLATION, ISOLATION};
 use super::rights::{Kind, Rights, Role};
-use super::schema::SYSTEM;
 use super::schema::SearchPath;
 use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
@@ -748,20 +747,35 @@ impl Numbers {
         lock(&self.session).new.remove(&number);
     }
 
-    /// The row of a new sequence at the commit, if the transaction has used it.
-    pub fn new_row(&self, sequence: &Sequence) -> Option<(RowKey, Arc<[u8]>)> {
+    /// The row of a new sequence at the commit, if the transaction has used it. Its number is higher by `moved` then.
+    pub fn new_row(&self, sequence: &Sequence, moved: u32) -> Option<(RowKey, Arc<[u8]>)> {
         let session = lock(&self.session);
         let state = session.new.get(&sequence.number)?.state?;
+        let number = TableNumber::new(sequence.number.get() + moved);
+        let rows = Table {
+            number,
+            ..Table::clone(&sequence.rows)
+        };
+        let sequence = Sequence {
+            number,
+            rows: Arc::new(rows),
+            ..sequence.clone()
+        };
         Some((sequence.key(), encode_row(&sequence.row(state))))
     }
 
-    /// The transaction that has made these is committed.
-    pub fn keep_new(&self, numbers: impl Iterator<Item = TableNumber>) {
+    /// The transaction that has made these is committed, and the numbers are higher by `moved`.
+    pub fn keep_new(&self, sequences: &[Arc<Sequence>], moved: u32) {
         let mut session = lock(&self.session);
-        for number in numbers {
+        let later = |number: TableNumber| TableNumber::new(number.get() + moved);
+        let is_new = |number| sequences.iter().any(|sequence| sequence.number == number);
+        if let Some((last, _)) = session.last.as_mut().filter(|(last, _)| is_new(*last)) {
+            *last = later(*last);
+        }
+        for number in sequences.iter().map(|sequence| sequence.number) {
             let new = session.new.remove(&number);
             if let Some(last) = new.and_then(|new| new.last) {
-                session.last_of.insert(number, last);
+                session.last_of.insert(later(number), last);
             }
         }
     }
@@ -775,10 +789,10 @@ impl Numbers {
     ) -> Result<Value, SqlError> {
         match (function, args) {
             (CatalogFunction::Schemas, [Value::Bool(with_system)]) => {
-                let mut schemas = Vec::new();
-                let is_named = catalog.path.iter().any(|schema| schema == SYSTEM);
-                schemas.extend((*with_system && !is_named).then_some(SYSTEM));
-                schemas.extend(catalog.path.iter());
+                let schemas: Vec<_> = match with_system {
+                    true => catalog.path.with_system().collect(),
+                    false => catalog.path.named().collect(),
+                };
                 let schemas = schemas.into_iter().map(|name| Value::Text(name.into()));
                 return Ok(Value::Array(schemas.collect()));
             }
@@ -878,7 +892,7 @@ impl Numbers {
                 return Ok(Value::Int(last?));
             }
         };
-        if self.is_read_only.load(Ordering::Relaxed) {
+        if self.is_read_only.load(Ordering::Relaxed) && !sequence.name.is_temporary() {
             let message = format!("cannot execute {what} in a read-only transaction");
             return Err(SqlError::new(code::READ_ONLY, message));
         }
@@ -933,6 +947,13 @@ impl Numbers {
     }
 
     fn sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
+        let sequence = self.any_sequence(oid, catalog)?;
+        catalog.path.check_not_of_others(&sequence.name)?;
+        Ok(sequence)
+    }
+
+    /// The same, also if it is a temporary one of somebody else.
+    fn any_sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
         let number = number_of(oid);
         if let Some(sequence) = number.and_then(|number| catalog.sequence(number)) {
             return Ok(sequence.clone());

@@ -8,13 +8,14 @@ use sqlparser::ast::{
 };
 
 use super::create_table::check_name;
+use super::parse::parse_expression;
 use super::user::RoleName;
 use super::{Plan, parse, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
-use crate::sql::name::{Name, PUBLIC};
+use crate::sql::name::{Name, PUBLIC, TEMPORARY};
 use crate::sql::schema::SYSTEM;
 use crate::sql::system::{split_names, type_named, with_schema};
 
@@ -190,9 +191,10 @@ pub(in crate::sql) fn rename_types(
 pub(super) fn with_schemas_of_types<T: VisitMut + Clone>(sql: &T, types: &Types) -> T {
     let mut sql = sql.clone();
     rename_types(&mut sql, |schema, name| {
+        // Only the client itself knows which schema it calls `pg_temp`.
         let found = match schema {
+            Some(TEMPORARY) | None => types.find(schema, name)?,
             Some(_) => return None,
-            None => types.find(None, name)?,
         };
         let name = &found.ty.definition().name;
         (name.schema() != PUBLIC).then(|| name.clone())
@@ -310,8 +312,9 @@ pub(in crate::sql) fn names_in_quotes(sql: &str) -> Result<Vec<Name>, SqlError> 
 /// looked up on the search path of whoever reads the view.
 pub(super) fn with_schemas_in_quotes<T: VisitMut>(mut sql: T, catalog: &Catalog) -> T {
     rename_quoted(&mut sql, |what, schema, name| {
-        if schema.is_some() {
-            return None;
+        if let Some(schema) = schema {
+            let meant = catalog.path.meant(schema);
+            return (meant != schema).then(|| Name::new(meant, name));
         }
         match what {
             Quoted::Relation => {
@@ -335,6 +338,8 @@ pub(super) fn with_schemas_in_quotes<T: VisitMut>(mut sql: T, catalog: &Catalog)
 /// Gives the tables in a query their schema.
 struct WholeTables<'a> {
     catalog: &'a Catalog,
+    /// Whether those in `public` get it too.
+    all: bool,
     /// The names in `WITH` that hide tables, for each query around.
     hidden: Vec<Vec<String>>,
     /// The `WITH` of these queries, which are changed already.
@@ -375,12 +380,24 @@ impl VisitorMut for WholeTables<'_> {
         if let ast::TableFactor::Table {
             name, args: None, ..
         } = factor
+            && let Ok((Some(schema), own)) = split_name(name)
+            && self.catalog.path.meant(&schema) != schema
+        {
+            *name = self.catalog.resolve(Some(&schema), &own).written();
+        } else if let ast::TableFactor::Table {
+            name, args: None, ..
+        } = factor
             && let Ok((None, own)) = split_name(name)
             && !self.hidden.iter().flatten().any(|hidden| *hidden == own)
-            && self.catalog.system_table(None, &own).is_none()
         {
+            if let Some(system) = self.catalog.system_table(None, &own) {
+                if self.all {
+                    *name = Name::new(system.schema, &own).written();
+                }
+                return ControlFlow::Continue(());
+            }
             let found = self.catalog.resolve(None, &own);
-            if found.schema() != PUBLIC && self.catalog.has(&found) {
+            if (self.all || found.schema() != PUBLIC) && self.catalog.has(&found) {
                 *name = found.written();
             }
         }
@@ -389,11 +406,31 @@ impl VisitorMut for WholeTables<'_> {
 }
 
 /// Without a schema, a table in a stored query is in `public`, like a type.
-pub(super) fn with_schemas_of_tables<T: VisitMut>(mut sql: T, catalog: &Catalog) -> T {
+pub(super) fn with_schemas_of_tables<T: VisitMut>(sql: T, catalog: &Catalog) -> T {
+    with_schemas(sql, catalog, false)
+}
+
+/// For a query that has to read the same tables when there is a new one that hides one of them.
+pub(super) fn with_all_schemas<T: VisitMut>(sql: T, catalog: &Catalog) -> T {
+    with_schemas(with_schemas_in_quotes(sql, catalog), catalog, true)
+}
+
+fn with_schemas<T: VisitMut>(mut sql: T, catalog: &Catalog, all: bool) -> T {
     let _ = sql.visit(&mut WholeTables {
         catalog,
+        all,
         hidden: Vec::new(),
         with: Vec::new(),
     });
     sql
+}
+
+/// Whether an expression that is stored names one of these types.
+pub(in crate::sql) fn names_a_type(sql: &str, types: &[Name]) -> Result<bool, SqlError> {
+    let mut is_named = false;
+    rename_types(&mut parse_expression(sql)?, |schema, name| {
+        is_named |= types.contains(&Name::new(schema.unwrap_or(PUBLIC), name));
+        None
+    });
+    Ok(is_named)
 }

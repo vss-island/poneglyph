@@ -15,9 +15,19 @@ use crate::sql::name::Name;
 
 #[derive(Clone, Debug)]
 pub(crate) enum TypePlan {
-    Create { name: Name, labels: Vec<String> },
-    Alter { name: Name, change: TypeChange },
-    Drop { names: Vec<Name>, if_exists: bool },
+    Create {
+        name: Name,
+        labels: Vec<String>,
+    },
+    Alter {
+        name: Name,
+        change: TypeChange,
+    },
+    Drop {
+        names: Vec<Name>,
+        if_exists: bool,
+        cascade: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -106,12 +116,14 @@ pub(super) fn plan_alter_type(alter: &ast::AlterType, catalog: &Catalog) -> Resu
 pub(super) fn plan_drop_types(
     names: &[ObjectName],
     if_exists: bool,
+    cascade: bool,
     catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let names = names.iter().map(|name| type_named(name, catalog));
     Ok(Plan::Type(TypePlan::Drop {
         names: names.collect::<Result<_, _>>()?,
         if_exists,
+        cascade,
     }))
 }
 

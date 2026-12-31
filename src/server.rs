@@ -149,6 +149,7 @@ pub fn serve_with(
             result = accept => result,
             () = stop => Ok(()),
             never = hear_of_changes(&database, &shared[0]) => never,
+            never = drop_left_behind(&database, &shared[0]) => never,
         }
     })
 }
@@ -167,6 +168,21 @@ async fn hear_of_changes<T>(database: &Arc<Database>, thread: &Thread) -> T {
         // If the shard with the list is away, the next time may be better.
         let ask = move || _ = database.hear_of_changes();
         let _ = thread.runtime.spawn_blocking(ask).await;
+    }
+}
+
+/// How often to look for temporary tables whose clients are gone. Usually, only a crash leaves some.
+const TIDY_EVERY: Duration = Duration::from_secs(60);
+
+/// The same after it couldn't drop some, usually because a node that has just started doesn't know the others yet.
+const TIDY_AGAIN: Duration = Duration::from_secs(5);
+
+async fn drop_left_behind<T>(database: &Arc<Database>, thread: &Thread) -> T {
+    loop {
+        let database = database.clone();
+        let tidy = async move { database.drop_left_behind().await };
+        let is_tidy = thread.runtime.spawn(tidy).await.unwrap_or(false);
+        tokio::time::sleep(if is_tidy { TIDY_EVERY } else { TIDY_AGAIN }).await;
     }
 }
 
@@ -211,9 +227,12 @@ impl Thread {
         let tls = access.options.tls.as_ref();
         let tls = tls.map(|tls| tls.acceptor.clone());
         self.runtime.spawn(async move {
+            let connection = handlers.0.clone();
             // An error here means that the client went away.
             let socket = tokio::net::TcpStream::from_std(socket)?;
-            serve_client(socket, tls, handlers, place).await
+            let result = serve_client(socket, tls, handlers, place).await;
+            connection.session.lock().await.end().await;
+            result
         });
     }
 }

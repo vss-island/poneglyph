@@ -420,3 +420,46 @@ fn emptying_a_table_undoes_no_change_of_it() {
     assert_eq!((wrong.0, wrong.2), (vec![], vec![]));
     assert!(wrong.1 > 50, "{}", wrong.1);
 }
+
+/// Transactions that make tables and fill them don't get in each other's way, though each table has a number that nobody
+/// else may have.
+#[test]
+fn tables_are_made_and_filled_at_the_same_time() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 3).unwrap());
+    let failures = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for client in 0..6 {
+            let (database, failures) = (&database, &failures);
+            scope.spawn(move || {
+                let mut connection = database.connect().unwrap();
+                for round in 0..20 {
+                    let name = format!("t{client}_{round}");
+                    let make = [
+                        "BEGIN".into(),
+                        format!("CREATE TABLE {name} (id serial PRIMARY KEY, n int UNIQUE)"),
+                        format!("CREATE TABLE {name}_b (id int REFERENCES {name}, n int)"),
+                        format!("INSERT INTO {name} (n) SELECT * FROM generate_series(1, 5)"),
+                        format!("INSERT INTO {name}_b SELECT id, {client} FROM {name}"),
+                        "COMMIT".into(),
+                    ];
+                    while let Err(code) = run(&mut connection, &make) {
+                        assert_eq!(code, "40001");
+                        failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let insert = format!("INSERT INTO {name} (n) VALUES (6) RETURNING id");
+                    let id = connection.run(&insert).unwrap().rows;
+                    assert_eq!(id, [[Value::Int(6)]]);
+                    let sum = format!(
+                        "SELECT count(*), sum(a.n), min(b.n), max(b.n) FROM {name} a JOIN {name}_b b USING (id)"
+                    );
+                    let sum = connection.run(&sum).unwrap().rows;
+                    let wanted = [5, 15, client, client].map(Value::Int);
+                    assert_eq!(sum, [wanted]);
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner();
+    assert!(failures < 12, "{failures} of 120 had to run again");
+}

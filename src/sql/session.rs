@@ -18,8 +18,7 @@ use tokio::task::block_in_place;
 use super::about::About;
 use super::addition::load_row;
 use super::catalog::{
-    self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Table, UniqueKind,
-    encode_row,
+    self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Table, encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
 use super::clients::Client;
@@ -34,12 +33,13 @@ use super::name::Name;
 use super::needs::{self, Need};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
-    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, Only, OutputColumn, Plan,
-    Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked, plan,
+    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnCommit, OnConflict, Only,
+    OutputColumn, Plan, Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked,
+    plan,
 };
 use super::rights::{Kind, Rights, Role};
 use super::select::subquery::Answers;
-use super::sequence::{NewSequence, Numbers};
+use super::sequence::{NewSequence, Numbers, Sequence};
 use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, no_setting};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
@@ -58,15 +58,17 @@ use crate::types::{
 use cascade::{Events, Followed, Gone, Target, gone_from_uniques};
 use copy::Copy;
 use deferred::{Deferred, DeferredMark};
-use new_tables::next_view;
+use new_tables::{NewNumbers, next_view};
 use sequences::{check_defaults, drop_from_column, needed_sequences};
 use settings::{KnownPath, SetHere};
+use temporary::{Temporary, check_types_last};
 use unique::{not_unique, values_of};
-use views::{check_views, renew_tables_of_views, views_to_drop};
+use views::{check_views, renew_tables_of_views, views_to_drop, views_without_columns};
 use with_changes::Parts;
 
 pub(crate) use copy::CopyError;
 use cursors::Cursors;
+pub(super) use temporary::TakenSchemas;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
@@ -100,6 +102,7 @@ pub(crate) struct Session {
     acting: Option<((Edition, u64), Role)>,
     /// Where the last statement has looked for names.
     path: Mutex<Option<KnownPath>>,
+    temporary: Temporary,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -149,13 +152,15 @@ struct Open {
     holders: Undo<Groups<RowKey, RowKey>>,
     deferred: Deferred,
     /// The new sequences whose last numbers the commit writes.
-    used_sequences: Vec<TableNumber>,
+    used_sequences: Vec<Arc<Sequence>>,
     /// While a statement with changes in its `WITH` runs.
     parts: Option<Parts>,
     /// What foreign keys have changed since the last check, if there are savepoints.
     followed: Vec<Followed>,
     /// `None` as long as it hasn't changed any.
     settings: Option<SetHere>,
+    /// What it says about its temporary tables, see [`Temporary`]. `None` means that nothing happens to them.
+    on_commit: Undo<BTreeMap<Name, Option<OnCommit>>>,
     cursors: Cursors,
 }
 
@@ -208,6 +213,7 @@ struct Savepoint {
     holders: usize,
     deferred: DeferredMark,
     settings: Option<SetHere>,
+    on_commit: usize,
     cursors: usize,
     /// See [`Open::state`].
     #[cfg(test)]
@@ -438,6 +444,7 @@ impl Prepared {
         let mut params = self.params.iter().copied().map(Some).collect();
         let (new, needs) = needs::collect(|| plan(statement, catalog, &mut params));
         let plan = new?;
+        needs::check_not_of_others(&needs, catalog)?;
         if self.plan.as_ref().and_then(columns_of) != columns_of(&plan) {
             return Err(result_has_changed());
         }
@@ -525,6 +532,7 @@ impl Open {
             parts: None,
             followed: Vec::new(),
             settings: None,
+            on_commit: Undo::default(),
             cursors: Cursors::default(),
         }
     }
@@ -546,6 +554,7 @@ impl Open {
             self.expects_free.noted(),
             self.holders.noted(),
             self.deferred.noted(),
+            self.on_commit.noted(),
             self.savepoints.len(),
         ];
         all.iter().sum()
@@ -575,6 +584,7 @@ impl Open {
             holders: self.holders.mark(),
             deferred: self.deferred.mark(),
             settings: self.settings.clone(),
+            on_commit: self.on_commit.mark(),
             cursors: self.cursors.mark(),
             #[cfg(test)]
             state: self.state(),
@@ -606,7 +616,7 @@ impl Open {
             format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
             self.own.state(),
             self.deferred.state(),
-            format!("{:?} {:?}", self.mixed, self.settings),
+            format!("{:?} {:?} {:?}", self.mixed, self.settings, *self.on_commit),
         ];
         parts.join("\n")
     }
@@ -636,6 +646,7 @@ impl Open {
             self.expects_free.forget();
             self.holders.forget();
             self.deferred.forget_marks();
+            self.on_commit.forget();
         }
     }
 
@@ -662,6 +673,7 @@ impl Open {
         self.expects_free.go_back(to.expects_free);
         self.holders.go_back(to.holders);
         self.deferred.go_back(&to.deferred);
+        self.on_commit.go_back(to.on_commit);
         self.cursors.go_back(to.cursors);
         self.parts = None;
         self.followed.clear();
@@ -686,6 +698,7 @@ impl Session {
             settings: Settings::default(),
             acting: None,
             path: Mutex::default(),
+            temporary: Temporary::default(),
             first_settings: Settings::default(),
             client: Arc::default(),
             can_copy: true,
@@ -945,7 +958,7 @@ impl Session {
         };
         // Another node may have made it. Once is enough for all of them.
         if fill_in()
-            && self.db.has_other_nodes
+            && self.db.has_other_nodes()
             && block_in_place(|| self.db.reload_catalog()).is_ok()
         {
             fill_in();
@@ -1000,13 +1013,19 @@ impl Session {
         statement: Option<&Arc<Statement>>,
         types: &[Option<Type>],
     ) -> Result<Prepared, SqlError> {
+        if let Some(statement) = statement {
+            self.take_schema_for(statement);
+        }
         let mut params = types.to_vec();
         let mut catalog = self.catalog();
         let plan = |s: &Statement, catalog: &Catalog, params: &mut Vec<_>| {
             let own = self.plan_prepared(s, params);
             let (plan, needs) = needs::collect(|| own.unwrap_or_else(|| plan(s, catalog, params)));
             match plan {
-                Ok(plan) => Ok(Planned { plan, needs }),
+                Ok(plan) => {
+                    needs::check_not_of_others(&needs, catalog)?;
+                    Ok(Planned { plan, needs })
+                }
                 Err(e) => {
                     needs::check_schemas(&needs, catalog, &self.next_actor(catalog))?;
                     Err(e)
@@ -1015,7 +1034,7 @@ impl Session {
         };
         needs::take_missing();
         let mut planned = statement.map(|s| plan(s, &catalog, &mut params));
-        let misses_name = needs::take_missing() && self.db.has_other_nodes;
+        let misses_name = needs::take_missing() && self.db.has_other_nodes();
         let error = planned.as_ref().and_then(|planned| planned.as_ref().err());
         if let Some(statement) = statement
             && (misses_name || error.is_some_and(|e| self.may_be_old(e)))
@@ -1063,7 +1082,7 @@ impl Session {
     fn may_be_old(&self, e: &SqlError) -> bool {
         // Those of a value, a constraint, and a name or type.
         let classes = ["22", "23", "3F", "42"];
-        self.db.has_other_nodes && classes.iter().any(|class| e.code.starts_with(class))
+        self.db.has_other_nodes() && classes.iter().any(|class| e.code.starts_with(class))
     }
 
     /// After this, [`Self::catalog`] has the rights that count now.
@@ -1286,6 +1305,9 @@ impl Session {
         self.numbers.set_read_only(is_read_only);
         let as_of = self.transaction.as_ref().and_then(|t| t.own.as_of.as_ref());
         self.numbers.set_as_of(as_of.map(|pin| pin.time()));
+        if plan.makes_temporary() {
+            self.make_temporary_schema().await?;
+        }
         match plan {
             Plan::Begin(modes) => {
                 // Like Postgres, BEGIN in a transaction does nothing.
@@ -1339,7 +1361,12 @@ impl Session {
                 self.close_cursor(None)?;
                 self.set_role(true, None, false)?;
                 self.set(&SetChange::All, false)?;
+                self.discard_temporary().await?;
                 Ok(Outcome::Done("DISCARD ALL"))
+            }
+            Plan::DiscardTemporary => {
+                self.discard_temporary().await?;
+                Ok(Outcome::Done("DISCARD TEMP"))
             }
             Plan::Declare(declaration) => self.declare(declaration, params).await,
             Plan::Fetch(fetch) => self.fetch(fetch),
@@ -1443,8 +1470,10 @@ impl Session {
                 references,
                 uniques,
                 if_not_exists,
+                on_commit,
             } => {
-                self.create_table(table, sequences, references, uniques, *if_not_exists)
+                let constraints = (&references[..], &uniques[..]);
+                self.create_table(table, sequences, constraints, *if_not_exists, *on_commit)
                     .await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
@@ -1473,8 +1502,10 @@ impl Session {
                 Ok(Outcome::Done(tag))
             }
             Plan::Truncate(plan) => {
-                self.change_tables("TRUNCATE TABLE", |open, db| open.truncate_tables(db, plan))
-                    .await?;
+                self.change_tables("TRUNCATE TABLE", |open, db| {
+                    open.truncate_tables(db, plan, true)
+                })
+                .await?;
                 Ok(Outcome::Done("TRUNCATE TABLE"))
             }
             Plan::Sequence(plan) => {
@@ -1585,7 +1616,7 @@ impl Session {
         select: &SelectForUpdate,
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        self.check_writable("SELECT FOR UPDATE")?;
+        self.check_writable_to(&select.table, "SELECT FOR UPDATE")?;
         self.check_all_readable(&select.rows)?;
         let mut rows = self.select(&select.rows, params).await?;
         for row in &mut rows {
@@ -1670,18 +1701,26 @@ impl Session {
         Ok(())
     }
 
+    /// The same for the rows of a table. Nobody else sees those of a temporary one.
+    fn check_writable_to(&self, table: &Table, what: &str) -> Result<(), SqlError> {
+        match table.name.is_temporary() {
+            true => Ok(()),
+            false => self.check_writable(what),
+        }
+    }
+
     /// Returns `false` if there is already one with this name, and that is fine.
     async fn create_table(
         &mut self,
         table: &Table,
         sequences: &[NewSequence],
-        references: &[NewReference],
-        uniques: &[NewUnique],
+        (references, uniques): (&[NewReference], &[NewUnique]),
         if_not_exists: bool,
+        on_commit: Option<OnCommit>,
     ) -> Result<bool, SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
-        if self.db.has_other_nodes {
+        if self.db.has_other_nodes() {
             // It, or something with the name of a constraint, may have been made or dropped on another node.
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
@@ -1703,7 +1742,10 @@ impl Session {
         let catalog = open.own.catalog(&self.db);
         open.check_may_make(&catalog, name.schema())?;
         catalog.types.renew(&mut table.columns)?;
-        table.about = open.first_about(&catalog, name.schema(), Kind::Table);
+        check_types_last(&table)?;
+        // It can have comments from another table.
+        Arc::make_mut(&mut table.about).access =
+            catalog.first_access(open.actor().role, name.schema(), Kind::Table);
         for reference in references {
             let (other, columns) = reference.referred();
             open.check_may_refer(&catalog, other, columns)?;
@@ -1720,6 +1762,7 @@ impl Session {
             let new: Vec<_> = match reference.table == *name {
                 true => uniques
                     .iter()
+                    .filter(|unique| unique.kind.is_some())
                     .map(|unique| unique.columns.clone())
                     .collect(),
                 false => Vec::new(),
@@ -1736,6 +1779,9 @@ impl Session {
         let first = open.writes.is_empty();
         let source = Source::Table(name.clone());
         open.make(&self.db, source, table.encode(), needs)?;
+        if name.is_temporary() {
+            open.on_commit.insert(name.clone(), on_commit);
+        }
         for sequence in sequences {
             let catalog = open.own.catalog(&self.db);
             let name = sequence.name(&table, |name| catalog.has(name));
@@ -1758,7 +1804,7 @@ impl Session {
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
-                unique: Some(UniqueKind::Constraint),
+                unique: unique.kind,
                 is_filled: true,
             };
             open.writes.must_be_new.insert(open.writes.len());
@@ -1792,7 +1838,7 @@ impl Session {
         let open = self
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
-        if self.db.has_other_nodes {
+        if self.db.has_other_nodes() {
             // The table or an index with this name may have been made or dropped on another node.
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
@@ -1800,6 +1846,7 @@ impl Session {
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
         open.check_owns(&catalog, &new.table)?;
+        (catalog.path).check_own(&new.table, "create indexes on temporary tables")?;
         open.check_may_make(&catalog, new.table.schema())?;
         let is_taken = |name: &Name| catalog.has(name);
         let (name, index) = new.resolve(&table, is_taken)?;
@@ -1826,9 +1873,19 @@ impl Session {
 
     async fn alter(&mut self, alter: &AlterPlan, tag: &str) -> Result<(), SqlError> {
         let mut unchecked = None;
+        let renamed = match alter {
+            AlterPlan::Table { name, changes, .. } if name.is_temporary() => match &changes[..] {
+                [TableChange::Rename { to }] => Some((name.beside(to), self.on_commit_of(name))),
+                _ => None,
+            },
+            _ => None,
+        };
         let change = |open: &mut Open, db: &Database| {
             let (is_changed, left) = open.alter_table(db, alter)?;
             unchecked = left;
+            if is_changed && let Some((name, on_commit)) = &renamed {
+                open.on_commit.insert(name.clone(), *on_commit);
+            }
             Ok(is_changed)
         };
         self.change_tables(tag, change).await?;
@@ -1853,7 +1910,7 @@ impl Session {
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
-            if self.db.has_other_nodes {
+            if self.db.has_other_nodes() {
                 block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             }
             let open = self
@@ -2043,7 +2100,7 @@ impl Session {
 
     /// A table as it is now.
     fn newest(&self, number: TableNumber) -> Result<Option<Arc<Table>>, SqlError> {
-        if self.db.has_other_nodes {
+        if self.db.has_other_nodes() {
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
         Ok(self.db.catalog().table_with(number).cloned())
@@ -2092,7 +2149,7 @@ impl Session {
     ) -> Result<bool, SqlError> {
         let started = Instant::now();
         loop {
-            if self.db.has_other_nodes {
+            if self.db.has_other_nodes() {
                 block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             }
             let catalog = self.db.catalog();
@@ -2125,7 +2182,7 @@ impl Session {
         params: &[Value],
         given: Vec<Vec<Value>>,
     ) -> Result<Outcome, SqlError> {
-        self.check_writable("INSERT")?;
+        self.check_writable_to(&insert.table, "INSERT")?;
         self.check_not_altered(&insert.table)?;
         // In a transaction, the client may do something else if a row is there already, so it has to know it now.
         let alone = self.transaction.is_none();
@@ -2288,7 +2345,7 @@ impl Session {
     }
 
     async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
-        self.check_writable(change.command())?;
+        self.check_writable_to(&change.table, change.command())?;
         let number = change.table.number;
         // Another one without a look can follow, because the shards make both in their order.
         let open = self.transaction.as_ref();
@@ -2411,6 +2468,25 @@ impl Session {
 
     /// Ends the transaction and makes its writes.
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
+        let Some(on_commit) = self.on_commit_afterwards() else {
+            return self.commit_writes().await;
+        };
+        if let Err(e) = self.check_can_empty(&on_commit) {
+            self.transaction = None;
+            return Err(e);
+        }
+        let (emptied, dropped) = self.tables_to_clear(&on_commit);
+        let receipt = self.commit_writes().await?;
+        self.temporary.on_commit = on_commit;
+        // The commit counts, whatever happens now.
+        let clear = self.clear_tables(emptied, dropped);
+        let result = interrupt::to_the_end(clear).await;
+        // If a shard is away, the next commit does it.
+        self.temporary.not_emptied = result.is_err();
+        Ok(receipt)
+    }
+
+    async fn commit_writes(&mut self) -> Result<CommitReceipt, SqlError> {
         let nothing = CommitReceipt {
             posted_at: Time::ZERO,
             duplicates: Vec::new(),
@@ -2454,7 +2530,7 @@ impl Session {
             mut own,
             ..
         } = open;
-        let writes = writes.into_transaction();
+        let mut writes = writes.into_transaction();
         let sources = sources.into_inner();
         let mut expects_free = expects_free.into_inner();
         if !expects_free.is_empty() {
@@ -2478,9 +2554,44 @@ impl Session {
             )
         };
         let has_numbers = writes.writes.iter().any(has_number);
+        let mut again = (has_numbers && !own.has_shown_new())
+            .then(|| NewNumbers::of(&writes, &sources, &settings))
+            .flatten();
+        let started = Instant::now();
+        let mut moved = 0;
         // From here on, nobody could say whether it was made.
         interrupt::check()?;
-        let result = self.db.ledger.commit(writes, self.is_alone()).await;
+        let result = loop {
+            let kept = again.as_ref().map(|_| writes.clone());
+            let result = self.db.ledger.commit(writes, self.is_alone()).await;
+            let is_moved = |e: &Error| match e {
+                Error::Rejected(Reject::TablesChanged(_)) => true,
+                Error::Rejected(Reject::AlreadyExists(index)) => relied_on.contains(index),
+                _ => false,
+            };
+            // Somebody else has made a table meanwhile, and nothing but the numbers of the new ones depends on that.
+            let (Some(numbers), Some(mut kept)) = (&mut again, kept) else {
+                break result;
+            };
+            if !result.as_ref().is_err_and(is_moved) || started.elapsed() >= MAX_RETRY {
+                break result;
+            }
+            let _ = block_in_place(|| self.db.reload_catalog());
+            match numbers.move_to(self.db.catalog().next_number(), &mut kept) {
+                Some(by) => moved += by,
+                None => break result,
+            }
+            for sequence in &used_sequences {
+                let is_it = |source: &Source| matches!(source, Source::Numbers(name) if *name == sequence.name);
+                let place = sources.iter().position(is_it);
+                if let (Some(place), Some((key, value))) =
+                    (place, self.numbers.new_row(sequence, moved))
+                {
+                    kept.writes[place] = Write::InsertRow { key, value };
+                }
+            }
+            writes = kept;
+        };
         let result = result.map_err(|e| match &e {
             // Somebody else has made a table with that number, or with the name that IF NOT EXISTS was about.
             Error::Rejected(Reject::AlreadyExists(index)) if relied_on.contains(index) => {
@@ -2563,7 +2674,7 @@ impl Session {
         if result.is_ok() {
             self.settings = settings;
             self.cursors.hold(cursors);
-            self.numbers.keep_new(used_sequences.into_iter());
+            self.numbers.keep_new(&used_sequences, moved);
         }
         if result.is_ok() && sources.len() >= MIN_LEFT && !sources.iter().any(is_change) {
             // The client needn't wait until all of them are freed. If there is no thread for that, it happens here.
@@ -2835,6 +2946,10 @@ impl Open {
                     return Ok((self.move_to_schema(db, name, *only, schema)?, None));
                 }
                 self.check_owns(&catalog, name)?;
+                // Postgres allows a new name, but then ON COMMIT of the other client wouldn't find the table.
+                if exists {
+                    (catalog.path).check_own(name, "alter temporary tables")?;
+                }
                 let makes = |c: &TableChange| {
                     matches!(
                         c,
@@ -2852,19 +2967,29 @@ impl Open {
             }
             AlterPlan::RenameIndex { name, .. } => self.check_owns(&catalog, name)?,
         }
+        self.make_changes(db, &catalog, alter)
+    }
+
+    /// The same as [`Self::alter_table`], whoever owns the table.
+    fn make_changes(
+        &mut self,
+        db: &Database,
+        catalog: &Arc<Catalog>,
+        alter: &AlterPlan,
+    ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let now = self.started_at.clone();
         let know = |function| select::know(db, Some(&self.own), function);
         let drops = alter.drops();
         let cascades = drops.iter().any(|(_, cascade)| *cascade);
         if cascades && !drops.iter().all(|(_, cascade)| *cascade) {
-            check_drops(&catalog, &drops, &now, &know)?;
+            check_drops(catalog, &drops, &now, &know)?;
         }
         let Some(Altered {
             mut change,
             mut indexes,
             sequences,
             mut unchecked,
-        }) = alter.resolve(&catalog, &now, &know)?
+        }) = alter.resolve(catalog, &now, &know)?
         else {
             return Ok((false, None));
         };
@@ -2888,8 +3013,10 @@ impl Open {
             });
         }
         if cascades {
+            let lost = views_without_columns(catalog, &change)?;
+            change.dropped.extend(lost);
             let given = alter.given_defaults();
-            drop_lost_references(&catalog, &mut change, Some((unchecked.table, &given)))?;
+            drop_lost_references(catalog, &mut change, Some((unchecked.table, &given)))?;
         }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
@@ -2900,7 +3027,10 @@ impl Open {
                  the COMMIT.",
             ));
         }
-        let is_changed = self.change_tables(db, &catalog, change)?;
+        let is_changed = self.change_tables(db, catalog, change)?;
+        if let Some(table) = self.own.catalog(db).table_with(unchecked_table) {
+            check_types_last(table)?;
+        }
         for (name, index) in indexes {
             self.writes.must_be_new.insert(self.writes.len());
             // The change of the table fails too if it isn't the same any more.
@@ -2959,7 +3089,7 @@ impl Open {
         if new.dropped.is_empty() && new.redefined.is_empty() {
             return Ok(false);
         }
-        if db.has_other_nodes {
+        if db.has_other_nodes() {
             renew_tables_of_views(before, &mut new);
         }
         // The shards refuse rows for a definition that isn't there any more, whatever comes first in the transaction.
@@ -3968,9 +4098,12 @@ fn check_drops(
             continue;
         };
         if *cascade {
+            let lost = views_without_columns(&catalog, &change)?;
+            change.dropped.extend(lost);
             drop_lost_references(&catalog, &mut change, None)?;
         }
         let after = catalog.after(&change, next_view()).map_err(ledger_error)?;
+        check_views(&catalog, &after, &change)?;
         check_targets(&after)?;
         check_defaults(&catalog, &after)?;
         catalog = after;
@@ -4058,6 +4191,7 @@ mod prepare;
 mod schemas;
 mod sequences;
 mod settings;
+mod temporary;
 mod truncate;
 mod types;
 mod unique;

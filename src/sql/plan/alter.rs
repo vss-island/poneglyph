@@ -1230,6 +1230,7 @@ impl<'a> Draft<'a> {
             self.add_key(NewUnique {
                 name: key_name,
                 columns: vec![index],
+                kind: Some(UniqueKind::PrimaryKey),
             })?;
         }
         let columns = vec![index];
@@ -1237,7 +1238,11 @@ impl<'a> Draft<'a> {
         let name = is_unique.iter().flatten().next().cloned();
         match is_unique.is_empty() {
             true => Ok(()),
-            false => self.add_unique(NewUnique { name, columns }),
+            false => self.add_unique(NewUnique {
+                name,
+                columns,
+                kind: Some(UniqueKind::Constraint),
+            }),
         }
     }
 

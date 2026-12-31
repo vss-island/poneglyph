@@ -6,9 +6,10 @@ use sqlparser::ast::{self, DataType, Statement as Sql};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use super::create_table::{check_column_count, check_name, plan_create_table};
+use super::create_table::{OnCommit, check_column_count, check_name, plan_create_table};
 use super::parse::parse;
 use super::query::{Untyped, plan_query};
+use super::schema::with_all_schemas;
 use super::with::Tables;
 use super::with_changes::has_changes;
 use super::{Plan, Relation, Select, plan};
@@ -25,6 +26,8 @@ const NO_TYPE: &str = "\0none";
 pub(crate) struct CreateTableAs {
     pub table: Arc<Table>,
     pub if_not_exists: bool,
+    /// Only for a temporary table.
+    pub on_commit: Option<OnCommit>,
     /// The `INSERT` that fills the table, unless it stays empty. It can only be planned once the table is there.
     fill: Option<Box<Sql>>,
 }
@@ -64,7 +67,12 @@ pub(super) fn plan_create_table_as(
     // See [`with_table_queries`].
     plain.transient = false;
     plain.columns.clear();
-    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain, catalog)? else {
+    let Plan::CreateTable {
+        mut table,
+        on_commit,
+        ..
+    } = plan_create_table(&plain, catalog)?
+    else {
         unreachable!("it makes a table");
     };
     let has_no_type = |c: &ast::ColumnDef| matches!(&c.data_type, DataType::Custom(name, _) if name.to_string().contains(NO_TYPE));
@@ -109,10 +117,11 @@ pub(super) fn plan_create_table_as(
         unreachable!("it is an INSERT");
     };
     fill.table = ast::TableObject::TableName(table.name.written());
-    fill.source = Some(Box::new(query.clone()));
+    fill.source = Some(Box::new(with_all_schemas(query.clone(), catalog)));
     Ok(Plan::CreateTableAs(Arc::new(CreateTableAs {
         table,
         if_not_exists: create.if_not_exists,
+        on_commit,
         fill: (!create.transient).then(|| Box::new(Sql::Insert(fill))),
     })))
 }
@@ -136,18 +145,22 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
         if !is_at(0, Keyword::CREATE) {
             continue;
         }
-        if is_at(1, Keyword::TRANSIENT) {
+        let is_any = |i: usize, all: [Keyword; 2]| all.into_iter().any(|word| is_at(i, word));
+        let after_create = 1 + usize::from(is_any(1, [Keyword::GLOBAL, Keyword::LOCAL]));
+        if is_at(after_create, Keyword::TRANSIENT) {
             // So that it is a mistake, as in Postgres.
-            if let Token::Word(word) = &mut result[start + words[1].0].token {
+            if let Token::Word(word) = &mut result[start + words[after_create].0].token {
                 word.quote_style = Some('"');
                 word.keyword = Keyword::NoKeyword;
             }
             continue;
         }
-        if !is_at(1, Keyword::TABLE) {
+        let table =
+            after_create + usize::from(is_any(after_create, [Keyword::TEMP, Keyword::TEMPORARY]));
+        if !is_at(table, Keyword::TABLE) {
             continue;
         }
-        let mut name = if is_at(2, Keyword::IF) { 5 } else { 2 };
+        let mut name = table + if is_at(table + 1, Keyword::IF) { 4 } else { 1 };
         while words
             .get(name + 1)
             .is_some_and(|(_, token)| **token == Token::Period)
@@ -174,6 +187,9 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             let names = list.iter().step_by(2);
             new.extend(names.map(|(place, _)| (*place, Token::make_word(NO_TYPE, Some('"')))));
         }
+        if is_at(next, Keyword::ON) && is_at(next + 1, Keyword::COMMIT) {
+            next += if is_at(next + 2, Keyword::DROP) { 3 } else { 4 };
+        }
         if !is_at(next, Keyword::AS) {
             continue;
         }
@@ -185,7 +201,10 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             if is_at(with, Keyword::WITH) {
                 end = Some(words[with].0..words[count - 1].0 + 1);
                 if is_empty {
-                    new.insert(0, (words[0].0, Token::make_keyword("TRANSIENT")));
+                    new.insert(
+                        0,
+                        (words[after_create - 1].0, Token::make_keyword("TRANSIENT")),
+                    );
                 }
             }
         }

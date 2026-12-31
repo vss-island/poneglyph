@@ -90,7 +90,7 @@ impl Session {
 
     pub(super) fn start_copy(&mut self, copy: &CopyFrom) -> Result<Outcome, SqlError> {
         self.check_can_copy()?;
-        self.check_writable("COPY FROM")?;
+        self.check_writable_to(&copy.insert.table, "COPY FROM")?;
         self.check_not_altered(&copy.insert.table)?;
         let insert = copy.insert.knowing(|function| self.know(function));
         let mut insert = insert.unwrap_or_else(|| Insert::clone(&copy.insert));

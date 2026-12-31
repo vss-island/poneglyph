@@ -9,7 +9,7 @@ use crate::sql::USER;
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Id;
 use crate::sql::error::{SqlError, code};
-use crate::sql::name::Name;
+use crate::sql::name::{Name, is_temporary};
 use crate::sql::rights::Role;
 use crate::sql::schema::no_schema;
 use crate::sql::sequence::{Numbers, Sequence};
@@ -39,6 +39,10 @@ pub(crate) enum CatalogFunction {
     RoleNamed,
     /// Whether a table or an index is found without its schema. `pg_table_is_visible`
     IsVisible,
+    /// `pg_my_temp_schema`
+    OwnTemporary,
+    /// `pg_is_other_temp_schema`
+    IsOtherTemporary,
     /// The same for a type. `pg_type_is_visible`
     TypeIsVisible,
     /// `pg_get_indexdef`, also with the number of a column.
@@ -344,6 +348,20 @@ impl CatalogFunction {
                     None => Value::Null,
                 })
             }
+            (Self::OwnTemporary, []) => {
+                let system = system()?;
+                let own = system.path.temporary();
+                Ok(Value::Int(own.map_or(0, |own| system.schema_oid(own))))
+            }
+            (Self::IsOtherTemporary, [Value::Int(oid)]) => {
+                let system = system()?;
+                let mut all = system.schemas.iter();
+                let is_other =
+                    |name: &str| is_temporary(name) && !system.path.is_own_temporary(name);
+                Ok(Value::Bool(
+                    all.any(|(name, area)| area.oid == *oid && is_other(name)),
+                ))
+            }
             (Self::TypeIsVisible, [Value::Int(oid)]) => {
                 if TYPES.iter().any(|ty| [ty.oid, ty.array].contains(oid)) {
                     return Ok(Value::Bool(true));
@@ -450,7 +468,7 @@ impl CatalogFunction {
                 let name = system()?.users.known_name(Role::with_oid(*oid));
                 text(name.map_or_else(|| format!("unknown (OID={oid})"), Into::into))
             }
-            (Self::CurrentSchema, []) => match system()?.path.iter().next() {
+            (Self::CurrentSchema, []) => match system()?.path.named().next() {
                 Some(schema) => text(schema.into()),
                 None => Ok(Value::Null),
             },
@@ -527,7 +545,10 @@ impl System {
         let table = parts.pop().ok_or_else(invalid)?;
         match &parts[..] {
             [] => Ok(self.find_visible(&table)),
-            [schema] => Ok(self.names.get(&Name::new(schema, &table)).copied()),
+            [schema] => Ok(self
+                .names
+                .get(&Name::new(self.path.meant(schema), &table))
+                .copied()),
             _ => Err(SqlError::unsupported(format!("the name {name}"))),
         }
     }

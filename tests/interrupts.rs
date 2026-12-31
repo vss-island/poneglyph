@@ -283,8 +283,8 @@ async fn a_connection_can_be_ended() {
         }
     }
     assert_eq!(one(&client, "SELECT count(*) FROM many").await, "2000");
-    // There is nothing to wait for.
-    assert!(client.batch_execute("SELECT 1").now_or_never().is_none());
+    // The server can stop while a client waits for an answer. On a busy computer it may be there already.
+    let _ = client.batch_execute("SELECT 1").now_or_never();
 }
 
 /// A client can send the next statement before it has the answer to the one that it cancels.

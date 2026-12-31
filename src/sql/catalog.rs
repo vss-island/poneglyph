@@ -909,6 +909,14 @@ impl Table {
         }
     }
 
+    /// Like [`Self::visible_key`], but also if old rows may still break it.
+    pub fn promised_key(&self) -> Option<&[usize]> {
+        match self.has_hidden_key() {
+            true => self.later_key().map(|(index, _)| &index.columns[..]),
+            false => Some(&self.key),
+        }
+    }
+
     /// The primary key that the table got after it was made.
     fn later_key(&self) -> Option<(&TableIndex, &Unique)> {
         let mut uniques = self.uniques();
@@ -1476,7 +1484,7 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     /// What shard 0 has said. Empty in some tests.
-    list: Arc<[state::Table]>,
+    list: Arc<List>,
     /// Tables and indexes from this number on are new, see [`Table::is_new`]. `None` if there are none.
     first_new: Option<TableNumber>,
     tables: HashMap<Name, Arc<Table>>,
@@ -1508,6 +1516,28 @@ pub(crate) struct Catalog {
     pub edition: Edition,
     /// All tables with an earlier time than this one are here.
     pub as_of: Time,
+}
+
+/// The list of tables without the dropped ones, because there can be many more of those.
+#[derive(Clone, Debug, std::default::Default)]
+struct List {
+    tables: BTreeMap<TableNumber, state::Table>,
+    /// How many numbers were given out.
+    len: u32,
+    /// See [`changes`](crate::state::changes).
+    changes: u64,
+}
+
+impl List {
+    fn of(tables: &[state::Table]) -> Self {
+        let numbered = (0..).map(TableNumber::new).zip(tables);
+        let live = numbered.filter(|(_, table)| !table.is_dropped());
+        Self {
+            tables: live.map(|(number, t)| (number, t.clone())).collect(),
+            len: tables.len() as u32,
+            changes: state::changes(tables),
+        }
+    }
 }
 
 /// See [`Catalog::for_path`]. A changed copy of a catalog must not have those of the old one.
@@ -1714,7 +1744,7 @@ impl Catalog {
             changes,
             rights_as_of: changes,
             edition,
-            list: [].into(),
+            list: Arc::default(),
             first_new: None,
             as_of,
             system: OnceLock::new(),
@@ -1722,39 +1752,40 @@ impl Catalog {
     }
 
     /// Reads the list of tables. `None` if it is damaged or from a later version.
-    pub fn load(list: Vec<state::Table>, as_of: Time) -> Result<Self, Error> {
-        let numbered = (0..).map(TableNumber::new).zip(&list);
-        let live = numbered.filter(|(_, table)| !table.is_dropped());
-        let listings = live.map(|(number, t)| {
-            let listing = Listing::decode(number, t.version, &t.name, &t.definition);
+    pub fn load(list: &[state::Table], as_of: Time) -> Result<Self, Error> {
+        Self::of_list(List::of(list), as_of)
+    }
+
+    fn of_list(list: List, as_of: Time) -> Result<Self, Error> {
+        let listings = list.tables.iter().map(|(number, t)| {
+            let listing = Listing::decode(*number, t.version, &t.name, &t.definition);
             listing.ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
         });
         let listings = listings.collect::<Result<Vec<_>, _>>()?;
-        let catalog = Self::of(listings, state::changes(&list), as_of);
+        let catalog = Self::of(listings, list.changes, as_of);
         let catalog =
             catalog.ok_or_else(|| Error::UnknownTableFormat("of an index or a sequence".into()))?;
         Ok(Self {
-            list: list.into(),
+            list: Arc::new(list),
             ..catalog
         })
     }
 
     /// The same after some changes. `view` must be a number that is only used for these.
     pub fn after(&self, pending: &Pending, view: u64) -> Result<Self, Error> {
-        let mut list = self.list.to_vec();
+        let mut list = (*self.list).clone();
         for (number, (name, definition)) in &pending.redefined {
-            let table = &mut list[number.get() as usize];
-            if table.is_dropped() {
-                continue; // By somebody else, so the commit will fail.
-            }
+            let Some(table) = list.tables.get_mut(number) else {
+                continue; // Somebody else dropped it, so the commit will fail.
+            };
             table.name = name.clone();
             table.definition = definition.clone();
             table.version += 1;
+            list.changes += 1;
         }
         for number in &pending.dropped {
-            let table = &mut list[number.get() as usize];
-            table.name = "".into();
-            table.definition = [].into();
+            let dropped = list.tables.remove(number);
+            list.changes += u64::from(dropped.is_some());
         }
         self.with_list(list, view)
     }
@@ -1766,7 +1797,7 @@ impl Catalog {
         let unknown = || Error::UnknownTableFormat(name.to_string());
         // Somebody else can have dropped or altered the table since the statement looked at it.
         let changed = || Error::Rejected(Reject::TablesChanged(0));
-        let number = TableNumber::new(self.list.len() as u32);
+        let number = self.next_number();
         let mut new = self.clone();
         match Listing::decode(number, 0, &name, &definition).ok_or_else(unknown)? {
             Listing::Table(mut table) => {
@@ -1813,15 +1844,18 @@ impl Catalog {
             posted_at: self.as_of,
             version: 0,
         };
-        new.list = self.list.iter().cloned().chain([entry]).collect();
+        let list = Arc::make_mut(&mut new.list);
+        list.tables.insert(number, entry);
+        list.len += 1;
+        list.changes += 1;
         new.first_new = self.first_new.or(Some(number));
         new.edition.view = view;
         new.system = OnceLock::new();
         Ok(new)
     }
 
-    fn with_list(&self, list: Vec<state::Table>, view: u64) -> Result<Self, Error> {
-        let mut new = Self::load(list, self.as_of)?;
+    fn with_list(&self, list: List, view: u64) -> Result<Self, Error> {
+        let mut new = Self::of_list(list, self.as_of)?;
         new.changes = self.changes;
         new.set_path(&self.path);
         // Those in the list are the ones from then.
@@ -1947,6 +1981,11 @@ impl Catalog {
     pub fn place_among_new(&self, number: TableNumber) -> Option<usize> {
         let place = number.get().checked_sub(self.first_new?.get())?;
         Some(place as usize)
+    }
+
+    /// The number that the next table gets, if nobody else makes one before that.
+    pub fn next_number(&self) -> TableNumber {
+        TableNumber::new(self.list.len)
     }
 
     /// The number of a new table or index with this place, see [`Self::place_among_new`].
@@ -2154,7 +2193,7 @@ impl Catalog {
     /// Whether a table was made after this time. Then the shards don't have its rows as of that time, not even if they were
     /// in one with the same name before a `TRUNCATE`.
     pub fn is_later(&self, table: &Table, at: Time) -> bool {
-        let entry = self.list.get(table.number.get() as usize);
+        let entry = self.list.tables.get(&table.number);
         !table.is_new && entry.is_some_and(|entry| entry.posted_at > at)
     }
 

@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -432,6 +433,9 @@ pub(crate) struct OwnRows {
     pub(super) numbers: Option<Arc<Numbers>>,
     /// When everything is read as of, with `REPEATABLE READ`.
     pub as_of: Option<Arc<Pin>>,
+    /// Whether it has read system tables with new tables in them. Then its rows can have the numbers of these.
+    /// Its copies share this, because statements read from them too.
+    has_shown_new: Arc<AtomicBool>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
     /// The size of all rows that were put here, also of those that later ones have replaced.
@@ -462,6 +466,7 @@ impl Clone for OwnRows {
             kept: Mutex::new(copy_of(&self.kept)),
             numbers: self.numbers.clone(),
             as_of: self.as_of.clone(),
+            has_shown_new: self.has_shown_new.clone(),
             work: self.work,
             bytes: self.bytes,
         }
@@ -597,6 +602,17 @@ impl OwnRows {
     pub fn is_too_old(&self, db: &Database) -> bool {
         let changed = self.changed.as_ref();
         changed.is_some_and(|(pending, catalog)| catalog.is_too_old(&db.catalog(), pending))
+    }
+
+    /// Must be called when the client can get to know the numbers of the tables in this catalog.
+    pub fn shows(&self, catalog: &Catalog) {
+        if catalog.new_number(0).is_some() {
+            self.has_shown_new.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn has_shown_new(&self) -> bool {
+        self.has_shown_new.load(Ordering::Relaxed)
     }
 
     /// Whether the transaction makes, drops or alters tables.

@@ -501,7 +501,6 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) MATCH FULL)",
-        "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
         "CREATE UNIQUE INDEX i ON t (b) WHERE b > 1",
         "SELECT varchar(1) 'abc'",
@@ -634,7 +633,7 @@ async fn tables_can_be_made_in_a_transaction() {
 }
 
 #[tokio::test]
-async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
+async fn a_table_with_rows_never_takes_the_number_of_another_one() {
     let server = Server::start(3);
     let (a, b) = (server.connect().await, server.connect().await);
     let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
@@ -652,7 +651,7 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
     .await;
     run(&b, "INSERT INTO b2 VALUES (1, 5)").await;
 
-    // With rows they do, and nobody ever sees the rows of the other one.
+    // With rows they do, but nobody ever sees the rows of the other one.
     for (sql, rows) in [
         (
             "CREATE TABLE b3 (id text PRIMARY KEY)",
@@ -681,8 +680,14 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
             text(&a, "SELECT id FROM a3 WHERE n = 7").await.unwrap(),
             "7"
         );
-        assert_eq!(failure(&a, "COMMIT").await.0, "40001");
-        assert_eq!(failure(&a, "SELECT * FROM a3").await.0, "42P01");
+        // It gets the next number, and so do its rows.
+        run(&a, "COMMIT").await;
+        for client in [&a, &b] {
+            assert_eq!(text(client, sum).await.unwrap(), "13");
+            let one = "SELECT id FROM a3 WHERE n = 3";
+            assert_eq!(text(client, one).await.unwrap(), "3");
+        }
+        run(&a, "INSERT INTO a3 VALUES (8, 8); DROP TABLE a3").await;
     }
     assert_eq!(text(&b, "SELECT id FROM b3").await.unwrap(), "b");
     assert_eq!(
@@ -864,6 +869,7 @@ async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {
     let (a, b) = (server.connect().await, server.connect().await);
     let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
     run(&a, "CREATE TABLE old (id int PRIMARY KEY)").await;
+    run(&a, "CREATE TABLE other (id int PRIMARY KEY)").await;
     for i in 0..16 {
         // The shard of the first write decides, so it may hear of the rows before the first shard has looked at the
         // numbers.
@@ -875,8 +881,150 @@ async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {
             );
             run(client, &sql).await;
         }
-        assert_eq!(failure(&a, "COMMIT").await.0, "40001", "{i}");
+        // Then the tables of the first client get other numbers, unless it has changed old tables as well.
+        if i % 2 == 0 {
+            run(&a, "COMMIT").await;
+            let sum = format!("SELECT sum(a.n * b.id) FROM a{i} a JOIN b{i} b USING (n)");
+            assert_eq!(text(&b, &sum).await.unwrap(), "14");
+        } else {
+            run(&a, "COMMENT ON TABLE other IS 'changed'").await;
+            assert_eq!(failure(&a, "COMMIT").await.0, "40001", "{i}");
+        }
     }
+}
+
+/// The new tables of a transaction only get other numbers if the client can't have kept the old ones.
+#[tokio::test]
+async fn a_number_that_was_read_is_not_moved() {
+    let server = Server::start(2);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
+    run(&a, "CREATE TABLE kept (number bigint)").await;
+    run(&a, "BEGIN; CREATE TABLE t (id serial, x int)").await;
+    run(
+        &a,
+        "INSERT INTO t (x) VALUES (1); INSERT INTO kept SELECT 't'::regclass::oid",
+    )
+    .await;
+    run(&b, "CREATE TABLE first (id int)").await;
+    assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+    assert_eq!(text(&a, "SELECT * FROM kept").await.unwrap(), "");
+
+    // Otherwise they do, and what was last taken from a sequence goes with it.
+    run(&a, "BEGIN; CREATE TABLE t (id serial, x int)").await;
+    run(&a, "INSERT INTO t (x) VALUES (1), (2)").await;
+    run(&b, "CREATE TABLE second (id serial, x int)").await;
+    run(&a, "COMMIT").await;
+    assert_eq!(text(&a, "SELECT lastval()").await.unwrap(), "2");
+    let sql = "SELECT currval('t_id_seq')";
+    assert_eq!(text(&a, sql).await.unwrap(), "2");
+    let sql = "SELECT currval('second_id_seq')";
+    assert_eq!(failure(&a, sql).await.0, "55000");
+}
+
+#[tokio::test]
+async fn temporary_tables_of_others_are_out_of_reach() {
+    let server = Server::start(2);
+    let (a, b) = (server.connect().await, server.connect().await);
+    a.batch_execute(
+        "CREATE TABLE lasting (x int, y int); CREATE TEMP TABLE t (id serial PRIMARY KEY, x int); \
+         INSERT INTO t (x) VALUES (1); CREATE TEMP VIEW v AS SELECT * FROM t; \
+         CREATE TEMP VIEW w AS SELECT x FROM lasting",
+    )
+    .await
+    .unwrap();
+    // Also for a superuser, who has every right.
+    b.batch_execute("CREATE TEMP TABLE own (x int); CREATE TEMP VIEW mine AS SELECT x FROM own")
+        .await
+        .unwrap();
+    let schema = "SELECT nspname FROM pg_namespace n JOIN pg_class c ON relnamespace = n.oid \
+                  WHERE relname = 't'";
+    let schema = text(&b, schema).await.unwrap();
+    let sequence = "SELECT oid::text FROM pg_class WHERE relname = 't_id_seq'";
+    let sequence = text(&b, sequence).await.unwrap();
+    for sql in [
+        "SELECT * FROM s.t",
+        "SELECT * FROM s.v",
+        "SELECT 1 WHERE EXISTS (SELECT FROM s.t)",
+        "INSERT INTO s.t (x) VALUES (5)",
+        "UPDATE s.t SET x = 3",
+        "DELETE FROM s.t",
+        "TRUNCATE s.t",
+        "ALTER TABLE s.t ADD y int",
+        "ALTER TABLE s.t RENAME TO u",
+        "ALTER SEQUENCE s.t_id_seq RESTART WITH 500",
+        "CREATE INDEX ON s.t (x)",
+        "COPY s.t TO STDOUT",
+        "EXPLAIN SELECT * FROM s.t",
+        "CREATE TABLE l (LIKE s.t)",
+        "CREATE TEMP TABLE r (x int REFERENCES s.t)",
+        "CREATE TEMP TABLE r (x int REFERENCES s.t (id))",
+        "ALTER TABLE own ADD FOREIGN KEY (x) REFERENCES s.t",
+        "CREATE VIEW r AS SELECT * FROM s.t",
+        "CREATE TEMP VIEW r AS SELECT * FROM s.t",
+        "CREATE OR REPLACE TEMP VIEW mine AS SELECT x FROM s.t",
+        "SELECT nextval('s.t_id_seq')",
+        "SELECT setval('s.t_id_seq', 5)",
+        &format!("SELECT nextval({sequence}::regclass)"),
+        &format!("SELECT setval({sequence}::regclass, 5)"),
+    ] {
+        let sql = sql.replace("s.t", &format!("{schema}.t"));
+        let sql = sql.replace("s.v", &format!("{schema}.v"));
+        assert_eq!(failure(&b, &sql).await.0, "0A000", "{sql}");
+    }
+    assert_eq!(text(&a, "SELECT * FROM t").await.unwrap(), "1|1");
+    assert_eq!(text(&a, "SELECT nextval('t_id_seq')").await.unwrap(), "2");
+
+    // Also with a plan that is made again.
+    b.batch_execute("CREATE TABLE t (id int, x int)")
+        .await
+        .unwrap();
+    b.batch_execute("PREPARE p AS SELECT x FROM t; EXECUTE p")
+        .await
+        .unwrap();
+    b.batch_execute(&format!("SET search_path = {schema}, public"))
+        .await
+        .unwrap();
+    assert_eq!(failure(&b, "EXECUTE p").await.0, "0A000");
+    b.batch_execute("RESET search_path").await.unwrap();
+
+    // Their views count for changes of the tables below them.
+    let sql = "ALTER TABLE lasting DROP COLUMN x";
+    assert_eq!(failure(&b, sql).await.0, "2BP01");
+    b.batch_execute("ALTER TABLE lasting DROP COLUMN y")
+        .await
+        .unwrap();
+    assert_eq!(text(&a, "SELECT * FROM w").await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn a_copy_gets_a_primary_key_that_is_still_being_filled() {
+    let server = Server::start(2);
+    let (a, b) = (server.connect().await, server.connect().await);
+    a.batch_execute(
+        "CREATE TABLE t (id int); INSERT INTO t SELECT * FROM generate_series(1, 20000)",
+    )
+    .await
+    .unwrap();
+    let add = async { a.batch_execute("ALTER TABLE t ADD PRIMARY KEY (id)").await };
+    let copy = async {
+        let has_key =
+            |table: &str| format!("SELECT count(*) FROM pg_class WHERE relname = '{table}_pkey'");
+        while text(&b, &has_key("t")).await.unwrap() == "0" {}
+        b.batch_execute("CREATE TABLE copy (LIKE t INCLUDING INDEXES)")
+            .await
+            .unwrap();
+        assert_eq!(text(&b, &has_key("copy")).await.unwrap(), "1");
+        b.batch_execute("INSERT INTO copy VALUES (1)")
+            .await
+            .unwrap();
+        let sql = "INSERT INTO copy VALUES (1)";
+        assert_eq!(failure(&b, sql).await.0, "23505");
+        let sql = "INSERT INTO copy VALUES (NULL)";
+        assert_eq!(failure(&b, sql).await.0, "23502");
+    };
+    let (added, ()) = tokio::join!(add, copy);
+    added.unwrap();
 }
 
 #[tokio::test]

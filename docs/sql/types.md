@@ -271,7 +271,8 @@ An enum can be in a primary key, an [index](indexes.md) and an array.
 - `ALTER TYPE … ADD VALUE`, `RENAME VALUE` and `RENAME TO` take no time, however many rows there are. A transaction that uses one of the type's
   tables meanwhile gets the error 40001 and has to run again.
 - Unlike in Postgres, a new label can be used at once, also in the transaction that adds it.
-- No label can be taken away. `DROP TYPE` drops the whole type once no column or view uses it. `CASCADE` doesn't change that.
+- No label can be taken away. `DROP TYPE` drops the whole type once no column or view uses it. With `CASCADE`, it drops these too, but a column of a
+  primary key has to go with its table first.
 - `RENAME` is refused if a `CHECK`, a default or a view has the old name in it.
 - A type has up to 1,000 labels, with up to 63 bytes each. About 16 fit between two that are next to each other.
 - With several nodes, a query that only names a type, such as `SELECT enum_range(NULL::payment_state)`, can miss a new label on another node for a

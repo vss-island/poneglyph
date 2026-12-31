@@ -92,6 +92,14 @@ pub(super) fn plan_references(
         });
         let columns = indexes.collect::<Result<Vec<_>, _>>()?;
         let other = catalog.resolve_beside(schema.as_deref(), &other, &table.name);
+        if table.name.is_temporary() != other.is_temporary() {
+            let kind = match table.name.is_temporary() {
+                true => "temporary",
+                false => "permanent",
+            };
+            let message = format!("constraints on {kind} tables may reference only {kind} tables");
+            return Err(SqlError::new(code::BAD_TABLE, message));
+        }
         let is_taken = |name: &str| {
             table.checks.iter().any(|check| check.name == name)
                 || table.references.iter().any(|r| r.name == name)

@@ -84,6 +84,7 @@ impl Open {
         };
         self.actor()
             .check_owner(&sequence.about.access, "sequence", name)?;
+        (catalog.path).check_own(name, "alter temporary sequences")?;
         let mut new = NewSequence::of(sequence);
         let mut change = Pending::default();
         let ty = plan.ty.unwrap_or(sequence.ty);

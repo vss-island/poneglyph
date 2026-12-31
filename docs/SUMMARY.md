@@ -28,6 +28,7 @@
 - [Indexes](sql/indexes.md)
 - [Views](sql/views.md)
 - [Schemas](sql/schemas.md)
+- [Temporary tables](sql/temporary-tables.md)
 - [Roles and rights](sql/roles.md)
 - [EXPLAIN](sql/explain.md)
 - [Settings and time limits](sql/settings.md)

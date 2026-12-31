@@ -15,15 +15,17 @@ use crate::sql::sequence::NewSequence;
 
 impl Open {
     /// Adds the writes that replace the tables. Always returns `true`, because there is something to do.
+    /// With `only_own`, temporary tables of other clients are refused.
     pub(super) fn truncate_tables(
         &mut self,
         db: &Database,
         plan: &TruncatePlan,
+        only_own: bool,
     ) -> Result<bool, SqlError> {
         // Somebody else can change the shared one meanwhile. The commit has to notice, and not make an old definition new.
         let catalog = self.own.catalog(db);
         self.own.change_tables(self.own.pending(), catalog);
-        let old = self.tables_to_truncate(db, plan)?;
+        let old = self.tables_to_truncate(db, plan, only_own)?;
         let actor = self.actor();
         for table in &old {
             for sequence in table.sequences.iter().filter(|_| plan.restarts) {
@@ -81,6 +83,7 @@ impl Open {
         &self,
         db: &Database,
         plan: &TruncatePlan,
+        only_own: bool,
     ) -> Result<Vec<Arc<Table>>, SqlError> {
         let catalog = self.own.catalog(db);
         let actor = self.actor();
@@ -99,6 +102,9 @@ impl Open {
             };
             let table = table.clone();
             check(&table)?;
+            if only_own {
+                (catalog.path).check_own(&table.name, "truncate temporary tables")?;
+            }
             if !tables.iter().any(|other| other.number == table.number) {
                 tables.push(table);
             }
