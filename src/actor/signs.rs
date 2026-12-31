@@ -11,7 +11,8 @@ use raft::prelude::Message;
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::Places;
-use super::copy::{SIGN_OF_LIFE, TICK};
+use super::copy::SIGN_OF_LIFE;
+use crate::replica::TICK;
 use crate::types::ShardId;
 
 /// How long to do this. If a leader takes longer, its disk may never answer, and then another copy must take over. The others

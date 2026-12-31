@@ -13,6 +13,14 @@ at them itself, at all of them at the same moment. Each shard has a lock for tha
 It never waits for more than a short look. If a shard is busy, or holds something that the `SELECT` would
 have to wait for, it gets a message after a few tries. So does a shard that has copies on other nodes, always.
 
+If a shard has several copies, the one that leads must be sure that no other one has taken over, or a read could be too old. For half a
+second after most of the copies have confirmed something, none of them elects another leader, so reads need nothing from them. After that,
+the next read asks them. This is only right if the clocks of the machines go at about the same speed, whatever time they show. Only
+reads count on it, never a commit. If the clocks are
+wrong, what a transaction writes can come from a read that was too old, as if it had been sent a bit earlier. But such a read still
+sees all shards at one instant, and nothing can be confirmed before that any more. So the checks at the commit find what has changed since:
+with `SERIALIZABLE`, everything that the transaction has read, and otherwise the rows that it changes.
+
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
 don't have to agree for that, and `src/shard.rs` describes how it works.
