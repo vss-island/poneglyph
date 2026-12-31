@@ -1,7 +1,7 @@
 # Ledger recipes
 
 Poneglyph has no built-in accounts or payments. These are common parts of a ledger, made from ordinary tables. Each recipe uses the
-tables of the ones before it.
+tables of the ones before it. For a whole ledger to start from, there is the [ledger template](ledger-template.md).
 
 ```sql
 CREATE TABLE accounts (
