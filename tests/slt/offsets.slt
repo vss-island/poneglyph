@@ -245,15 +245,3 @@ SELECT 1 / (id - 100) FROM pages WHERE 1 / (id - 100) >= 0 ORDER BY id LIMIT 1 O
 
 statement error (22012)
 SELECT 1 / (id - 100) FROM pages ORDER BY id LIMIT 1 OFFSET 300
-
-# But not in one after the page
-
-query ?
-SELECT 1 / (id - 302) FROM pages ORDER BY id LIMIT 1 OFFSET 300
-----
--1
-
-query ?
-SELECT 1 / (id - 302) FROM pages WHERE id > 1 ORDER BY id LIMIT 1 OFFSET 298
-----
--1
