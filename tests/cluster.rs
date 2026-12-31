@@ -25,6 +25,8 @@ use tokio_postgres::{Client, Error, NoTls, SimpleQueryMessage};
 const SHARDS: u16 = 6;
 /// The cluster notices a stalled connection after five seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// A leader without the other copies must have stopped to answer reads by then.
+const SURE: Duration = Duration::from_millis(600);
 
 /// Every transfer has an entry in each of its two accounts, whose balance is the sum of its entries.
 const TABLES: &str = "
@@ -2556,14 +2558,21 @@ async fn a_lost_machine_loses_nothing_and_the_others_go_on() {
         sleep(Duration::from_millis(50)).await;
     }
 
-    // One of three is not enough, not even to read.
+    // One of three is not enough, soon not even to read.
     servers.kill(1);
     let client = servers.connect(0).await;
     let start = Instant::now();
     let error = loop {
-        let e = text(&client, count)
-            .await
-            .expect_err("others may know more");
+        let asked = start.elapsed();
+        let e = match text(&client, count).await {
+            // For half a second after the last answer of another copy, nobody else can lead, so it knows everything.
+            Ok(rows) => {
+                assert!(asked < SURE, "others may know more after {asked:?}");
+                assert_eq!(rows, expected.len().to_string());
+                continue;
+            }
+            Err(e) => e,
+        };
         assert!(is_outage(&e), "{e:?}");
         if message(&e).contains("too few of the nodes") {
             break e;
@@ -3113,4 +3122,76 @@ async fn key_ranges_work_across_nodes_with_copies() {
             }
         }
     }
+}
+
+/// Each node has a copy of every shard, and most of them follow. An UPDATE in a transaction finds its row there, although the
+/// copy can be behind. A client must not notice that as long as nobody else changes its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_finds_its_own_changes_on_a_node_that_follows() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL CHECK (n >= 0))";
+    client.batch_execute(sql).await.unwrap();
+    let others = [1, 2].map(|node| {
+        let (servers, seed) = (&servers, node as u64);
+        async move {
+            // They only change rows of their own, so that the copies always have something to do.
+            let other = servers.connect(node).await;
+            let mut random = Random(seed);
+            for i in 0..400 {
+                let row = 1_000 * node + random.below(20);
+                let sql = match i % 2 {
+                    0 => format!("INSERT INTO stock VALUES ({row}, 5) ON CONFLICT DO NOTHING"),
+                    _ => format!("UPDATE stock SET n = n + 1 WHERE id = {row}"),
+                };
+                other.batch_execute(&sql).await.unwrap();
+            }
+        }
+    });
+    let own = async {
+        let mut random = Random(9);
+        let mut rows = BTreeMap::<usize, i32>::new();
+        let update = client.prepare("UPDATE stock SET n = n + $2 WHERE id = $1");
+        let update = update.await.unwrap();
+        for _ in 0..600 {
+            let id = random.below(5);
+            let key = id as i32;
+            match random.below(6) {
+                0 => {
+                    let sql = format!("DELETE FROM stock WHERE id = {id}");
+                    let count = client.execute(&sql, &[]).await.unwrap();
+                    assert_eq!(count, u64::from(rows.remove(&id).is_some()));
+                }
+                1 => {
+                    let sql = format!("INSERT INTO stock VALUES ({id}, 1) ON CONFLICT DO NOTHING");
+                    let count = client.execute(&sql, &[]).await.unwrap();
+                    assert_eq!(count, u64::from(!rows.contains_key(&id)));
+                    rows.entry(id).or_insert(1);
+                }
+                2 if rows.get(&id) == Some(&0) => {
+                    client.batch_execute("BEGIN").await.unwrap();
+                    let e = client.execute(&update, &[&key, &-1]).await.unwrap_err();
+                    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION));
+                    client.batch_execute("ROLLBACK").await.unwrap();
+                }
+                kind => {
+                    client.batch_execute("BEGIN").await.unwrap();
+                    let by = if kind == 2 { -1 } else { 1 };
+                    let count = client.execute(&update, &[&key, &by]).await.unwrap();
+                    assert_eq!(count, u64::from(rows.contains_key(&id)));
+                    if let Some(n) = rows.get_mut(&id) {
+                        *n += by;
+                    }
+                    if kind == 3 {
+                        let sql = format!("SELECT n FROM stock WHERE id = {id}");
+                        let row = client.query_opt(&sql, &[]).await.unwrap();
+                        assert_eq!(row.map(|row| row.get(0)), rows.get(&id).copied());
+                    }
+                    client.batch_execute("COMMIT").await.unwrap();
+                }
+            }
+        }
+    };
+    let [first, second] = others;
+    tokio::join!(own, first, second);
 }

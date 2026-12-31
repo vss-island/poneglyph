@@ -90,6 +90,32 @@ pub(crate) fn find_quickly(
     Some(found_in(change, rows))
 }
 
+/// The same for an UPDATE in a transaction that goes on, if the shard can do it again at the commit with whatever is there then.
+/// So it doesn't matter if somebody has changed the row a moment ago. If anything speaks against the change, somebody else has
+/// to look at the row as it is now.
+pub(crate) fn guess(
+    db: &Database,
+    change: &Change,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Vec<Found>> {
+    if change.set.is_none() || change.returning.is_some() || change.is_merge {
+        return None;
+    }
+    let mut checks = change.table.checks.iter();
+    let mut generated = change.table.generated();
+    if checks.any(|check| check.condition.can_take_long())
+        || generated.any(|(_, generated)| generated.value.can_take_long())
+    {
+        return None;
+    }
+    // Without a step, the row must not have changed.
+    Step::new(change, params, now, &Answers::default())?.len()?;
+    let rows = select::guess_by_key(db, &change.rows, params, now, own)?;
+    found_in(change, rows).ok()
+}
+
 fn found_in(change: &Change, rows: Vec<Vec<Value>>) -> Result<Vec<Found>, SqlError> {
     let columns = &change.table.columns;
     let found = rows.into_iter().map(|mut old| {

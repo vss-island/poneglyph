@@ -2425,6 +2425,12 @@ impl Session {
             .get_or_insert_with(|| Open::new(true, &self.numbers));
         let returning = change.returning.as_ref();
         let quick = change::find_quickly(&self.db, change, params, now, open.before());
+        let quick = quick.or_else(|| {
+            let can_guess = !alone && !open.has_savepoints();
+            let found =
+                can_guess.then(|| change::guess(&self.db, change, params, now, open.before()));
+            found.flatten().map(Ok)
+        });
         // With other keys, or with checks at once, it has to look at more rows.
         let sets_no_keys = (change.set.as_ref())
             .is_some_and(|targets| !targets.iter().any(|t| change.table.is_special(*t)));

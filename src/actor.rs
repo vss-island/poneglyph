@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{
@@ -29,6 +30,7 @@ use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::journal::Journal;
+use crate::ledger::LOOKING_TIME;
 use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
@@ -39,6 +41,7 @@ use crate::shard::{
     self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Ready, Rest,
     Scope, Shard, Unwritten, is_too_large,
 };
+use crate::sql::select::Running;
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
 use crate::together::{self, Hand, MIN_LARGE, Member};
@@ -136,8 +139,10 @@ struct Place {
     copy: Option<Sender<Mail>>,
     /// Which nodes have the copies, or `None` if only one node can have the shard.
     members: Option<Members>,
-    /// To look at the shard without a message, if it is here and has no other copies.
+    /// To look at the shard or change it without a message, if it is here and has no other copies.
     glass: Option<Arc<dyn Glass>>,
+    /// The same for the copy on this node, if there are others.
+    front: Option<Arc<copy::CopyWindow>>,
 }
 
 enum At {
@@ -165,6 +170,27 @@ impl Place {
         match (&self.at, &self.glass) {
             (At::Here(mailbox), Some(glass)) if self.is_running => Some((mailbox, glass)),
             _ => None,
+        }
+    }
+
+    /// To look at the shard, if it runs on this node.
+    fn window(&self) -> Option<&dyn Window> {
+        if !self.is_running || !matches!(self.at, At::Here(_)) {
+            return None;
+        }
+        match (&self.glass, &self.front) {
+            (Some(glass), _) => Some(&**glass),
+            (None, Some(front)) => Some(&**front),
+            (None, None) => None,
+        }
+    }
+
+    /// The same for longer.
+    fn window_to_keep(&self) -> Option<Arc<dyn Window>> {
+        self.window()?;
+        match &self.glass {
+            Some(glass) => Some(glass.clone()),
+            None => self.front.clone().map(|front| front as _),
         }
     }
 
@@ -478,6 +504,12 @@ impl Places {
 
     /// Handles a request of another node.
     pub fn request(&self, shard: ShardId, request: Request, responder: Responder) {
+        if let Request::Read(question) = &request
+            && let Some(answer) = self.answer_here(shard, question)
+        {
+            responder.respond(Response::Read(Ok(answer)));
+            return;
+        }
         let input = match request {
             Request::Commit(transaction) => Input::Commit {
                 reply_to: ReplyTo::Node(responder),
@@ -513,6 +545,32 @@ impl Places {
         // If the shard isn't here, dropping the responder says so.
         if let Some(place) = self.read().get(usize::from(shard.0)) {
             place.send(input);
+        }
+    }
+
+    /// Answers a question of another node on this thread, if that is quick. Otherwise the shard has to do it.
+    fn answer_here(&self, shard: ShardId, question: &Question) -> Option<Answer> {
+        match question {
+            Question::Tables(until) => {
+                let scope = Tables { until: *until }.scope();
+                let tables = |state: &State, _| state.tables().clone();
+                self.look_at(shard, &scope, tables).ok().map(Answer::Tables)
+            }
+            Question::Scan(scan) => {
+                let look = |state: &State, at| {
+                    let scans = [(scan, state, at)];
+                    // The connection must outlive a bug in this. The shard finds it again.
+                    let run = || Running::run_all(scans, &Pace::strict_time(LOOKING_TIME));
+                    catch_unwind(AssertUnwindSafe(run)).ok()
+                };
+                match self.look_at(shard, &scan.scope(), look).ok()?? {
+                    Ok(mut parts) => parts.pop().map(|part| Answer::Scan(Ok(part))),
+                    // Among others, it may take too long.
+                    Err(_) => None,
+                }
+            }
+            // These also ask about what the shard is just doing.
+            Question::HoldsHaveEnded | Question::EndsBefore(_) => None,
         }
     }
 
@@ -655,9 +713,9 @@ impl Places {
     ) -> Result<R, CantLook> {
         let places = self.read();
         // First of all, because it's no use to try again if one of them can't be looked at.
-        let glasses = shards.iter().map(|(shard, _)| glass_of(&places, *shard));
-        let glasses: Vec<_> = glasses.collect::<Option<_>>().ok_or(CantLook::Ever)?;
-        let views = glasses.into_iter().map(|glass| glass.look());
+        let windows = shards.iter().map(|(shard, _)| window_of(&places, *shard));
+        let windows: Vec<_> = windows.collect::<Option<_>>().ok_or(CantLook::Ever)?;
+        let views = windows.iter().map(|window| window.look());
         let views: Vec<_> = views.collect::<Option<_>>().ok_or(CantLook::Now)?;
         let states = views.iter().zip(shards);
         let states = states.map(|(view, (_, scope))| view.settled(scope));
@@ -673,8 +731,8 @@ impl Places {
         read: impl FnOnce(&State, Option<Time>) -> R,
     ) -> Result<R, CantLook> {
         let places = self.read();
-        let glass = glass_of(&places, shard).ok_or(CantLook::Ever)?;
-        let view = glass.look().ok_or(CantLook::Now)?;
+        let window = window_of(&places, shard).ok_or(CantLook::Ever)?;
+        let view = window.look().ok_or(CantLook::Now)?;
         let (state, confirmed) = view.settled(scope).ok_or(CantLook::Now)?;
         Ok(read(state, confirmed))
     }
@@ -683,9 +741,8 @@ impl Places {
     pub fn look_at_clocks(&self) -> Result<Time, CantLook> {
         let places = self.read();
         let clock = |place: &Place| {
-            let is_here = place.is_running && matches!(place.at, At::Here(_));
-            let glass = place.glass.as_ref().filter(|_| is_here);
-            let view = glass.ok_or(CantLook::Ever)?.look().ok_or(CantLook::Now)?;
+            let window = place.window().ok_or(CantLook::Ever)?;
+            let view = window.look().ok_or(CantLook::Now)?;
             view.seen().ok_or(CantLook::Now)
         };
         places
@@ -704,12 +761,14 @@ impl Places {
 
     /// Looks at the clock of a shard, see [`Shard::seen`]. If that isn't possible, it has to be [asked](Self::clock).
     pub fn seen(&self, shard: ShardId) -> Option<Time> {
-        glass_of(&self.read(), shard)?.look()?.seen()
+        window_of(&self.read(), shard)?.look()?.seen()
     }
 
     /// To wait until a shard that is busy lets others look for a moment. `None` if one can never look at it.
     pub fn wait_to_look(&self, shard: ShardId) -> Option<Looker> {
-        Some(Looker::new(glass_of(&self.read(), shard)?.clone()))
+        let places = self.read();
+        let place = places.get(usize::from(shard.0))?;
+        Some(Looker::new(place.window_to_keep()?))
     }
 
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
@@ -844,11 +903,9 @@ fn read_input<Q: Ask>(
     }
 }
 
-/// To look at a shard that runs here and has no copies on other nodes.
-fn glass_of(places: &[Place], shard: ShardId) -> Option<&Arc<dyn Glass>> {
-    let place = places.get(usize::from(shard.0))?;
-    let is_here = place.is_running && matches!(place.at, At::Here(_));
-    place.glass.as_ref().filter(|_| is_here)
+/// See [`Place::window`].
+fn window_of(places: &[Place], shard: ShardId) -> Option<&dyn Window> {
+    places.get(usize::from(shard.0))?.window()
 }
 
 /// Answers a question of another node. `wrap` makes the answer to `Q` an [`Answer`].
@@ -938,12 +995,12 @@ impl Lookers {
 }
 
 /// Somebody who waits for a shard to be free. See [`Places::wait_to_look`].
-pub(crate) struct Looker(Arc<dyn Glass>);
+pub(crate) struct Looker(Arc<dyn Window>);
 
 impl Looker {
-    fn new(glass: Arc<dyn Glass>) -> Self {
-        glass.lookers().count.fetch_add(1, Ordering::SeqCst);
-        Self(glass)
+    fn new(window: Arc<dyn Window>) -> Self {
+        window.lookers().count.fetch_add(1, Ordering::SeqCst);
+        Self(window)
     }
 
     /// Ends when the shard is free for a moment, which can also be never. After that, this must be dropped as soon as possible.
@@ -966,15 +1023,18 @@ struct Inside<S> {
     is_clear: bool,
 }
 
-/// A [`Shared`] with any storage.
-trait Glass: Send + Sync {
+/// A shard that others can look at.
+trait Window: Send + Sync {
     /// Returns nothing if the actor is busy, or has stopped.
     fn look(&self) -> Option<Box<dyn View + '_>>;
 
+    fn lookers(&self) -> &Lookers;
+}
+
+/// A [`Shared`] with any storage.
+trait Glass: Window {
     /// See [`Places::log_end`].
     fn log_end(&self) -> u64;
-
-    fn lookers(&self) -> &Lookers;
 
     /// Handles a batch on this thread, which waits for the disk. Gives the messages back if the actor has to do it. After
     /// that, the actor may [need a nudge](Self::needs_nudge).
@@ -996,7 +1056,8 @@ trait Glass: Send + Sync {
     fn needs_nudge(&self) -> bool;
 }
 
-/// As long as this is there, the actor can't change the shard.
+/// As long as this is there, the actor can't change the shard. If another copy may lead by now, there is nothing to see. So whoever
+/// looks at several shards must have all views before asking the first of them.
 trait View {
     /// See [`Shard::settled`].
     fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)>;
@@ -1005,19 +1066,21 @@ trait View {
     fn seen(&self) -> Option<Time>;
 }
 
-impl<S: Storage + Send + Sync> Glass for Shared<S> {
+impl<S: Storage + Send + Sync> Window for Shared<S> {
     fn look(&self) -> Option<Box<dyn View + '_>> {
         // Only a bug in the actor poisons it.
         let inside = self.inside.try_read().ok()?;
         (inside.is_clear && inside.shard.is_some()).then(|| Box::new(inside) as _)
     }
 
-    fn log_end(&self) -> u64 {
-        self.log_end.load(Ordering::SeqCst)
-    }
-
     fn lookers(&self) -> &Lookers {
         &self.lookers
+    }
+}
+
+impl<S: Storage + Send + Sync> Glass for Shared<S> {
+    fn log_end(&self) -> u64 {
+        self.log_end.load(Ordering::SeqCst)
     }
 
     fn handle_here(
@@ -1519,6 +1582,7 @@ impl ActorSystem {
             copy: None,
             members: None,
             glass: None,
+            front: None,
         });
         let mut system = Self {
             committer: None,
@@ -1595,6 +1659,7 @@ impl ActorSystem {
             copy: None,
             members: None,
             glass: Some(glass),
+            front: None,
         };
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id {
@@ -2280,6 +2345,7 @@ mod tests {
                 Place {
                     at: At::Here(mailbox),
                     glass: Some(glass),
+                    front: None,
                     ..
                 } => (mailbox.clone(), glass.clone()),
                 _ => panic!("it is here"),

@@ -347,17 +347,24 @@ the network, and three nodes have three times the CPUs. Try it with `--nodes 3 -
 The next table compares three copies with Postgres and two standbys, of which one has to confirm each commit
 (`synchronous_standby_names = 'ANY 1 (s2, s3)'`). Here every message between nodes and standbys takes 0.25 ms longer, one way, as it
 might between machines in one data center. Statements per second with 1 / 8 / 32 clients, measured with `pgbench` on 2026-12-31. The clients of
-Poneglyph are spread over the nodes, and those of Postgres all use the primary. "Before" is how it was when each read asked the other copies.
-These are quick builds without link-time optimization.
+Poneglyph are spread over the nodes, and those of Postgres all use the primary. "Before" is how it was when each read asked the other copies,
+in a quick build without link-time optimization. The same quick build of what came next had 1,100 / 12,900 / 31,700, 490 / 3,200 / 10,000 and
+170 / 900 / 2,300. The last column of Poneglyph is a release, with the changes below.
 
 | Workload | Before | Now | Postgres |
 | --- | ---: | ---: | ---: |
-| `SELECT` by key | 470 / 4,200 / 13,300 | 1,100 / 12,900 / 31,700 | 24,000 / 264,000 / 213,000 |
-| `UPDATE` by key | 440 / 3,300 / 9,300 | 490 / 3,200 / 10,000 | 800 / 6,700 / 19,300 |
-| `BEGIN`, two `UPDATE`s, `INSERT`, `COMMIT` | 90 / 670 / 1,900 | 170 / 900 / 2,300 | 660 / 5,300 / 9,900 |
+| `SELECT` by key | 470 / 4,200 / 13,300 | 1,600 / 13,100 / 40,700 | 24,000 / 264,000 / 213,000 |
+| `UPDATE` by key | 440 / 3,300 / 9,300 | 530 / 3,100 / 9,800 | 800 / 6,700 / 19,300 |
+| `BEGIN`, two `UPDATE`s, `INSERT`, `COMMIT` | 90 / 670 / 1,900 | 220 / 1,190 / 3,800 | 660 / 5,300 / 9,900 |
 
 Most of what is left are the ways to other nodes. Two of three `SELECT`s are for a shard that another node leads, and each statement of
 a transaction goes there on its own. A Postgres primary has everything itself.
+
+Two changes brought the last part of that. Compared with a release from right before them, payments became 27% to 49% faster and reads by key
+13% to 26%. Single updates stayed the same.
+
+- The threads of clients look at a leading copy themselves, and the thread that receives a question of another node answers it.
+- An `UPDATE` by key in a transaction finds its row in the copy on its own node, if that is recent enough.
 
 ## Indexes
 
@@ -394,8 +401,8 @@ the numbers are the middle ones of three runs, or five for the first three. Meas
   32 clients, and 8% to 9% slower with 128.
 - The filters of the store also know how the entries of an index begin. So a search for one value reads only the files that
   can have it.
-- A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, isn't just changing its rows and
-  has no copies on other nodes. The thread of the client reads the store itself, also while a commit waits for the disk.
+- A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, and isn't just changing
+  its rows. The thread of the client reads the store itself, also while a commit waits for the disk.
   Other `SELECT`s take longer than this table says.
 - In the same way, the thread of a client makes a small change of one shard itself, if it has no other clients and the shard
   has nothing to do.

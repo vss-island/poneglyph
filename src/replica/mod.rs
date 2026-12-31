@@ -44,6 +44,8 @@
 //! - a leader that has asked another copy to take over does this no more, because then the others elect that one at once,
 //!   even if the request arrives late.
 //!
+//! Other threads can look at the shard for the same time, see [`Front`].
+//!
 //! Taking over is the same as opening a shard after a crash: see [`Shard::recover`]. The term is the epoch
 //! of the frames.
 //!
@@ -52,6 +54,7 @@
 
 mod end;
 mod frames;
+mod front;
 mod repair;
 mod vote;
 
@@ -67,13 +70,14 @@ use serde::{Deserialize, Serialize};
 
 use self::end::End;
 use self::frames::Frames;
+pub(crate) use self::front::{Front, Seen};
 pub(crate) use self::repair::{Files, Remedy, forget_log};
 pub(crate) use self::vote::{Members, Vote, VoteFile};
 use crate::log::{Chain, Log, LogIdentity, USUAL_PAYLOAD};
 use crate::numbers::{Epoch, Time};
 use crate::pace::Pace;
 use crate::record::Copies;
-use crate::shard::{Input, Output, Shard};
+use crate::shard::{self, Input, Output, Rest, Shard};
 use crate::state::State;
 use crate::storage::{Directory, Storage, StorageError};
 
@@ -174,7 +178,9 @@ pub(crate) struct Replica<S: Storage, T> {
     settings: Settings,
     open_directory: OpenDirectory,
     raft: RawNode<Frames<S>>,
-    role: Role<T>,
+    role: Role,
+    /// Has the shard while this copy leads, and the state while it follows.
+    front: Arc<Front<T>>,
     /// How many frames are certainly confirmed. The state has exactly these, except for the batch of a
     /// leader.
     confirmed: u64,
@@ -198,15 +204,13 @@ pub(crate) struct Replica<S: Storage, T> {
     handed_over: Option<Epoch>,
 }
 
-enum Role<T> {
+enum Role {
     Follows {
-        state: Box<State>,
-        /// Follows the log up to what is confirmed.
+        /// Follows the log up to what is confirmed. The [front](Front) has the state.
         chain: Chain,
     },
     Leads {
         term: Epoch,
-        shard: Box<Shard<Proposals, T>>,
         batch: Option<Batch>,
     },
     /// The state is being made again, or that has failed.
@@ -336,12 +340,14 @@ impl<S: Storage, T> Replica<S, T> {
             // There is nobody to wait for.
             raft.campaign().map_err(corrupt)?;
         }
+        let front = Front::new();
+        front.follow(Box::new(state), position.map_or(Time::ZERO, |p| p.last_at));
         Ok(Self {
             raft,
             role: Role::Follows {
-                state: Box::new(state),
                 chain: Chain::new(identity, position),
             },
+            front: Arc::new(front),
             settings,
             open_directory,
             confirmed,
@@ -621,21 +627,25 @@ impl<S: Storage, T> Replica<S, T> {
         self.raft.raft.state == StateRole::Leader
     }
 
-    /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
-    /// for work on the store.
-    pub fn shard(&mut self) -> Option<&mut Shard<Proposals, T>> {
-        let is_leader = self.raft.raft.state == StateRole::Leader;
+    /// Whether this copy leads and nothing waits to be confirmed, so that the shard can do something.
+    pub fn has_time(&self) -> bool {
         // Raft takes nothing new then. It goes on if the other copy doesn't take over soon.
         let is_leaving = self.raft.raft.lead_transferee.is_some();
-        let now = self.term();
-        match &mut self.role {
-            Role::Leads {
-                term,
-                shard,
-                batch: None,
-            } if is_leader && *term == now && !is_leaving => Some(shard),
-            _ => None,
+        let is_free = matches!(self.role, Role::Leads { term, batch: None } if term == self.term());
+        is_free && self.is_elected() && !is_leaving
+    }
+
+    /// The shard, if it [has time](Self::has_time).
+    pub fn shard(&self) -> Option<Seen<'_, T>> {
+        if !self.has_time() {
+            return None;
         }
+        self.front.get()
+    }
+
+    /// For looking at the shard from other threads.
+    pub fn front(&self) -> &Arc<Front<T>> {
+        &self.front
     }
 
     /// Lets the shard handle a batch. Must only be called if there is a [`Self::shard`]. The answers
@@ -647,33 +657,65 @@ impl<S: Storage, T> Replica<S, T> {
         inputs: impl IntoIterator<Item = Input<T>>,
         now: Time,
     ) -> Result<(), StorageError> {
-        let shard = self.shard().expect("it leads and has time");
-        shard.handle(inputs, now)?;
-        self.propose();
-        Ok(())
+        self.batch(|shard| shard.handle(inputs, now))?;
+        self.propose()
+    }
+
+    /// Makes a batch. Until it is confirmed, others see what was there before.
+    fn batch(
+        &mut self,
+        work: impl FnOnce(&mut Shard<Proposals, T>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        assert!(self.has_time(), "it leads and has time");
+        self.front.change(|shard| {
+            shard.keep_before();
+            work(shard)
+        })
     }
 
     /// Whether no other copy can lead at the time from [`Self::time_is`].
     pub fn is_sure_to_lead(&self) -> bool {
-        self.leads() && self.now < self.leads_until
+        !self.sure_for().is_zero()
+    }
+
+    /// For how long that will stay so.
+    pub fn sure_for(&self) -> Duration {
+        match self.role {
+            Role::Leads { .. } => self.leads_until.saturating_sub(self.now),
+            _ => Duration::ZERO,
+        }
     }
 
     /// Answers the reads in `inputs` that have to wait for nothing, and takes them out, if it is certain that this copy leads.
     /// [`Self::time_is`] must have been called after they arrived.
-    pub fn answer_reads(&mut self, inputs: &mut VecDeque<Input<T>>, now: Time) {
-        if self.is_sure_to_lead()
-            && let Some(shard) = self.shard()
-        {
-            shard.answer_reads(inputs, now);
+    pub fn answer_reads(
+        &mut self,
+        inputs: &mut VecDeque<Input<T>>,
+        now: Time,
+    ) -> Result<(), StorageError> {
+        if !self.is_sure_to_lead() {
+            return Ok(());
         }
+        let Some(rest) = self.shard().map(|shard| shard.answer_reads(inputs, now)) else {
+            return Ok(());
+        };
+        self.pause(rest)
+    }
+
+    fn pause(&self, reads: Vec<Rest>) -> Result<(), StorageError> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.front.change(|shard| {
+            shard.pause(reads);
+            Ok(())
+        })
     }
 
     /// Like [`Shard::remind`], under the same conditions as [`Self::handle`].
     pub fn remind(&mut self, now: Time) -> Result<(), StorageError> {
-        let shard = self.shard().expect("it leads and has time");
-        shard.remind(now)?;
-        self.propose();
-        Ok(())
+        self.batch(|shard| shard.remind(now))?;
+        self.propose()
     }
 
     /// Who has the copies for certain.
@@ -800,13 +842,12 @@ impl<S: Storage, T> Replica<S, T> {
             return Ok(Progress::Waits(detail.into()));
         }
         copies.voters.sort_unstable();
-        let shard = self.shard().expect("it leads and has time");
-        shard.change_copies(copies.clone(), now)?;
+        self.batch(|shard| shard.change_copies(copies.clone(), now))?;
         // Raft must count them before it sends the frame, because these have to confirm it. A copy that
         // goes must not get it. It could then have more than the others and wouldn't try to lead, so if
         // the leader fails, nobody might.
         self.count(copies)?;
-        self.propose();
+        self.propose()?;
         Ok(Progress::Started)
     }
 
@@ -830,13 +871,16 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     /// Asks the others to confirm what the shard has just done.
-    fn propose(&mut self) {
-        let Role::Leads { shard, batch, .. } = &mut self.role else {
+    fn propose(&mut self) -> Result<(), StorageError> {
+        let Role::Leads { batch, .. } = &mut self.role else {
             unreachable!("only a leader does something");
         };
         self.batches += 1;
-        self.questions.extend(shard.take_questions());
-        let frames = mem::take(&mut shard.storage_mut().0);
+        let (questions, frames) = self.front.change(|shard| {
+            let frames = mem::take(&mut shard.storage_mut().0);
+            Ok((shard.take_questions(), frames))
+        })?;
+        self.questions.extend(questions);
         let is_empty = frames.is_empty();
         for frame in frames {
             let proposed = self.raft.propose(Vec::new(), frame);
@@ -851,6 +895,7 @@ impl<S: Storage, T> Replica<S, T> {
             // If the answers get lost, Raft asks again with the next sign of life.
             self.raft.read_index(self.batches.to_le_bytes().to_vec());
         }
+        Ok(())
     }
 
     /// Does what follows from everything since the last call. Gives `send` the messages for other
@@ -943,6 +988,7 @@ impl<S: Storage, T> Replica<S, T> {
         }
         // This drops the old state first, because two can't use one directory.
         self.role = Role::Between;
+        self.front.set(None);
         self.leads_until = Duration::ZERO;
         events.push(Event::Follows);
         let identity = &self.settings.identity;
@@ -953,10 +999,8 @@ impl<S: Storage, T> Replica<S, T> {
         for index in frames.count_before(chain.position())? + 1..=self.confirmed {
             apply(&mut chain, &frames.frame(index)?, &mut state)?;
         }
-        self.role = Role::Follows {
-            state: Box::new(state),
-            chain,
-        };
+        self.front.follow(Box::new(state), chain.position().last_at);
+        self.role = Role::Follows { chain };
         Ok(())
     }
 
@@ -968,9 +1012,12 @@ impl<S: Storage, T> Replica<S, T> {
             events.push(Event::Copies(members));
         }
         let is_last = match &mut self.role {
-            Role::Follows { state, chain } => {
+            Role::Follows { chain } => {
                 let frame = self.raft.store().frame(entry.index)?;
-                apply(chain, &frame, state)?;
+                self.front.change_state(|state| {
+                    apply(chain, &frame, state)?;
+                    Ok(Some(chain.position().last_at))
+                })?;
                 false
             }
             // The shard has done this already.
@@ -1033,27 +1080,25 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     fn lead(&mut self, term: Epoch) -> Result<(), StorageError> {
-        let Role::Follows { state, chain } = mem::replace(&mut self.role, Role::Between) else {
+        let Role::Follows { chain } = mem::replace(&mut self.role, Role::Between) else {
             unreachable!("only a follower can become the leader");
         };
+        let state = self.front.take_state().expect("it followed");
         let identity = &self.settings.identity;
         let log = Log::continue_at(Proposals::default(), identity, chain.position(), term);
         let mut shard = Shard::new(log, *state, identity);
         #[cfg(test)]
         shard.set_first_pace(|| Pace::rows(1));
+        shard.keep_before();
         shard.recover()?;
-        self.role = Role::Leads {
-            term,
-            shard: Box::new(shard),
-            batch: None,
-        };
-        self.propose();
-        Ok(())
+        self.front.set(Some(shard));
+        self.role = Role::Leads { term, batch: None };
+        self.propose()
     }
 
     /// The batch is confirmed, so everybody may hear of it.
     fn finish_batch(&mut self, events: &mut Vec<Event<T>>) -> Result<(), StorageError> {
-        let Role::Leads { term, shard, batch } = &mut self.role else {
+        let Role::Leads { term, batch } = &mut self.role else {
             unreachable!("only a leader has one");
         };
         if let Some(batch) = batch.take()
@@ -1061,19 +1106,19 @@ impl<S: Storage, T> Replica<S, T> {
         {
             self.leads_until = batch.asked_at + LEASE;
         }
-        events.push(Event::Says(shard.confirm()));
-        shard.maintain()
+        let says = self.front.change(|shard| Ok(shard.confirm()))?;
+        events.push(Event::Says(says));
+        self.front.change(Shard::maintain)
     }
 
     /// Fails if a read has found that the store is damaged, and other copies can do the work until this one
     /// is repaired. Without them, it goes on with what can still be read.
     pub fn check_store(&self) -> Result<(), StorageError> {
-        let state = match &self.role {
-            Role::Follows { state, .. } => state,
-            Role::Leads { shard, .. } => shard.state(),
-            Role::Between => return Ok(()),
+        let is_damaged = match &self.role {
+            Role::Follows { .. } => self.front.with_state(State::is_damaged) == Some(true),
+            _ => (self.front.get()).is_some_and(|shard| shard.state().is_damaged()),
         };
-        if state.is_damaged() && self.has_others() {
+        if is_damaged && self.has_others() {
             return Err(StorageError::Corrupt("its store is damaged".into()));
         }
         Ok(())
@@ -1088,24 +1133,32 @@ impl<S: Storage, T> Replica<S, T> {
     /// Whether there is work that can be done while nothing else is waiting.
     pub fn has_work(&self) -> bool {
         match &self.role {
-            Role::Follows { state, .. } => state.has_work(),
-            Role::Leads { shard, .. } => shard.has_work(),
-            Role::Between => false,
+            Role::Follows { .. } => self.front.with_state(State::has_work) == Some(true),
+            _ => self.front.get().is_some_and(|shard| shard.has_work()),
         }
     }
 
     /// Does a small piece of that work.
     pub fn work(&mut self) -> Result<(), StorageError> {
         match &mut self.role {
-            Role::Follows { state, .. } => state.work(),
-            Role::Leads { shard, .. } => shard.work(),
+            Role::Follows { .. } => self.front.change_state(|state| {
+                state.work()?;
+                Ok(None)
+            }),
+            Role::Leads { .. } => self.front.change(Shard::work),
             Role::Between => Ok(()),
         }
     }
 
     /// Goes on with a read that has paused, under the same conditions as [`Self::handle`].
-    pub fn read_on(&mut self, pace: &Pace) {
-        self.shard().expect("it leads and has time").read_on(pace);
+    pub fn read_on(&mut self, pace: &Pace) -> Result<(), StorageError> {
+        assert!(self.has_time(), "it leads and has time");
+        // Others can look at the shard meanwhile.
+        let next = self.front.change(|shard| Ok(shard.next_paused()))?;
+        let shard = self.front.get().expect("it leads");
+        let rest = next.and_then(|Rest(read)| shard::read(shard.state(), read, pace));
+        drop(shard);
+        self.pause(rest.into_iter().collect())
     }
 
     /// Whether frames are missing that this copy once had.
@@ -1134,6 +1187,13 @@ impl<S: Storage, T> Replica<S, T> {
     pub fn term_and_vote(&self) -> (Epoch, u64) {
         let vote = self.raft.store().vote();
         (vote.term, vote.to)
+    }
+}
+
+impl<S: Storage, T> Drop for Replica<S, T> {
+    /// Others can still have the front, but the files of the store must be free.
+    fn drop(&mut self) {
+        self.front.set(None);
     }
 }
 

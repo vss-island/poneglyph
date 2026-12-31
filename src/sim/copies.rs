@@ -96,6 +96,11 @@ struct Machines {
     repeated: usize,
     /// Reads that a leader has answered without asking the others.
     answered: usize,
+    /// How often somebody has looked at a leader directly and found something, also while it waited for the others.
+    looks: usize,
+    looks_during_batches: usize,
+    /// The same for followers that knew of the latest change that a client knew of, and for those that didn't.
+    looks_behind: [usize; 2],
 }
 
 impl Machines {
@@ -155,6 +160,9 @@ impl Machines {
             rejoined: 0,
             repeated: 0,
             answered: 0,
+            looks: 0,
+            looks_during_batches: 0,
+            looks_behind: [0; 2],
         };
         machines.start_all();
         machines
@@ -362,7 +370,7 @@ impl Machines {
             other.forget_messages_of(node);
         }
         let replica = group.copies[leader].replica.as_mut().unwrap();
-        if replica.shard().is_none() {
+        if !replica.has_time() {
             return;
         }
         let progress = replica.change(Change::Rejoin { node, after }, self.c.now);
@@ -453,13 +461,13 @@ impl Machines {
             replica.receive(message)?;
         }
         replica.time_is(self.moment);
-        if replica.shard().is_some() {
+        if replica.has_time() {
             let early = c.inboxes[shard].len();
             let now = c.now + 5_000 * shard as u64 + 700 * i as u64;
-            replica.answer_reads(&mut c.inboxes[shard], now);
+            replica.answer_reads(&mut c.inboxes[shard], now)?;
             self.answered += early - c.inboxes[shard].len();
         }
-        if replica.shard().is_some() {
+        if replica.has_time() {
             c.now = c.now + c.rng.below(50) - 10;
             let now = c.now + 5_000 * shard as u64 + 700 * i as u64;
             let available = c.inboxes[shard].len();
@@ -520,7 +528,7 @@ impl Machines {
             replica.work()?;
         }
         while c.rng.below(3) > 0 && replica.shard().is_some_and(|s| s.is_reading()) {
-            replica.read_on(&Pace::rows(1 + c.rng.below(3) as u32));
+            replica.read_on(&Pace::rows(1 + c.rng.below(3) as u32))?;
         }
         for event in events {
             match event {
@@ -559,6 +567,71 @@ impl Machines {
         Ok(())
     }
 
+    /// Other threads look at the leaders of all shards at the same moment, for one account of each.
+    fn look(&mut self, local: u64) {
+        for (place, group) in self.groups.iter().enumerate() {
+            let account = (place, local % ACCOUNTS_PER_SHARD);
+            let key = balance_key(account);
+            let (known_at, _) = lock(&self.c.known)[&account];
+            for replica in group.copies.iter().filter_map(|c| c.replica.as_ref()) {
+                let read = |state: &State| unless_failed(state.row(&key), true);
+                let row = replica.front().look_behind(&key, known_at, read);
+                if let Some(row) = &row {
+                    let row = row.as_ref().expect("accounts stay");
+                    assert!(row.posted_at >= known_at, "{account:?} is older than known");
+                }
+                self.looks_behind[usize::from(row.is_none())] += 1;
+            }
+        }
+        let mut leaders = Vec::new();
+        for group in &mut self.groups {
+            let mut replicas = group.copies.iter_mut().filter_map(|c| c.replica.as_mut());
+            let leader = replicas.find_map(|replica| {
+                replica.time_is(self.moment);
+                replica.is_sure_to_lead().then_some(&*replica)
+            });
+            leaders.push(leader);
+        }
+        let shards = leaders.iter().map(|leader| (*leader)?.front().look());
+        let shards: Vec<_> = shards.collect();
+        let seen = shards.iter().map(|shard| shard.as_ref()?.seen());
+        let at = seen.collect::<Option<Vec<_>>>().into_iter().flatten().max();
+        for (place, shard) in shards.iter().enumerate() {
+            let Some(shard) = shard else {
+                continue; // It would have to be asked.
+            };
+            let account = (place, local % ACCOUNTS_PER_SHARD);
+            let key = balance_key(account);
+            let mut scopes = vec![Scope::Row(key.clone())];
+            scopes.extend(at.map(Scope::Snapshot));
+            scopes.extend(at.map(|at| Scope::RowAt(key.clone(), at)));
+            for scope in scopes {
+                let Some((state, at)) = shard.settled(&scope) else {
+                    continue;
+                };
+                let at = at.unwrap_or_else(|| state.latest_time(Some(&key)));
+                assert!(state.has_rows_at(at), "nothing later can be there");
+                let Some(row) = unless_failed(state.row_at(&key, at), true) else {
+                    continue;
+                };
+                let row = row.expect("accounts stay");
+                let (known_at, _) = lock(&self.c.known)[&account];
+                assert!(
+                    row.posted_at >= known_at,
+                    "a look missed a payment to {account:?}"
+                );
+                let (_, found) = Balance::load(&to_numbers(&row.value, 4));
+                // Without a time, it is only as new as what clients know. Another shard can still post something before it.
+                if scope.time().is_some() {
+                    lock(&self.c.past).push((account, at, found));
+                }
+                self.looks += 1;
+                let has_time = leaders[place].is_some_and(|leader| leader.has_time());
+                self.looks_during_batches += usize::from(!has_time);
+            }
+        }
+    }
+
     /// Somebody wants another machine to have a copy, or to lead. There are always at least three. Returns
     /// whether something begins to change.
     fn change(&mut self, shard: usize) -> bool {
@@ -569,7 +642,7 @@ impl Machines {
             return false;
         };
         let replica = leader.replica.as_mut().expect("it leads");
-        if replica.shard().is_none() {
+        if !replica.has_time() {
             return false;
         }
         let copies = replica.members().copies.clone();
@@ -815,6 +888,7 @@ fn copies_take_over_without_losing_a_payment() {
     let (mut takeovers, mut stale, mut crashes, mut payments) = (0, 0, 0, 0);
     let (mut joined, mut left, mut damaged, mut rejoined) = (0, 0, 0, 0);
     let (mut repeated, mut answered) = (0, 0);
+    let (mut looks, mut looks_during_batches, mut looks_behind) = (0, 0, [0; 2]);
     let (mut acknowledged, mut reads, mut snapshots, mut losses) = (0, 0, 0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
@@ -838,6 +912,9 @@ fn copies_take_over_without_losing_a_payment() {
                 }
                 m.lost = Some(i);
                 losses += 1;
+            }
+            if step % 8 == 0 {
+                m.look(step / 8);
             }
             match m.c.rng.below(200) {
                 0..5 => {
@@ -929,6 +1006,11 @@ fn copies_take_over_without_losing_a_payment() {
         rejoined += m.rejoined;
         repeated += m.repeated;
         answered += m.answered;
+        looks += m.looks;
+        looks_during_batches += m.looks_during_batches;
+        for (all, more) in looks_behind.iter_mut().zip(m.looks_behind) {
+            *all += more;
+        }
         payments += payers.iter().map(|p| p.payments).sum::<usize>();
         acknowledged += m.c.acknowledged.len();
         reads += m.c.reads.load(Ordering::Relaxed);
@@ -939,10 +1021,15 @@ fn copies_take_over_without_losing_a_payment() {
     println!("{repeated} signs of life repeated");
     println!("{acknowledged} rows, {reads} reads, {snapshots} scans of a shard");
     println!("{answered} answers without asking the others");
+    println!("{looks} looks, {looks_during_batches} of them while a batch waited");
+    let [known, unknown] = looks_behind;
+    println!("{known} looks at followers, {unknown} at others or at ones that knew too little");
     // Guards against a change that quietly stops this from testing anything.
     assert!(takeovers > 1_500 && stale > 70 && crashes > 3_000 && losses > 60);
     assert!(joined > 150 && left > 30 && damaged > 150 && rejoined > 15);
     assert!(repeated > 3_000 && answered > 1_000);
+    assert!(looks > 10_000 && looks_during_batches > 2_000);
+    assert!(known > 10_000 && unknown > 10_000);
     assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 700);
 }
 
@@ -980,7 +1067,7 @@ impl Machines {
         loop {
             let leader = self.elect(0, &[0, 1, 2], None);
             let replica = self.groups[0].copies[leader].replica.as_mut().unwrap();
-            if replica.shard().is_some() {
+            if replica.has_time() {
                 let before = replica.members().since;
                 let progress = replica.change(change, Time::new(1)).unwrap();
                 if until(&progress) {
@@ -1128,11 +1215,11 @@ fn a_replaced_leader_says_nothing() {
             },
         ];
         let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
-        assert!(replica.shard().is_some(), "it still thinks that it leads");
+        assert!(replica.has_time(), "it still thinks that it leads");
         let clock = tell();
         let mut early = VecDeque::from([Input::Clock(Box::new(move |_| clock()))]);
         replica.time_is(m.moment);
-        replica.answer_reads(&mut early, Time::new(5_000));
+        replica.answer_reads(&mut early, Time::new(5_000)).unwrap();
         assert_eq!(early.len(), 1);
         // Half of the time there is something for the log, too.
         if seed % 2 == 0 {
@@ -1200,7 +1287,7 @@ fn a_new_copy_elects_nobody_before_it_knows_that_it_joined() {
         Some(r) if r.members().copies.joining == [4]
     ) {
         let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
-        if replica.shard().is_some() {
+        if replica.has_time() {
             replica.change(Change::Join(4), Time::new(1)).unwrap();
         }
         m.elect(0, &[0, 1, 2], None);
@@ -1387,11 +1474,11 @@ fn a_copy_that_can_not_take_over_holds_nobody_up() {
     }
     m.elect(0, &others, None);
     let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
-    assert!(replica.shard().is_some());
+    assert!(replica.has_time());
     let change = Change::Lead(lost as u16 + 1);
     let progress = replica.change(change, Time::new(1)).unwrap();
     assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
-    assert!(replica.shard().is_some());
+    assert!(replica.has_time());
 }
 
 /// The operator may have been told by a node that doesn't know that it has lost its copy.

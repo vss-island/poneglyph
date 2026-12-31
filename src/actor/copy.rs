@@ -11,10 +11,44 @@ use raft::prelude::Message;
 use super::*;
 use crate::cluster::wire::Changed;
 use crate::ledger::CopyFailure;
-use crate::replica::{Event, HEARTBEAT, Replica, TICK, is_urgent, to_repeat};
+use crate::replica::{Event, Front, HEARTBEAT, Replica, Seen, TICK, is_urgent, to_repeat};
+use crate::types::RowKey;
 
 /// How often a leader says that it is there.
 pub(super) const SIGN_OF_LIFE: Duration = TICK.saturating_mul(HEARTBEAT as u32);
+
+/// The copy of a shard on this node, for those who want to look at it while it leads.
+pub(super) struct CopyWindow {
+    front: Arc<Front<ReplyTo>>,
+    lookers: Lookers,
+}
+
+struct CopyView<'a> {
+    front: &'a Front<ReplyTo>,
+    shard: Seen<'a, ReplyTo>,
+}
+
+impl Window for CopyWindow {
+    fn look(&self) -> Option<Box<dyn View + '_>> {
+        let front = &self.front;
+        let shard = front.look()?;
+        Some(Box::new(CopyView { front, shard }))
+    }
+
+    fn lookers(&self) -> &Lookers {
+        &self.lookers
+    }
+}
+
+impl View for CopyView<'_> {
+    fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)> {
+        self.front.is_sure().then(|| self.shard.settled(scope))?
+    }
+
+    fn seen(&self) -> Option<Time> {
+        self.front.is_sure().then(|| self.shard.seen())?
+    }
+}
 
 impl Places {
     /// Sends a message to another copy of a shard. It gets lost if the node is away.
@@ -46,6 +80,29 @@ impl Places {
             let _ = copy.send(Mail::Copy(Box::new(message)));
         }
         Ok(())
+    }
+
+    /// Whether some shard that another node leads has a copy here.
+    pub fn has_followers(&self) -> bool {
+        let follows = |place: &Place| place.front.is_some() && !matches!(place.at, At::Here(_));
+        self.read().iter().any(follows)
+    }
+
+    /// Looks at the copy of a shard that another node leads. It can be behind, see [`Front::look_behind`].
+    pub fn look_behind<R>(
+        &self,
+        shard: ShardId,
+        key: &RowKey,
+        latest: Time,
+        read: impl FnOnce(&State) -> Option<R>,
+    ) -> Option<R> {
+        let places = self.read();
+        let place = places.get(usize::from(shard.0))?;
+        if !matches!(place.at, At::Node(_)) {
+            return None;
+        }
+        let front = &place.front.as_ref()?.front;
+        front.look_behind(key, latest, read)
     }
 
     /// Which nodes have the copies of which shards, as far as this node knows.
@@ -142,6 +199,7 @@ impl Places {
         eprintln!("the copy of shard {} on this node stops: {reason}", shard.0);
         let place = &mut self.write()[usize::from(shard.0)];
         place.copy = None;
+        place.front = None;
         place.failure = Some(reason);
         place.remedy = remedy;
     }
@@ -174,11 +232,16 @@ impl ActorSystem {
             }
         };
         let (mailbox, inbox) = channel();
+        let front = CopyWindow {
+            front: replica.front().clone(),
+            lookers: Lookers::default(),
+        };
         {
             let place = &mut self.places.write()[usize::from(shard.0)];
             place.copy = Some(mailbox);
             // It is that of the shard before it had copies, if that was here. Its log goes on now.
             place.glass = None;
+            place.front = Some(Arc::new(front));
             place.failure = None;
             place.remedy = None;
         }
@@ -284,6 +347,11 @@ impl Watch {
         }
     }
 
+    /// Tells those who look at a shard for how long they may, as of the last [`Self::now`].
+    fn tell<S: Storage>(&self, replica: &Replica<S, ReplyTo>) {
+        replica.front().is_sure_for(replica.sure_for(), self.last);
+    }
+
     fn now(&mut self) -> Duration {
         let (instant, of_day) = (Instant::now(), SystemTime::now());
         let passed = instant.duration_since(self.last.0);
@@ -317,9 +385,9 @@ fn handle_mail<S: Storage>(
         }
         replica.time_is(watch.now());
         if !waiting.is_empty() {
-            replica.answer_reads(&mut waiting, now());
+            replica.answer_reads(&mut waiting, now())?;
         }
-        let has_time = replica.shard().is_some();
+        let has_time = replica.has_time();
         if has_time && let Some((change, responder)) = changes.pop_front() {
             let progress = replica.change(change, now())?;
             responder.respond(Response::Changed(Changed {
@@ -327,8 +395,9 @@ fn handle_mail<S: Storage>(
                 term: copy.leads.expect("it has a shard"),
                 members: replica.members().clone(),
             }));
-        } else if let Some(shard) = replica.shard() {
-            if last_reminder.elapsed() >= REMIND && shard.is_waiting() {
+        } else if has_time {
+            let is_waiting = || replica.shard().is_some_and(|shard| shard.is_waiting());
+            if last_reminder.elapsed() >= REMIND && is_waiting() {
                 last_reminder = Instant::now();
                 last_batch = last_reminder;
                 replica.remind(now())?;
@@ -349,7 +418,11 @@ fn handle_mail<S: Storage>(
                 places.signs.sent(shard, message, Instant::now());
             }
         };
-        for event in replica.run(send)? {
+        // First of all, because another copy may be about to hear that it should lead.
+        watch.tell(replica);
+        let events = replica.run(send)?;
+        watch.tell(replica);
+        for event in events {
             match event {
                 Event::Leads(term) => {
                     eprintln!("this node leads shard {} now, in term {term}", shard.0);
@@ -373,7 +446,7 @@ fn handle_mail<S: Storage>(
                     // If there is always more to do, reads get half of the time.
                     let time = last_batch.elapsed().clamp(READING_TIME, MAX_READING_TIME);
                     if replica.shard().is_some_and(|shard| shard.is_reading()) {
-                        replica.read_on(&Pace::time(time));
+                        replica.read_on(&Pace::time(time))?;
                     }
                 }
             }
@@ -381,14 +454,14 @@ fn handle_mail<S: Storage>(
 
         let is_reading = replica.shard().is_some_and(|shard| shard.is_reading());
         let is_busy = !waiting.is_empty() || !changes.is_empty();
-        let first = if replica.shard().is_some() && is_busy {
+        let first = if replica.has_time() && is_busy {
             inbox.try_recv().ok()
         } else if is_reading || replica.has_work() {
             let mail = inbox.try_recv().ok();
             // Use the time for work that would otherwise get in the way of later requests.
             if mail.is_none() {
                 if is_reading {
-                    replica.read_on(&Pace::time(READING_TIME));
+                    replica.read_on(&Pace::time(READING_TIME))?;
                 }
                 replica.work()?;
             }

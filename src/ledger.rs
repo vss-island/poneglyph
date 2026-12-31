@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::block_in_place;
 
-use crate::actor::{ActorSystem, CantLook, Looker, Places, ReplyTo};
+use crate::actor::{ActorSystem, CantLook, Looker, Places, ReplyTo, now};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
@@ -23,6 +23,7 @@ use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, RESERVE};
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Ask, EndsBefore, HoldsHaveEnded, ReadFailure, Tables};
+use crate::recent::{Changed, Recent};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Scope, Shard, recover_all};
@@ -31,7 +32,7 @@ use crate::sql::interrupt;
 use crate::sql::select::{PartResult, Running, Scan};
 use crate::state::{State, Table};
 use crate::storage::{Directory, FsDirectory, StorageError, StoredFile, sync_dir};
-use crate::types::{CommitReceipt, Error, Reject, ShardId, Transaction};
+use crate::types::{CommitReceipt, Error, Reject, RowKey, ShardId, Transaction};
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
 /// means that every shard's log was created. No shard can have this number, because the count is a
@@ -58,6 +59,8 @@ pub(crate) struct Ledger {
     /// even if the clock of the next shard is behind. So a backup, which ends at some time, can't have
     /// a row without having the table that it was meant for.
     seen: AtomicU64,
+    /// Which rows it has changed.
+    recent: Recent,
     _lock: DirectoryLock,
 }
 
@@ -289,6 +292,7 @@ impl Ledger {
             identity: manifest,
             dir: dir.into(),
             seen: AtomicU64::new(0),
+            recent: Recent::default(),
             _lock: lock,
         })
     }
@@ -338,32 +342,48 @@ impl Ledger {
         transaction: Transaction,
         can_wait: bool,
     ) -> Result<CommitReceipt, Error> {
-        let (shard, reply) = self.start_commit(transaction, can_wait);
-        self.end_commit(shard, reply.await.ok())
+        let (shard, changed, reply) = self.start_commit(transaction, can_wait);
+        self.end_commit(shard, changed, reply.await.ok())
     }
 
     /// The same for a thread that can wait.
     pub(crate) fn commit_and_wait(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
-        let (shard, reply) = self.start_commit(transaction, true);
-        self.end_commit(shard, reply.blocking_recv().ok())
+        let (shard, changed, reply) = self.start_commit(transaction, true);
+        self.end_commit(shard, changed, reply.blocking_recv().ok())
     }
 
     fn start_commit(
         &self,
         transaction: Transaction,
         can_wait: bool,
-    ) -> (ShardId, oneshot::Receiver<Result<CommitReceipt, Reject>>) {
+    ) -> (
+        ShardId,
+        Option<Changed>,
+        oneshot::Receiver<Result<CommitReceipt, Reject>>,
+    ) {
         let shard = transaction.coordinator(self.shard_count());
+        let has_followers = self.places().has_followers();
+        let changed = has_followers.then(|| Changed::by(&transaction, &self.recent));
         let (channel, reply) = oneshot::channel();
         self.send(shard, transaction, ReplyTo::Client(channel), can_wait);
-        (shard, reply)
+        (shard, changed, reply)
     }
 
     fn end_commit(
         &self,
         shard: ShardId,
+        changed: Option<Changed>,
         reply: Option<Result<CommitReceipt, Reject>>,
     ) -> Result<CommitReceipt, Error> {
+        if let Some(changed) = changed {
+            let at = match &reply {
+                Some(Ok(receipt)) => receipt.posted_at,
+                // It may have been made anyway, or was refused because of something that a copy here doesn't know yet. If the
+                // client tries again soon, it should hear of that.
+                _ => Time::new(now().get() + TRUST_AGAIN.as_nanos() as u64),
+            };
+            self.recent.note(&changed, at);
+        }
         let result = reply.ok_or_else(|| self.unavailable(shard))?;
         let receipt = result.map_err(Error::Rejected)?;
         self.saw(receipt.posted_at);
@@ -441,6 +461,19 @@ impl Ledger {
         read: impl FnOnce(&State, Option<Time>) -> R,
     ) -> Result<R, CantLook> {
         self.places().look_at(shard, scope, read)
+    }
+
+    /// Gives `read` what the copy on this node has of a shard that another node leads, if it knows of all changes of this row that
+    /// clients of this node have made. It may not know of those of others yet, so whoever uses this must check the row at the
+    /// commit. Returns nothing if the leader has to be asked.
+    pub(crate) fn look_behind<R>(
+        &self,
+        shard: ShardId,
+        key: &RowKey,
+        read: impl FnOnce(&State) -> Option<R>,
+    ) -> Option<R> {
+        let latest = self.recent.latest(key);
+        self.places().look_behind(shard, key, latest, read)
     }
 
     /// Looks at some shards at the same moment, see [`Places::look`].
@@ -800,10 +833,13 @@ pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
 
+/// How long nobody looks at a copy that may be behind for a row whose change has failed.
+const TRUST_AGAIN: Duration = Duration::from_secs(1);
+
 /// How long a thread looks at shards itself before it leaves the rest to them.
 const STARTING_TIME: Duration = Duration::from_micros(200);
 /// The same for what can't pause. If it isn't done then, all of that was for nothing.
-const LOOKING_TIME: Duration = Duration::from_millis(1);
+pub(crate) const LOOKING_TIME: Duration = Duration::from_millis(1);
 
 /// A shard with its log in a real file.
 pub(crate) type FileShard = Shard<File, ReplyTo>;
