@@ -24,6 +24,18 @@ pub(super) fn run(
         let inputs: Vec<_> = inputs.collect();
         for mut input in inputs {
             let most = most_of(&part, &mut input);
+            if has_loose_rows(&part, &input) {
+                let Some(_) = Bounds::of(db, &mut input)? else {
+                    continue;
+                };
+                let meter = Some(&db.join_memory);
+                for rows in fetch(db, &Arc::new(input), most, None, meter, own, reading)? {
+                    if part.add_part(rows)?.is_full() {
+                        return Ok(part.finish());
+                    }
+                }
+                continue;
+            }
             let (rows, _memory) = read(input, most)?;
             for row in rows {
                 if part.add(&&row[..])?.is_full() {
@@ -68,6 +80,20 @@ pub(super) fn run(
         }
     }
     Ok(part.finish())
+}
+
+/// Whether the rows of this query of a `UNION` can be added as each shard returns them, without putting those of all
+/// shards together before.
+fn has_loose_rows(part: &Part<&Select>, input: &Select) -> bool {
+    matches!(input.tables[..], [Relation::Table(_)])
+        && input.with.is_empty()
+        && input.subqueries.is_empty()
+        // Only the rows of all shards together show which errors are in one that is needed.
+                && input.order.is_empty()
+        && input.limit.is_none()
+        && input.offset.is_none()
+        && input.distinct_on == 0
+        && (input.grouping.is_none() || input.is_only_distinct() && part.select.is_only_distinct())
 }
 
 /// What to run for one of the queries, if only the rows that meet `filter` are needed.

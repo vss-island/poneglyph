@@ -567,6 +567,24 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
+    /// About how many rows the shard has to check or change for this.
+    pub fn size_of(&self, input: &Input<T>) -> usize {
+        let of_hold = |attempt| self.state.hold(attempt).map_or(0, |hold| hold.writes.len());
+        match input {
+            Input::Commit { transaction, .. } => transaction.len(),
+            Input::Peer { from, message, .. } => match message {
+                PeerMessage::Prepare { prepared, .. } => prepared.part.len(),
+                PeerMessage::Vote { hold, .. } => of_hold(self.own(*hold)),
+                PeerMessage::Resolve { hold, .. } => of_hold(Attempt {
+                    coordinator: *from,
+                    number: *hold,
+                }),
+                PeerMessage::Query { .. } => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// Lets the store write what has come in. Call this after each [`Self::confirm`], when the outputs
     /// are on their way. The store can't take anything back.
     pub fn maintain(&mut self) -> Result<(), StorageError> {

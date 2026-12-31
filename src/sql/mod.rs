@@ -90,7 +90,7 @@ pub struct Database {
     taken_schemas: session::TakenSchemas,
     /// What the joins that are running use.
     join_memory: memory::Meter,
-    large_tables: select::LargeTables,
+    large_places: select::LargePlaces,
     templates: templates::Templates,
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
@@ -176,7 +176,7 @@ impl Database {
             node,
             taken_schemas: session::TakenSchemas::default(),
             join_memory: memory::Meter::default(),
-            large_tables: select::LargeTables::default(),
+            large_places: select::LargePlaces::default(),
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
             clients: clients::Clients::default(),
