@@ -208,9 +208,19 @@ fn of_select(
             None => vec![plan],
         };
         plan = Explained::new(title, inputs);
-        let keys = grouping.keys.iter().map(|key| names.show(key));
-        let keys = keys.collect::<Vec<_>>().join(", ");
-        if !keys.is_empty() {
+        let keys = |keys: &mut dyn Iterator<Item = &Expr>| {
+            let keys: Vec<_> = keys.map(|key| names.show(key)).collect();
+            keys.join(", ")
+        };
+        if grouping.sets.is_empty() && !grouping.keys.is_empty() {
+            let keys = keys(&mut grouping.keys.iter());
+            plan.details.push(format!("Group Key: {keys}"));
+        }
+        for set in &grouping.sets {
+            let keys = match set.is_empty() {
+                true => "()".into(),
+                false => keys(&mut set.iter().map(|key| &grouping.keys[*key])),
+            };
             plan.details.push(format!("Group Key: {keys}"));
         }
         if select.having.is_some() {

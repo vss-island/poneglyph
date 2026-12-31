@@ -589,7 +589,7 @@ impl Scan {
             if limit.is_reached(before, part.len()) {
                 return Ok(Step::Done);
             }
-            if pace.is_over_after(size) {
+            if pace.is_over_after(size + part.work_of_sets()) {
                 return Ok(Step::Pause(Seen::Rows(found.entry.into())));
             }
         }
@@ -639,7 +639,7 @@ impl Scan {
                     if limit.is_reached(before, part.len()) {
                         return Ok(Step::Done);
                     }
-                    if pace.is_over_after(size) {
+                    if pace.is_over_after(size + part.work_of_sets()) {
                         return Ok(Step::Pause(Seen::Rows(found.entry)));
                     }
                 }
@@ -657,6 +657,7 @@ impl Scan {
                 let mut rows = state.rows_at(table.number, at, &range, direction)?;
                 while let Some(PastRow { key, row }) = rows.next()? {
                     let before = part.len();
+                    let size = row.map_or(0, |(_, row)| row.len()) + part.work_of_sets();
                     if let Some((posted_at, row)) = row
                         && !(has_hidden && self.hidden.contains(key))
                         && part.add_stored(table, row, Some(posted_at))?.is_full()
@@ -666,7 +667,7 @@ impl Scan {
                     if limit.is_reached(before, part.len()) {
                         return Ok(Step::Done);
                     }
-                    if pace.is_over_after(row.map_or(0, |(_, row)| row.len())) {
+                    if pace.is_over_after(size) {
                         return Ok(Step::Pause(Seen::Rows(key.into())));
                     }
                 }

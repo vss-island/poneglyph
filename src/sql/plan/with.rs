@@ -3,7 +3,9 @@
 //! A query that is read once becomes a part of the one that reads it, as if it stood in FROM there. So conditions
 //! can go into it. The others run once, before the query with the `WITH`, and their rows are kept.
 
+use std::cell::Cell;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use sqlparser::ast::{self, CteAsMaterialized};
@@ -66,6 +68,8 @@ pub(crate) struct Tables<'a> {
     /// From `WITH`. The last one with a name counts.
     with: Vec<(String, Relation)>,
     pub(super) views: Views<'a>,
+    /// How much all `GROUPING SETS` of the statement take so far, see [`Self::take_for_sets`].
+    pub(super) for_sets: Rc<Cell<usize>>,
 }
 
 impl<'a> Tables<'a> {
@@ -75,7 +79,27 @@ impl<'a> Tables<'a> {
             types: &catalog.types,
             with: Vec::new(),
             views: Views::default(),
+            for_sets: Rc::default(),
         }
+    }
+
+    /// Must be called with how many keys the sets of a query have together, and with how many branches a `GROUPING` gets. A
+    /// short text can ask for more of them than fit into the memory.
+    pub fn take_for_sets(&self, count: usize) -> Result<(), SqlError> {
+        self.check_for_sets(count)?;
+        self.for_sets.set(self.for_sets.get() + count);
+        Ok(())
+    }
+
+    /// Whether so many are still possible.
+    pub fn check_for_sets(&self, count: usize) -> Result<(), SqlError> {
+        const MOST: usize = 500_000;
+        let all = self.for_sets.get().saturating_add(count);
+        if all > MOST {
+            let message = "the grouping sets in this statement are too many";
+            return Err(SqlError::new(code::TOO_COMPLEX, message));
+        }
+        Ok(())
     }
 
     /// The same with one more.

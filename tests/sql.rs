@@ -1204,13 +1204,52 @@ async fn huge_expressions_do_not_stop_the_server() {
     let sql = format!("SELECT length(a) FROM ({}) x", text_of(12));
     assert_eq!(text(&client, &sql).await.unwrap(), "16777216");
     let columns = ["a"; 100].join(", ");
+    // The same key would only be kept once.
+    let keys: Vec<_> = (0..100).map(|n| format!("a || '{n}'")).collect();
+    let keys = keys.join(", ");
     for sql in [
         text_of(20),
         format!("SELECT ({})", text_of(20)),
         format!("SELECT {columns} FROM ({}) x", text_of(12)),
-        format!("SELECT 1 FROM ({}) x GROUP BY {columns}", text_of(12)),
     ] {
         assert_eq!(failure(&client, &sql).await.0, "54000", "{sql}");
+    }
+    for keys in [keys.clone(), format!("ROLLUP ({keys})")] {
+        let sql = format!("SELECT 1 FROM ({}) x GROUP BY {keys}", text_of(11));
+        let (code, message) = failure(&client, &sql).await;
+        assert_eq!(code, "54000", "{sql}");
+        assert!(message.contains("a row can't have more than"), "{message}");
+    }
+    // Each of these needs a branch for every set.
+    let columns = vec!["GROUPING (a)"; 1_000].join(", ");
+    let cube = (0..12).map(|n| format!("a + {n}")).collect::<Vec<_>>();
+    let cube = cube.join(", ");
+    let one = format!("SELECT {columns} FROM (SELECT 1 AS a) x GROUP BY a, CUBE ({cube})");
+    assert_eq!(failure(&client, &one).await.0, "54001");
+    // Also if they are in several queries.
+    let few = format!("SELECT count(*) FROM (SELECT 1 AS a) x GROUP BY CUBE ({cube})");
+    client.simple_query(&few).await.unwrap();
+    let many = vec![few; 30].join(" UNION ALL ");
+    assert_eq!(failure(&client, &many).await.0, "54001");
+    // The same key again and again must not take long.
+    let keys = (0..1_600).map(|n| format!("a + {n}")).collect::<Vec<_>>();
+    let (keys, again) = (keys.join(", "), ", a + 0".repeat(20_000));
+    let start = Instant::now();
+    let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {keys}{again}");
+    assert_eq!(text(&client, &sql).await.unwrap(), "1");
+    let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {keys}, CUBE ({cube}){again}");
+    assert_eq!(failure(&client, &sql).await.0, "54001");
+    assert!(start.elapsed().as_secs() < 30);
+    // Every set of these would have all the keys before it.
+    for list in [
+        format!("ROLLUP (a{})", ", a".repeat(50_000)),
+        format!(
+            "GROUPING SETS (a{})",
+            ", CUBE (a, a, a, a, a, a, a, a, a, a, a, a)".repeat(50)
+        ),
+    ] {
+        let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {list}");
+        assert_eq!(failure(&client, &sql).await.0, "54001");
     }
     // A shard computes this one.
     client

@@ -591,6 +591,7 @@ pub(super) fn find_referrer(
         select.output = (0..columns.len()).map(Expr::Column).collect();
         select.grouping = Some(GroupPlan {
             keys: output,
+            sets: Vec::new(),
             aggregates: Vec::new(),
         });
     }

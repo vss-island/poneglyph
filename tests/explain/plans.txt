@@ -340,3 +340,11 @@ Subquery Scan on q
                             Sort Key: no DESC
                             ->  Index Scan using p_pkey on p
                                   Index Cond: acc = (each value that is needed)
+
+EXPLAIN SELECT acc, count(*) FROM p GROUP BY ROLLUP (acc, no)
+HashAggregate
+  Group Key: acc, no
+  Group Key: acc
+  Group Key: ()
+  ->  Seq Scan on p
+        Shards: 4 of 4

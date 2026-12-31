@@ -7,13 +7,14 @@ use sqlparser::ast::{self, AccessExpr, Expr as Ast, SelectItem, SetExpr, Visit};
 
 use super::computed::plan_values;
 use super::from::{plan_from, plan_table, qualified};
+use super::group::plan_groups;
 use super::operation::plan_operation_query;
 use super::{
     Derived, GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, Tables,
     blank_query, plan_with, unsupported_clause, uses,
 };
 use crate::sql::bind::{
-    Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_name, column_type, name_of,
+    Around, Binder, Item, NamedTable, Scope, Typed, aggregate_name, column_type, name_of,
     order_options, split_name,
 };
 use crate::sql::catalog::{Catalog, Relation};
@@ -162,35 +163,7 @@ pub(super) fn plan_body(
         || distinct_on.iter().any(has_aggregate)
         || has_aggregate(&select.named_window);
     if grouped {
-        let mut keys = Vec::new();
-        let mut with_subqueries = Vec::new();
-        // `GROUP BY (a, b)` is the same as without the parentheses.
-        let group_by = group_by.iter().flat_map(|mut e| {
-            while let ast::Expr::Nested(inner) = e {
-                e = inner;
-            }
-            match e {
-                ast::Expr::Tuple(items) => &items[..],
-                e => std::slice::from_ref(e),
-            }
-        });
-        for e in group_by {
-            let e = match position(e, items.len(), "GROUP BY")? {
-                Some(index) => &items[index].0,
-                None => output_alias(e, &items, &binder).unwrap_or(e),
-            };
-            let before = binder.subqueries.len();
-            let key = binder.bind_key(e)?;
-            if binder.subqueries.len() > before {
-                with_subqueries.push((e.clone(), keys.len()));
-            }
-            keys.push(key);
-        }
-        binder.grouping = Some(Grouping {
-            keys,
-            aggregates: Vec::new(),
-            with_subqueries,
-        });
+        binder.grouping = Some(plan_groups(group_by, &items, &mut binder)?);
     }
 
     binder.name_windows(&select.named_window)?;
@@ -271,6 +244,7 @@ pub(super) fn plan_body(
     };
     let grouping = binder.grouping.take().map(|g| GroupPlan {
         keys: g.keys.into_iter().map(|k| k.expr).collect(),
+        sets: g.sets,
         aggregates: g.aggregates,
     });
 
@@ -815,7 +789,7 @@ fn has_aggregate(e: &impl Visit) -> bool {
 }
 
 /// Reads the number of an output column, such as in `ORDER BY 2`. Returns its index.
-fn position(e: &Ast, count: usize, clause: &str) -> Result<Option<usize>, SqlError> {
+pub(super) fn position(e: &Ast, count: usize, clause: &str) -> Result<Option<usize>, SqlError> {
     let Ast::Value(value) = e else {
         return Ok(None);
     };
@@ -832,7 +806,11 @@ fn position(e: &Ast, count: usize, clause: &str) -> Result<Option<usize>, SqlErr
 }
 
 /// The expression behind an alias in `GROUP BY`. A column of the table with that name goes first.
-fn output_alias<'a>(e: &Ast, items: &'a [(Ast, String)], binder: &Binder) -> Option<&'a Ast> {
+pub(super) fn output_alias<'a>(
+    e: &Ast,
+    items: &'a [(Ast, String)],
+    binder: &Binder,
+) -> Option<&'a Ast> {
     let Ast::Identifier(name) = e else {
         return None;
     };

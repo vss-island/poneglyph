@@ -100,6 +100,7 @@ mod explain;
 mod from;
 mod generated;
 mod grant;
+mod group;
 mod index;
 mod like;
 mod merge;
@@ -499,6 +500,9 @@ pub(crate) enum JoinKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GroupPlan {
     pub keys: Vec<Expr>,
+    /// With `GROUPING SETS`, the positions of the keys that count for each set. A row is in a group of every set, and the other
+    /// keys are null there. The last key, which is in none of them, is the number of the set.
+    pub sets: Vec<Vec<usize>>,
     pub aggregates: Vec<Aggregate>,
 }
 
