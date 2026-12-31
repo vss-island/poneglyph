@@ -8,7 +8,8 @@ made of ordinary tables, so change whatever doesn't fit. The files are in
 psql -h 127.0.0.1 -v ON_ERROR_STOP=1 -f schema.sql -f chart.sql -f rights.sql
 ```
 
-If you are new to ledgers, build [your first one](../start/first-ledger.md) before this.
+If you are new to ledgers, build [your first one](../start/first-ledger.md) before this. Its tables have the same names as some of these,
+so [start a server](../start/install.md#start-a-server) with a new folder for the template.
 
 ## How money is modelled
 
@@ -83,11 +84,12 @@ CREATE TABLE movements (
     currency text NOT NULL,
     -- What the customer's account gets. Below zero, it pays. The internal account gets the opposite.
     amount bigint NOT NULL CHECK (amount <> 0),
+    internal_amount bigint NOT NULL GENERATED ALWAYS AS (-amount) STORED,
     -- When it happened, which can be in the past, and when the ledger heard of it.
     effective_at timestamptz NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT now(),
     -- A movement can be reversed once.
-    reverses uuid UNIQUE REFERENCES movements,
+    reverses uuid UNIQUE REFERENCES movements CHECK (reverses <> id),
     customer_kind text NOT NULL DEFAULT 'customer' CHECK (customer_kind = 'customer'),
     internal_kind text NOT NULL DEFAULT 'internal' CHECK (internal_kind = 'internal'),
     -- One customer's account and one internal account, both in the currency of the movement.
@@ -100,15 +102,17 @@ CREATE TABLE entries (
     account uuid,
     effective_at timestamptz,
     movement uuid REFERENCES movements,
-    amount bigint NOT NULL CHECK (amount <> 0),
-    PRIMARY KEY (account, effective_at, movement)
+    amount bigint CHECK (amount <> 0),
+    PRIMARY KEY (account, effective_at, movement, amount)
 );
+-- No movement has a third entry: one gets the money, one gives it.
+CREATE UNIQUE INDEX one_gets_one_gives ON entries (movement, (amount > 0));
 
--- No movement without its two entries.
+-- No movement without its two entries, with opposite amounts.
 ALTER TABLE movements
-    ADD CONSTRAINT customer_entry FOREIGN KEY (customer_account, effective_at, id)
+    ADD CONSTRAINT customer_entry FOREIGN KEY (customer_account, effective_at, id, amount)
         REFERENCES entries DEFERRABLE INITIALLY DEFERRED,
-    ADD CONSTRAINT internal_entry FOREIGN KEY (internal_account, effective_at, id)
+    ADD CONSTRAINT internal_entry FOREIGN KEY (internal_account, effective_at, id, internal_amount)
         REFERENCES entries DEFERRABLE INITIALLY DEFERRED;
 
 -- What is still on clearing accounts, such as holds that nobody has captured or released.
@@ -139,7 +143,11 @@ HAVING count(*) <> 2 OR count(*) FILTER (
     WHERE e.effective_at = m.effective_at
     AND (e.account = m.customer_account AND e.amount = m.amount
         OR e.account = m.internal_account AND e.amount = -m.amount)
-) <> 2;
+) <> 2
+UNION ALL
+SELECT 'reversal is not the opposite of its movement', r.id
+FROM movements r JOIN movements m ON m.id = r.reverses
+WHERE r.customer_account <> m.customer_account OR r.internal_account <> m.internal_account OR r.amount <> -m.amount;
 ```
 
 The database itself refuses what isn't a movement:
@@ -148,13 +156,14 @@ The database itself refuses what isn't a movement:
 | --- | --- |
 | One side is a customer's account, the other an internal one | The foreign keys with `customer_kind` and `internal_kind` |
 | Both accounts have the currency of the movement | The same foreign keys |
-| Both entries are there | `customer_entry` and `internal_entry`, checked at the `COMMIT` |
+| Both entries are there, with opposite amounts | `customer_entry` and `internal_entry`, checked at the `COMMIT` |
+| There is no third entry | `one_gets_one_gives` |
 | Customers can't spend more than they have | `enough_money` |
 | Nothing is booked twice | The id of the movement, which the application chooses |
 | Nothing is reversed twice | `UNIQUE` on `reverses` |
 
-What it can't refuse is a third entry, an entry with a wrong amount, or a balance that somebody changes by hand. The [statements](#move-money) below never do that, and
-[`ledger_errors`](#check-the-ledger) finds it.
+What it can't refuse is a balance that somebody changes by hand, or a reversal with another amount or other accounts than its movement. The
+[statements](#move-money) below never do that, and [`ledger_errors`](#check-the-ledger) finds it.
 
 ## Your accounts
 
@@ -188,7 +197,9 @@ History only stays as it is if nobody can change it. So let the application conn
 CREATE USER ledger_app;
 GRANT SELECT ON account_types, accounts, movements, entries, open_events, trial_balance, ledger_errors TO ledger_app;
 GRANT INSERT (id, kind, type, owner, currency), UPDATE (balance) ON accounts TO ledger_app;
-GRANT INSERT ON movements, entries TO ledger_app;
+GRANT INSERT (id, event, type, customer_account, internal_account, currency, amount, effective_at, reverses)
+    ON movements TO ledger_app;
+GRANT INSERT ON entries TO ledger_app;
 ```
 
 This only helps [with passwords](../run/passwords.md).
@@ -255,8 +266,19 @@ EXECUTE post('0194d3c0-0000-7000-9000-000000000001', 'deposit-1', 'deposit',
 ERROR:  23505: duplicate key value violates the primary key of "movements" (id)=(0194d3c0-0000-7000-9000-000000000001)
 ```
 
-For a payment, the second attempt can also fail with 23514, if the first one has left too little. So look for the id in `movements` before
-you say so.
+For a payment, the second attempt can also fail with 23514, if the first one has left too little. So after either error, look for the id in
+`movements`. If it is there with the same accounts and amount, the first attempt has arrived. If they differ, the application has used an id twice.
+
+A third entry is refused, whoever tries to add it:
+
+```sql
+INSERT INTO entries (account, effective_at, movement, amount)
+VALUES ('0194d3c0-0000-7000-8000-00000000000b', '2026-12-01 09:00+00', '0194d3c0-0000-7000-9000-000000000001', 500);
+```
+
+```text
+ERROR:  23505: duplicate key value violates unique constraint "one_gets_one_gives", because "entries" (movement, amount > 0)=(0194d3c0-0000-7000-9000-000000000001, t) is there already
+```
 
 ### Hold money, then capture it
 
@@ -310,7 +332,8 @@ The fee was wrong. Nothing is changed or deleted. An opposite movement points to
 EXECUTE reverse('0194d3c0-0000-7000-9000-000000000008', '0194d3c0-0000-7000-9000-000000000007', '2026-12-06 10:00+00');
 ```
 
-If there is no movement with the second id, nothing happens, and the statement reports 0 changed rows.
+If there is no movement with the second id, nothing happens, and the statement reports 0 changed rows. If the customer has already spent
+the money of a deposit, reversing it fails with 23514, unless the account has enough `overdraft`.
 
 ## Read the ledger
 
@@ -425,11 +448,12 @@ Two things are different here:
 ## Change it
 
 - **Money between two internal accounts,** such as moving earned fees to another bank account, isn't possible, because one side is always a
-  customer. If you need that, keep it in a table of its own, or drop the check on `customer_kind`.
+  customer. If you need that, drop the constraint `movements_customer_kind_check`, and let `post` and `reverse` write `customer_kind` too:
+  `'internal'` when the first account is one of yours.
 - **Other currencies:** give each customer one account per currency. An exchange is two movements of one event, one in each currency, with an internal
   account for each.
 - **Overdrafts:** `overdraft` says how far below zero a customer may go. The application's user can't change it.
 - **Long histories:** [keep daily totals](ledger-recipes.md#keep-daily-totals), so that a balance in the past doesn't read years of entries.
 - **Speed:** a busy internal account doesn't slow payments down. With 32 clients on a machine with 4 CPUs, about 8,000 movements per second went
-  through one internal account, and 1,900 in Postgres. It stays like that as long as nothing is added to `accounts` that changes with each payment,
+  through one internal account, and 1,800 in Postgres. It stays like that as long as nothing is added to `accounts` that changes with each payment,
   such as `updated_at`. [Design your tables](design-tables.md#keep-busy-rows-cheap) says why.

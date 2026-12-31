@@ -41,11 +41,12 @@ CREATE TABLE movements (
     currency text NOT NULL,
     -- What the customer's account gets. Below zero, it pays. The internal account gets the opposite.
     amount bigint NOT NULL CHECK (amount <> 0),
+    internal_amount bigint NOT NULL GENERATED ALWAYS AS (-amount) STORED,
     -- When it happened, which can be in the past, and when the ledger heard of it.
     effective_at timestamptz NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT now(),
     -- A movement can be reversed once.
-    reverses uuid UNIQUE REFERENCES movements,
+    reverses uuid UNIQUE REFERENCES movements CHECK (reverses <> id),
     customer_kind text NOT NULL DEFAULT 'customer' CHECK (customer_kind = 'customer'),
     internal_kind text NOT NULL DEFAULT 'internal' CHECK (internal_kind = 'internal'),
     -- One customer's account and one internal account, both in the currency of the movement.
@@ -58,15 +59,17 @@ CREATE TABLE entries (
     account uuid,
     effective_at timestamptz,
     movement uuid REFERENCES movements,
-    amount bigint NOT NULL CHECK (amount <> 0),
-    PRIMARY KEY (account, effective_at, movement)
+    amount bigint CHECK (amount <> 0),
+    PRIMARY KEY (account, effective_at, movement, amount)
 );
+-- No movement has a third entry: one gets the money, one gives it.
+CREATE UNIQUE INDEX one_gets_one_gives ON entries (movement, (amount > 0));
 
--- No movement without its two entries.
+-- No movement without its two entries, with opposite amounts.
 ALTER TABLE movements
-    ADD CONSTRAINT customer_entry FOREIGN KEY (customer_account, effective_at, id)
+    ADD CONSTRAINT customer_entry FOREIGN KEY (customer_account, effective_at, id, amount)
         REFERENCES entries DEFERRABLE INITIALLY DEFERRED,
-    ADD CONSTRAINT internal_entry FOREIGN KEY (internal_account, effective_at, id)
+    ADD CONSTRAINT internal_entry FOREIGN KEY (internal_account, effective_at, id, internal_amount)
         REFERENCES entries DEFERRABLE INITIALLY DEFERRED;
 
 -- What is still on clearing accounts, such as holds that nobody has captured or released.
@@ -97,4 +100,8 @@ HAVING count(*) <> 2 OR count(*) FILTER (
     WHERE e.effective_at = m.effective_at
     AND (e.account = m.customer_account AND e.amount = m.amount
         OR e.account = m.internal_account AND e.amount = -m.amount)
-) <> 2;
+) <> 2
+UNION ALL
+SELECT 'reversal is not the opposite of its movement', r.id
+FROM movements r JOIN movements m ON m.id = r.reverses
+WHERE r.customer_account <> m.customer_account OR r.internal_account <> m.internal_account OR r.amount <> -m.amount;
