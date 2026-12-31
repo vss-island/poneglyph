@@ -149,10 +149,7 @@ pub(super) fn plan_insert(
         count = source.columns.len();
         query.output = defaults;
         for (position, (from, index)) in source.columns.iter().zip(&targets).enumerate() {
-            let value = Typed {
-                expr: Expr::Column(position),
-                ty: Some(from.ty),
-            };
+            let value = Typed::new(Expr::Column(position), from.ty);
             check_chosen(*index)?;
             let value = convert_new_value(&mut binder, value, &table.columns[*index])?;
             if !is_ignored(*index) {
@@ -544,6 +541,7 @@ impl Change {
             set: None,
             returning: None,
             looks_up: false,
+            is_merge: false,
         }
     }
 }
@@ -631,10 +629,11 @@ fn plan_change(
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
         looks_up: false,
+        is_merge: false,
     })
 }
 
-fn is_default(e: &Ast) -> bool {
+pub(super) fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 

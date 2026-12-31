@@ -244,6 +244,10 @@ In a `char(n)`, spaces at the end count for nothing: `'US '` and `'US'` are equa
 result of a query has them, up to the length of the column. A `char` without a number has one character. Such a column takes up as
 much room as a `text`, so a `text` with a `CHECK` is as good for codes such as `EUR`.
 
+A `char(n)` that is compared with a `text` becomes one without the spaces at its end, and those of the `text` count. With a
+`varchar(n)`, they count on neither side, as in Postgres. A column that was made as `varchar` without a number is a `text`, and so is
+a `varchar` that a subquery returns, a prepared statement takes or an array has.
+
 ## Enums
 
 An enum is a type of your own with a fixed list of labels:

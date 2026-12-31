@@ -180,11 +180,11 @@ pub(super) fn plan_body(
                 None => output_alias(e, &items, &binder).unwrap_or(e),
             };
             let before = binder.subqueries.len();
-            let (expr, ty) = binder.bind_output(e)?;
+            let key = binder.bind_key(e)?;
             if binder.subqueries.len() > before {
                 with_subqueries.push((e.clone(), keys.len()));
             }
-            keys.push(Typed { expr, ty: Some(ty) });
+            keys.push(key);
         }
         binder.grouping = Some(Grouping {
             keys,
@@ -250,7 +250,7 @@ pub(super) fn plan_body(
                 && std::mem::take(&mut stays[index])
             {
                 let expr = std::mem::replace(&mut output[index], Expr::Column(0));
-                output[index] = binder.convert(Typed { expr, ty: None }, Type::Text, false)?;
+                output[index] = binder.convert(Typed::maybe(expr, None), Type::Text, false)?;
             }
         }
         *result = stays;

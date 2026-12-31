@@ -302,7 +302,7 @@ impl Binder<'_> {
         let (args, ty) = match aggregate {
             Some(aggregate) => {
                 let (aggregate, arg_ty) = self.aggregate_of(aggregate, in_call)?;
-                let args = aggregate.arg.map(|expr| Typed { expr, ty: arg_ty });
+                let args = aggregate.arg.map(|expr| Typed::maybe(expr, arg_ty));
                 (args.into_iter().collect(), aggregate.ty)
             }
             None if in_call.filter.is_some() => {

@@ -133,7 +133,7 @@ impl Select {
                         call
                     } else {
                         let (expr, ty) = (Expr::Column(*index), None);
-                        calls.len() + sets.len() + needed.place(Typed { expr, ty })
+                        calls.len() + sets.len() + needed.place(Typed::maybe(expr, ty))
                     };
                 }
             });

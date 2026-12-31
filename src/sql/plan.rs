@@ -33,6 +33,7 @@ pub(crate) use grant::{GrantOn, GrantPlan, RightsChange, check_kind};
 use grant::{plan_default_rights, plan_grant, plan_revoke};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
+use merge::plan_merge;
 pub(crate) use operation::{Operation, OperationKind};
 pub(super) use parse::parse_expression;
 pub(crate) use parse::{backup, parse};
@@ -97,6 +98,7 @@ mod from;
 mod grant;
 mod index;
 mod like;
+mod merge;
 mod operation;
 mod parse;
 mod prepare;
@@ -592,6 +594,8 @@ pub(crate) struct Change {
     pub returning: Option<Returning>,
     /// Whether something needs to know the tables, see [`Expr::Catalog`].
     pub looks_up: bool,
+    /// Whether it is part of a `MERGE`. Then it fails if several rows of the other tables fit to one of its own.
+    pub is_merge: bool,
 }
 
 impl Change {
@@ -669,7 +673,16 @@ pub(crate) fn plan(
     }
     match sql {
         Sql::Query(query) => match &*query.body {
-            _ if has_changes(query) => plan_with_changes(query, catalog, params),
+            SetExpr::Merge(Sql::Merge(merge)) => {
+                let mut blank = blank_query("SELECT 1");
+                blank.with.clone_from(&query.with);
+                blank.body.clone_from(&query.body);
+                match blank == **query && !has_changes(query) {
+                    true => plan_merge(merge, query.with.as_ref(), catalog, params),
+                    false => Err(unsupported_clause(query)),
+                }
+            }
+            _ if has_changes(query) => plan_with_changes(query, catalog, params, false),
             SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
                 plan_changing(query, &Tables::new(catalog), params).map(Plan::showing_names)
             }
@@ -682,6 +695,7 @@ pub(crate) fn plan(
             }
             _ => plan_for_update(query, catalog, params),
         },
+        Sql::Merge(merge) => plan_merge(merge, None, catalog, params),
         Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {
             plan_write(sql, None, &Tables::new(catalog), params).map(Plan::showing_names)
         }

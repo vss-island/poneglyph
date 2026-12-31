@@ -20,6 +20,8 @@ pub(crate) struct WithChanges {
     pub parts: Vec<(Arc<Named>, Plan)>,
     /// The statement after the `WITH`.
     pub last: Plan,
+    /// Whether all of this stands for a `MERGE`.
+    pub is_merge: bool,
 }
 
 /// Whether a statement is for [`plan_with_changes`].
@@ -32,6 +34,7 @@ pub(super) fn plan_with_changes(
     query: &ast::Query,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
+    is_merge: bool,
 ) -> Result<Plan, SqlError> {
     let mut rest = query.clone();
     let Some(with) = rest.with.take() else {
@@ -77,7 +80,7 @@ pub(super) fn plan_with_changes(
             parts.push((named, plan));
         }
     }
-    let last = if changes_rows(&rest) {
+    let mut last = if changes_rows(&rest) {
         plan_changing(&rest, &tables, params)?.showing_names()
     } else if rest.locks.is_empty() {
         let mut select = plan_query(&rest, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
@@ -87,7 +90,16 @@ pub(super) fn plan_with_changes(
         let what = "FOR UPDATE after a WITH that changes rows";
         return Err(SqlError::unsupported(what));
     };
-    Ok(Plan::WithChanges(Arc::new(WithChanges { parts, last })))
+    if is_merge {
+        for plan in parts.iter_mut().map(|(_, plan)| plan).chain([&mut last]) {
+            plan.be_part_of_merge();
+        }
+    }
+    Ok(Plan::WithChanges(Arc::new(WithChanges {
+        parts,
+        last,
+        is_merge,
+    })))
 }
 
 /// Resolves an INSERT, UPDATE or DELETE that the parser has taken for a query.
@@ -137,6 +149,15 @@ fn columns_of(named: &Named) -> Vec<super::OutputColumn> {
 }
 
 impl Plan {
+    fn be_part_of_merge(&mut self) {
+        if let Self::Change(change) = self {
+            let change = Arc::make_mut(change);
+            change.is_merge = true;
+            // So that it finds a row as often as there are others for it.
+            change.rows.distinct_on = 0;
+        }
+    }
+
     /// The same with the rows of the parts before it.
     pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)]) -> Self {
         let fill = |select: &mut Select| {

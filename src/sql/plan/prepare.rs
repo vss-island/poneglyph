@@ -25,7 +25,7 @@ pub(crate) fn parameter_types(
 pub(crate) fn check_preparable(statement: &Sql) -> Result<(), SqlError> {
     let is_known = matches!(
         statement,
-        Sql::Query(_) | Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_)
+        Sql::Query(_) | Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) | Sql::Merge(_)
     );
     if is_known {
         return Ok(());

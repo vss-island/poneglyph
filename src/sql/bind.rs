@@ -12,7 +12,7 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
 };
 
-use super::catalog::{Limit, Relation, Table};
+use super::catalog::{Column, Limit, Relation, Table};
 use super::enums::Types;
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function, JsonForm};
@@ -43,11 +43,22 @@ pub(crate) use window::{
 pub(crate) struct Typed {
     pub expr: Expr,
     pub ty: Option<Type>,
+    /// Whether it is known to be a `varchar`. The type of one is [`Type::Text`], and only a comparison with a `char(n)`
+    /// treats them differently.
+    is_varchar: bool,
 }
 
 impl Typed {
     pub(super) fn new(expr: Expr, ty: Type) -> Self {
-        Self { expr, ty: Some(ty) }
+        Self::maybe(expr, Some(ty))
+    }
+
+    pub(super) fn maybe(expr: Expr, ty: Option<Type>) -> Self {
+        Self {
+            expr,
+            ty,
+            is_varchar: false,
+        }
     }
 
     /// For what works with any text.
@@ -438,6 +449,17 @@ impl<'a> Binder<'a> {
         Ok((self.convert(bound, ty, false)?, ty))
     }
 
+    /// Binds an expression of `GROUP BY`.
+    pub fn bind_key(&mut self, ast: &ast::Expr) -> Result<Typed, SqlError> {
+        let bound = self.bind(ast)?;
+        let (ty, is_varchar) = (bound.ty.unwrap_or(Type::Text), bound.is_varchar);
+        Ok(Typed {
+            expr: self.convert(bound, ty, false)?,
+            ty: Some(ty),
+            is_varchar,
+        })
+    }
+
     pub fn bind_condition(&mut self, ast: &ast::Expr, clause: &str) -> Result<Expr, SqlError> {
         let bound = self.bind(ast)?;
         if let Some(ty) = bound.ty
@@ -551,6 +573,7 @@ impl<'a> Binder<'a> {
 
     /// Does [`Self::unify`] for a value, which is the first one, and a list where `IN` looks for it.
     fn unify_with_list(&mut self, all: Vec<Typed>) -> Result<Vec<Expr>, SqlError> {
+        let all = without_spaces(all);
         let own = all[0].clone();
         let (mut all, ty) = self.unify(all, "IN")?;
         check_comparable("=", ty)?;
@@ -593,7 +616,7 @@ impl<'a> Binder<'a> {
         if let Some(ty) = a.ty.or(b.ty) {
             check_comparable(op, ty)?;
         }
-        let (list, _) = self.unify(vec![a, b], op)?;
+        let (list, _) = self.unify(without_spaces(vec![a, b]), op)?;
         let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
         Ok((Box::new(a), Box::new(b)))
     }
@@ -604,7 +627,7 @@ impl<'a> Binder<'a> {
             if let Some((_, index)) = keys.find(|(key, _)| key == ast) {
                 let ty = grouping.keys[*index].ty;
                 let expr = Expr::Column(*index);
-                return Ok(Typed { expr, ty });
+                return Ok(Typed::maybe(expr, ty));
             }
         }
         if let Some(grouping) = self.grouping.take() {
@@ -618,10 +641,16 @@ impl<'a> Binder<'a> {
             let found = as_row
                 .ok()
                 .and_then(|e| grouping.keys.iter().position(|key| key.is_identical(&e)));
-            let ty = found.and_then(|index| grouping.keys[index].ty);
+            let found = found.map(|index| (Expr::Column(index), &grouping.keys[index]));
+            let found = found.filter(|(_, key)| key.ty.is_some());
+            let found = found.map(|(expr, key)| Typed {
+                expr,
+                ty: key.ty,
+                is_varchar: key.is_varchar,
+            });
             self.grouping = Some(grouping);
-            if let (Some(index), Some(ty)) = (found, ty) {
-                return Ok(Typed::new(Expr::Column(index), ty));
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
         self.bind_row(ast)
@@ -780,7 +809,7 @@ impl<'a> Binder<'a> {
                     let both = Expr::And(low.into(), high.into());
                     return Ok(Typed::new(negate(both, *negated), Type::Bool));
                 }
-                let (list, ty) = self.unify(list, "BETWEEN")?;
+                let (list, ty) = self.unify(without_spaces(list), "BETWEEN")?;
                 check_comparable(">=", ty)?;
                 let [value, low, high] = <[Expr; 3]>::try_from(list)
                     .expect("three went in")
@@ -857,7 +886,15 @@ impl<'a> Binder<'a> {
                 if limit != Limit::None {
                     e = Expr::Call(Function::Fit(limit), vec![e]);
                 }
-                Ok(Typed::new(e, ty))
+                let is_varchar = matches!(
+                    data_type,
+                    DataType::Varchar(_) | DataType::CharacterVarying(_)
+                );
+                Ok(Typed {
+                    expr: e,
+                    ty: Some(ty),
+                    is_varchar,
+                })
             }
             ast::Expr::Extract { field, expr, .. } => {
                 let field = field.to_string();
@@ -1082,7 +1119,7 @@ impl<'a> Binder<'a> {
                         return Ok(Typed::new(Expr::Case(branches, otherwise), ty));
                     }
                 }
-                let (mut tests, compared) = self.unify(tests, "CASE/WHEN")?;
+                let (mut tests, compared) = self.unify(without_spaces(tests), "CASE/WHEN")?;
                 check_comparable("=", compared)?;
                 let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
                 let branches = tests.into_iter().zip(results).collect();
@@ -1358,13 +1395,17 @@ impl<'a> Binder<'a> {
         // Every query on the way hands it on to the one within.
         for around in &mut self.around[index..] {
             let known = around.args.iter().position(|arg| arg.is_identical(&bound));
-            let ty = bound.ty;
+            let (ty, is_varchar) = (bound.ty, bound.is_varchar);
             let arg = known.unwrap_or_else(|| {
                 around.args.push(bound);
                 around.args.len() - 1
             });
             let expr = Expr::Outer(arg);
-            bound = Typed { expr, ty };
+            bound = Typed {
+                expr,
+                ty,
+                is_varchar,
+            };
         }
         Ok(bound)
     }
@@ -1425,14 +1466,18 @@ impl<'a> Binder<'a> {
                 })
             {
                 // All rows of a group have the same row of this table, so it has one value there.
-                let ty = of.columns[index].ty;
-                return Ok(grouping.add(Aggregate {
+                let of = &of.columns[index];
+                let value = grouping.add(Aggregate {
                     kind: AggregateKind::Min,
                     arg: Some(column),
                     distinct: false,
                     listing: None,
-                    ty,
-                }));
+                    ty: of.ty,
+                });
+                return Ok(Typed {
+                    is_varchar: is_varchar(of),
+                    ..value
+                });
             }
             let of = match &table.table {
                 // Without a name of its own.
@@ -1446,8 +1491,12 @@ impl<'a> Binder<'a> {
             );
             return Err(SqlError::new(code::GROUPING, message));
         }
-        let ty = table.table.columns()[index].ty;
-        Ok(Typed::new(Expr::Column(table.first + index), ty))
+        let column = &table.table.columns()[index];
+        Ok(Typed {
+            expr: Expr::Column(table.first + index),
+            ty: Some(column.ty),
+            is_varchar: is_varchar(column),
+        })
     }
 
     fn bind_literal(&mut self, value: &ast::Value) -> Result<Typed, SqlError> {
@@ -1459,15 +1508,11 @@ impl<'a> Binder<'a> {
                 Typed::new(Expr::Const(value), ty)
             }
             ast::Value::SingleQuotedString(text) | ast::Value::EscapedStringLiteral(text) => {
-                Typed {
-                    expr: Expr::Const(Value::parse(text, Type::Text)?),
-                    ty: None,
-                }
+                Typed::maybe(Expr::Const(Value::parse(text, Type::Text)?), None)
             }
-            ast::Value::DollarQuotedString(s) => Typed {
-                expr: Expr::Const(Value::parse(&s.value, Type::Text)?),
-                ty: None,
-            },
+            ast::Value::DollarQuotedString(s) => {
+                Typed::maybe(Expr::Const(Value::parse(&s.value, Type::Text)?), None)
+            }
             ast::Value::Placeholder(name) => {
                 let number = name.strip_prefix('$').and_then(|n| n.parse::<u16>().ok());
                 let index = match number {
@@ -1480,10 +1525,7 @@ impl<'a> Binder<'a> {
                 if self.params.len() <= index {
                     self.params.resize(index + 1, None);
                 }
-                Typed {
-                    expr: Expr::Param(index),
-                    ty: self.params[index],
-                }
+                Typed::maybe(Expr::Param(index), self.params[index])
             }
             _ => return Err(SqlError::unsupported(format!("the literal {value}"))),
         })
@@ -2632,7 +2674,7 @@ impl<'a> Binder<'a> {
             let what = format!("{name} with several arguments outside of FROM");
             return Err(SqlError::unsupported(what));
         };
-        let args = args.into_iter().map(|expr| Typed { expr, ty: None });
+        let args = args.into_iter().map(|expr| Typed::maybe(expr, None));
         let call = SetCall {
             function,
             args: args.collect(),
@@ -3261,10 +3303,7 @@ fn find_table<'s>(
 }
 
 fn null() -> Typed {
-    Typed {
-        expr: Expr::Const(Value::Null),
-        ty: None,
-    }
+    Typed::maybe(Expr::Const(Value::Null), None)
 }
 
 /// Refuses the argument of a function with two columns, such as names and values, if it isn't the same each time. These
@@ -3482,6 +3521,28 @@ fn needs_pairs(list: &mut [Typed]) -> bool {
         value.expr.visit(&mut |e| is_random |= e.is_random());
     }
     is_mixed && !is_random
+}
+
+/// Whether a column was made as `varchar(n)`.
+fn is_varchar(column: &Column) -> bool {
+    matches!(column.limit, Limit::Length(_)) && column.ty == Type::Text
+}
+
+/// Removes the spaces at the end of each `varchar` that is compared with a `char(n)`, because they count for nothing
+/// there. With a `text` among them, those of the first one still count.
+fn without_spaces(mut list: Vec<Typed>) -> Vec<Typed> {
+    let is_char = |e: &Typed| matches!(e.ty, Some(Type::Char(_)));
+    if !list.iter().any(is_char) || !list.iter().any(|e| e.is_varchar) {
+        return list;
+    }
+    let is_text = |e: &Typed| e.ty == Some(Type::Text) && !e.is_varchar;
+    let first = usize::from(list.iter().any(is_text));
+    for e in list.iter_mut().skip(first).filter(|e| e.is_varchar) {
+        let ty = Type::Char(0);
+        let expr = std::mem::replace(&mut e.expr, Expr::Const(Value::Null));
+        *e = Typed::new(cast(expr, Type::Text, ty), ty);
+    }
+    list
 }
 
 /// Whether both are numbers in the system tables, or one is and the other an integer.
