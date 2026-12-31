@@ -195,10 +195,11 @@ async fn a_statement_that_runs_again_takes_each_lock_once() {
     let (a, b) = tokio::join!(server.connect(), server.connect());
     run(
         &a,
-        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0)",
+        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0); CREATE SEQUENCE tries",
     )
     .await;
-    let calls = "pg_advisory_lock(1), pg_advisory_unlock(5)";
+    let calls = "pg_advisory_lock(1), pg_advisory_unlock(5), nextval('tries')";
+    let mut tries = 0;
     for statement in [
         format!("UPDATE t SET n = n + 1 WHERE id = 1 RETURNING {calls}"),
         format!(
@@ -225,6 +226,10 @@ async fn a_statement_that_runs_again_takes_each_lock_once() {
         let (result, ()) = tokio::join!(simple(&b, statement), other);
         let (rows, _) = result.unwrap();
         assert_eq!(rows[0][1], "t", "{statement}");
+        let (rows, _) = simple(&a, "SELECT nextval('tries')").await.unwrap();
+        let now: i64 = rows[0][0].parse().unwrap();
+        assert!(now - tries > 2, "it ran only once: {statement}");
+        tries = now;
         let (rows, _) = simple(&b, "SELECT n FROM t").await.unwrap();
         assert_eq!(rows[0][0], "11", "{statement}");
         for number in [1, 5] {
@@ -233,6 +238,43 @@ async fn a_statement_that_runs_again_takes_each_lock_once() {
             assert!(is_free(&a, number).await, "{number}: {statement}");
         }
     }
+}
+
+/// The values of an `INSERT` are only computed once, also if it has to look again. So their locks stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn locks_of_values_stay_while_an_insert_tries_again() {
+    let server = Server::start(2);
+    let (a, b, c) = tokio::join!(server.connect(), server.connect(), server.connect());
+    run(
+        &a,
+        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0)",
+    )
+    .await;
+    run(&a, "SELECT pg_advisory_lock(1)").await;
+    let insert = "INSERT INTO t VALUES (1, CASE WHEN pg_try_advisory_xact_lock(7) AND pg_try_advisory_lock(8) THEN 5 END) \
+                  ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n \
+                  RETURNING pg_advisory_unlock(8), pg_advisory_lock(1)";
+    let next = async {
+        sleep(A_MOMENT * 2).await;
+        run(&c, "SELECT pg_advisory_lock(1)").await;
+        // So the first try is over, and has given it back.
+        sleep(A_MOMENT).await;
+        assert!(!is_free(&a, 7).await);
+        run(&c, "SELECT pg_advisory_unlock(1)").await;
+    };
+    let other = async {
+        sleep(A_MOMENT).await;
+        run(&a, "UPDATE t SET n = 10 WHERE id = 1").await;
+        sleep(A_MOMENT * 2).await;
+        run(&a, "SELECT pg_advisory_unlock(1)").await;
+    };
+    let (result, ..) = tokio::join!(simple(&b, insert), next, other);
+    // Each try gives back what the values have taken, which counts only once.
+    assert_eq!(result.unwrap().0[0][0], "t");
+    assert!(is_free(&a, 8).await);
+    assert!(is_free(&a, 7).await && !is_free(&a, 1).await);
+    let (rows, _) = simple(&a, "SELECT n FROM t").await.unwrap();
+    assert_eq!(rows[0][0], "15");
 }
 
 /// Each of them has a thread, and all look at the same list.

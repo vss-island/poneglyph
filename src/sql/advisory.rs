@@ -243,30 +243,50 @@ impl Advisory {
 pub(crate) struct Own {
     /// Until it gives them back or ends, and how often it has taken each before this statement.
     of_session: HashMap<Lock, usize>,
-    /// Those of the session that this statement has taken. If it runs again, it gives them back first.
-    new: Vec<Lock>,
-    /// What this statement has given back. Somebody else can have it since.
-    given: Vec<Lock>,
+    /// How many locks of the session it has taken or given back. So each time has a number.
+    changes: u64,
+    /// Those of the session that this statement has taken, in this order. If it runs again, it gives them back first.
+    new: Vec<Taken>,
+    /// What this statement has given back in this order, and the number of that. Somebody else can have it since.
+    given: Vec<(u64, Taken)>,
     /// The same of its earlier tries. To give these back again changes nothing.
-    given_before: Vec<Lock>,
+    given_before: Vec<Taken>,
     /// In the order in which they were taken, and each only once, because nothing but the end of the transaction or a
     /// savepoint gives them back.
     of_transaction: Vec<Lock>,
     /// The same ones.
     is_of_transaction: HashSet<Lock>,
+    /// How many of these stay until the statement ends, also if its transaction ends before that. See
+    /// [`Locks::keep_for_statement`].
+    of_statement: usize,
+}
+
+/// A lock of the session.
+#[derive(Clone, Copy, Debug)]
+struct Taken {
+    lock: Lock,
+    /// The number of [`Own::changes`], or 0 if it was before this statement.
+    at: u64,
 }
 
 impl Own {
+    fn next_change(&mut self) -> u64 {
+        self.changes += 1;
+        self.changes
+    }
+
     /// Returns whether it had the lock, and whether that has to be given back now.
     fn remove(&mut self, lock: Lock) -> (bool, bool) {
-        let is_it = |own: &Lock| *own == lock;
+        let is_it = |own: &Taken| own.lock == lock;
+        let at = self.next_change();
         if let Some(index) = self.given_before.iter().position(is_it) {
-            self.given_before.swap_remove(index);
-            self.given.push(lock);
+            let taken = self.given_before.swap_remove(index);
+            self.given.push((at, taken));
             return (true, false);
         }
         if let Some(index) = self.new.iter().rposition(is_it) {
-            self.new.remove(index);
+            let taken = self.new.remove(index);
+            self.given.push((at, taken));
             return (true, true);
         }
         let Some(times) = self.of_session.get_mut(&lock) else {
@@ -276,7 +296,7 @@ impl Own {
         if *times == 0 {
             self.of_session.remove(&lock);
         }
-        self.given.push(lock);
+        self.given.push((at, Taken { lock, at: 0 }));
         (true, true)
     }
 }
@@ -333,7 +353,8 @@ impl LockFunction {
 /// What a statement and its transaction have taken so far.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mark {
-    new: usize,
+    /// The number of [`Own::changes`].
+    changes: u64,
     pub of_transaction: usize,
 }
 
@@ -399,7 +420,8 @@ impl Locks {
             own.of_transaction.push(wanted);
             own.is_of_transaction.insert(wanted);
         } else {
-            own.new.push(wanted);
+            let at = own.next_change();
+            own.new.push(Taken { lock: wanted, at });
         }
         Ok(true)
     }
@@ -408,30 +430,58 @@ impl Locks {
     pub fn begin_statement(&self) {
         let mut own = lock(&self.own);
         let own = &mut *own;
-        for lock in own.new.drain(..) {
+        for Taken { lock, .. } in own.new.drain(..) {
             *own.of_session.entry(lock).or_default() += 1;
         }
         own.given.clear();
         own.given_before.clear();
+        own.of_statement = 0;
+    }
+
+    /// The statement has ended. `alone` says that there is no transaction now.
+    pub fn end_statement(&self, alone: bool) {
+        lock(&self.own).of_statement = 0;
+        if alone {
+            self.keep_of_transaction(0);
+        }
+    }
+
+    /// The statement keeps the locks that it has now also if its transaction fails and it tries again with another one,
+    /// because it doesn't call the functions again that have taken them.
+    pub fn keep_for_statement(&self) {
+        let mut own = lock(&self.own);
+        own.of_statement = own.of_transaction.len();
+    }
+
+    /// Gives back the locks of the transaction, except for those that the statement still needs.
+    fn end_transaction(&self) {
+        let count = lock(&self.own).of_statement;
+        self.keep_of_transaction(count);
     }
 
     pub fn mark(&self) -> Mark {
         let own = lock(&self.own);
         Mark {
-            new: own.new.len(),
+            changes: own.changes,
             of_transaction: own.of_transaction.len(),
         }
     }
 
-    /// The statement runs again. So this gives back what it has taken since then, and remembers what it has given back.
+    /// The statement runs again from there. So this gives back what it has taken since then, and remembers what it has
+    /// given back since then, if it had that before.
     pub fn go_back(&self, to: Mark) {
         self.keep_of_transaction(to.of_transaction);
         let mut own = lock(&self.own);
         let own = &mut *own;
-        for lock in own.new.drain(to.new.min(own.new.len())..) {
-            self.db.advisory.release(self.owner, lock);
+        let was_there = |taken: &Taken| taken.at <= to.changes;
+        let first = own.new.partition_point(was_there);
+        for taken in own.new.drain(first..) {
+            self.db.advisory.release(self.owner, taken.lock);
         }
-        own.given_before.append(&mut own.given);
+        let first = own.given.partition_point(|(at, _)| *at <= to.changes);
+        let given = own.given.drain(first..).map(|(_, taken)| taken);
+        own.given_before.extend(given);
+        own.given_before.retain(was_there);
     }
 
     /// Gives back the locks of the transaction, except for the first ones.
@@ -453,7 +503,7 @@ impl Locks {
         let own = &mut *own;
         let old = own.of_session.drain();
         let old = old.flat_map(|(lock, times)| std::iter::repeat_n(lock, times));
-        for lock in old.chain(own.new.drain(..)) {
+        for lock in old.chain(own.new.drain(..).map(|taken| taken.lock)) {
             self.db.advisory.release(self.owner, lock);
         }
     }
@@ -474,7 +524,7 @@ pub(crate) struct OfTransaction(pub Arc<Numbers>);
 
 impl Drop for OfTransaction {
     fn drop(&mut self) {
-        self.0.locks.keep_of_transaction(0);
+        self.0.locks.end_transaction();
     }
 }
 

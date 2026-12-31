@@ -232,10 +232,13 @@ impl Binder<'_> {
         ];
         parts.extend(sums.map(|e| sum(where_both(e))));
         // Each number has its own, because an infinite `y` doesn't matter to `regr_avgx`.
-        parts.extend(special.map(|e| {
-            let e = where_both(e);
-            part(AggregateKind::Sum, e, Type::Double, Type::Double)
-        }));
+        // The smallest and the largest one say which there are. A window can move on with these, but not with a sum.
+        for e in special.map(where_both) {
+            parts.extend(
+                [AggregateKind::Min, AggregateKind::Max]
+                    .map(|kind| part(kind, e.clone(), Type::Double, Type::Double)),
+            );
+        }
         Ok((parts, Making::Call(Pure::OfSums(statistic), Type::Double)))
     }
 

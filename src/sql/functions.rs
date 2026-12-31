@@ -602,7 +602,8 @@ impl Pure {
             ) => {
                 let whole = |n: i64| i32::try_from(n).map_err(|_| interval::out_of_range());
                 let seconds = (seconds.0 * 1e6).round_ties_even();
-                if seconds.is_nan() || seconds.abs() >= 9.2e18 {
+                // The first number that is too large is a power of two, so this comparison is exact.
+                if !(seconds >= i64::MIN as f64 && seconds < -(i64::MIN as f64)) {
                     return Err(interval::out_of_range());
                 }
                 let micros = (hours * 60 + minutes) * 60_000_000;

@@ -2064,6 +2064,11 @@ impl<'a> Binder<'a> {
             };
             let (start, mut end) = (self.bind(start)?, self.bind(end)?);
             if end.ty == Some(Type::Interval) {
+                // It is in both ends.
+                if start.expr.has(Expr::is_random) {
+                    let what = "OVERLAPS with a random number and an interval";
+                    return Err(SqlError::unsupported(what));
+                }
                 end = self.arith(ArithOp::Add, "+", start.clone(), end)?;
             }
             ends.extend([start, end]);

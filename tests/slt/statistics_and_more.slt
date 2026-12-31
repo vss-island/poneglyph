@@ -648,3 +648,22 @@ query TT
 SELECT any_value('{"a": 1}'::jsonb), any_value('[1]'::json)
 ----
 "{\"a\": 1}" [1]
+
+# A window that moves on past infinite numbers
+query RRR
+SELECT regr_avgx(x, x) OVER w, regr_avgy(x, x) OVER w, regr_sxx(x, x) OVER w FROM (VALUES (1, 1::float8), (2, 'Infinity'), (3, '-Infinity'), (4, 2), (5, 4), (6, 'NaN'), (7, 1), (8, 3)) AS v (id, x) WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+1 1 0
+Infinity Infinity NaN
+NaN NaN NaN
+-Infinity -Infinity NaN
+3 3 2
+NaN NaN NaN
+NaN NaN NaN
+2 2 2
+
+# Almost as long as an interval can be
+query T
+SELECT make_interval(secs => 9223372036854)
+----
+2562047788:00:53.999616

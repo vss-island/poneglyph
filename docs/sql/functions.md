@@ -61,7 +61,7 @@
 | `date_trunc('month', x)`, `date_trunc('day', x, 'Asia/Tokyo')` | The start of the month, or of another unit. Also in a time zone |
 | `make_date(2026, 12, 30)`, `to_timestamp(seconds)` | A date from its parts, and a time from the seconds since 1970 |
 | `make_time(8, 30, 0)`, `make_timestamp(2026, 12, 30, 8, 30, 0)`, `make_timestamptz(…, 'Asia/Tokyo')`, `make_interval(days => 3)` | Other times from their parts |
-| `(start, end) OVERLAPS (start, length)` | Whether two times have a part in common |
+| `(start, end) OVERLAPS (start, length)` | Whether two times have a part in common. With a length, the start can't be random |
 | `localtimestamp`, `localtime` | The same without a time zone, and the time of that day |
 | `x AT TIME ZONE 'Asia/Tokyo'` | What the clocks there show at a `timestamptz`, or the moment when they show a `timestamp` |
 | `uuidv7()`, `gen_random_uuid()` | A new id, sorted by time or random |

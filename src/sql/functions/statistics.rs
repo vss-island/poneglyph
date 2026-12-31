@@ -142,9 +142,15 @@ impl Statistic {
                 Value::Numeric(yy),
                 Value::Numeric(xx),
                 Value::Numeric(xy),
-                Value::Double(special_y),
-                Value::Double(special_x),
-            ] => self.of_pairs(*count, [y, x], [yy, xx, xy], [special_y.0, special_x.0]),
+                Value::Double(min_y),
+                Value::Double(max_y),
+                Value::Double(min_x),
+                Value::Double(max_x),
+            ] => {
+                // Each is 0 without a special one, and both kinds of infinity together are not a number.
+                let special = [min_y.0 + max_y.0, min_x.0 + max_x.0];
+                self.of_pairs(*count, [y, x], [yy, xx, xy], special)
+            }
             _ => unreachable!("{self:?} of {sums:?}"),
         }
     }

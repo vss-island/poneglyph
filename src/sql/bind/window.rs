@@ -80,6 +80,13 @@ pub(crate) enum Bound<E> {
 }
 
 impl<E> Bound<E> {
+    fn value(&self) -> Option<&E> {
+        match self {
+            Self::Preceding(e) | Self::Following(e) => Some(e),
+            Self::First | Self::Current | Self::Last => None,
+        }
+    }
+
     fn map<T>(self, f: &mut impl FnMut(E) -> T) -> Bound<T> {
         match self {
             Self::First => Bound::First,
@@ -161,6 +168,8 @@ fn check_fixed(window: &Window<Typed>, name: &str) -> Result<(), SqlError> {
         .partition
         .iter()
         .chain(order)
+        .chain(window.frame.start.value())
+        .chain(window.frame.end.value())
         .any(|e| e.expr.has(Expr::is_random))
     {
         let what = format!("{name} with a random number in OVER");

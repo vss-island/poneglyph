@@ -1142,9 +1142,7 @@ impl Session {
             });
             interrupt::with(interrupt, statement).await
         };
-        if self.transaction.is_none() {
-            self.numbers.locks.keep_of_transaction(0);
-        }
+        self.numbers.locks.end_statement(self.transaction.is_none());
         result
     }
 
@@ -1749,7 +1747,7 @@ impl Session {
     fn now(&self) -> Value {
         match &self.transaction {
             Some(open) => open.started_at.clone(),
-            None => Open::new(true, &self.numbers).started_at,
+            None => Value::from_time(now()),
         }
     }
 
@@ -2259,11 +2257,17 @@ impl Session {
                 self.check_readable(&insert.table)?;
                 let now = self.now();
                 let made = self.new_rows(insert, params, &now, given)?;
+                if alone {
+                    self.numbers.locks.keep_for_statement();
+                }
                 return self.insert_or_look(insert, params, &now, made).await;
             }
         };
         let now = self.now();
         let (rows, answers, memory) = self.new_rows(insert, params, &now, given)?;
+        if skips {
+            self.numbers.locks.keep_for_statement();
+        }
         // Before anything is written, because an error has to mean that nothing was. It isn't known yet which rows
         // ON CONFLICT will skip. If there is an error, it may be about one of them, so then this looks first.
         let mut output = match &insert.returning {
