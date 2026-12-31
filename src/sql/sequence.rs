@@ -107,10 +107,10 @@ impl Options {
 
 /// The last number that somebody took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct State {
-    last: i64,
+pub(crate) struct State {
+    pub last: i64,
     /// False if `last` is still to come, as after `setval(…, false)`.
-    is_called: bool,
+    pub is_called: bool,
 }
 
 /// Numbers that somebody has taken.
@@ -420,6 +420,8 @@ impl Database {
 pub(crate) struct Numbers {
     /// Who has connected. The role stays the same if somebody gives it another name.
     user: Mutex<(Arc<str>, Option<Role>)>,
+    /// The name of the one that `SET SESSION AUTHORIZATION` has chosen.
+    session_user: Mutex<Option<Arc<str>>>,
     /// Whom the statement runs for.
     actor: Mutex<Arc<Actor>>,
     db: Arc<Database>,
@@ -523,6 +525,7 @@ impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             user: Mutex::new((USER.into(), Some(Role::FIRST))),
+            session_user: Mutex::default(),
             actor: Mutex::new(Actor::first().into()),
             db,
             session: Mutex::default(),
@@ -703,10 +706,15 @@ impl Numbers {
 
     /// The same, but `SET SESSION AUTHORIZATION` counts.
     pub fn session_user(&self) -> Arc<str> {
-        let shown = lock(&self.settings);
-        match shown.settings.get_set(SESSION_USER) {
-            Some(name) => name.into(),
-            None => self.user(),
+        let chosen = lock(&self.session_user).clone();
+        chosen.unwrap_or_else(|| self.user())
+    }
+
+    /// Whom `SET SESSION AUTHORIZATION` has chosen.
+    pub fn set_session_user(&self, name: Option<&str>) {
+        let mut known = lock(&self.session_user);
+        if known.as_deref() != name {
+            *known = name.map(Into::into);
         }
     }
 
@@ -809,9 +817,8 @@ impl Numbers {
                     CatalogFunction::Cancel => Reason::Canceled,
                     _ => Reason::Terminated,
                 };
-                if let Some(user) = self.db.clients.user_of(*number) {
+                if let Some(role) = self.db.clients.user_of(*number) {
                     let (actor, users) = (self.actor(), &catalog.users);
-                    let role = users.role(&user).unwrap_or(Role::NOBODY);
                     let may = actor.is_superuser()
                         || actor.roles.contains(&role) && !users.is_superuser(role);
                     if !may {
@@ -883,23 +890,7 @@ impl Numbers {
                 last: *value,
                 is_called,
             };
-            sequence.check_inside(*value)?;
-            if !sequence.is_new {
-                self.db.set_number(&sequence, state)?;
-            }
-            let mut session = lock(&self.session);
-            if let Some((_, last)) = session.last.as_mut().filter(|(last, _)| *last == number)
-                && is_called
-            {
-                *last = *value;
-            }
-            if sequence.is_new {
-                let new = session.new.entry(number).or_default();
-                new.state = Some(state);
-                new.last = is_called.then_some(*value).or(new.last);
-            } else if is_called {
-                session.last_of.insert(number, *value);
-            }
+            self.set_number(&sequence, state)?;
             return Ok(Value::Int(*value));
         }
         let next = match sequence.is_new {
@@ -918,6 +909,29 @@ impl Numbers {
         };
         lock(&self.session).last = Some((number, next));
         Ok(Value::Int(next))
+    }
+
+    /// Runs `setval`, but for whoever may alter the sequence.
+    pub fn set_number(&self, sequence: &Arc<Sequence>, state: State) -> Result<(), SqlError> {
+        let (number, State { last, is_called }) = (sequence.number, state);
+        sequence.check_inside(last)?;
+        if !sequence.is_new {
+            self.db.set_number(sequence, state)?;
+        }
+        let mut session = lock(&self.session);
+        if let Some((_, known)) = session.last.as_mut().filter(|(of, _)| *of == number)
+            && is_called
+        {
+            *known = last;
+        }
+        if sequence.is_new {
+            let new = session.new.entry(number).or_default();
+            new.state = Some(state);
+            new.last = is_called.then_some(last).or(new.last);
+        } else if is_called {
+            session.last_of.insert(number, last);
+        }
+        Ok(())
     }
 
     fn sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {

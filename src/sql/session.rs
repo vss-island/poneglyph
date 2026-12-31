@@ -91,8 +91,8 @@ pub(crate) struct Session {
     /// The `COPY` that gets rows now.
     copy: Option<Copy>,
     settings: Settings,
-    /// The name of the role that the last statement ran for, and for which tables it was looked up.
-    acting: Option<(Edition, String, Role)>,
+    /// The role that the last statement ran for, and for which tables it was looked up.
+    acting: Option<(Edition, Role)>,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -695,9 +695,10 @@ impl Session {
     }
 
     /// Says who the client is, once it has signed in.
-    pub fn set_user(&self, name: &str) {
+    pub fn set_user(&self, name: &str) -> Role {
         let role = self.db.catalog().users.role(name);
         self.numbers.set_user(name, role);
+        role.unwrap_or(Role::NOBODY)
     }
 
     /// The server calls this client by a number, and says there when a statement has to end.

@@ -827,7 +827,14 @@ fn fetch_for_names(
 ) -> Result<Vec<PartResult>, SqlError> {
     let mut rest = select.clone();
     let conditions = rest.filter.take().into_iter().flat_map(Expr::conditions);
-    let (here, there): (Vec<_>, Vec<_>) = conditions.partition(Expr::looks_up);
+    // One that can fail must not see a row that an earlier one leaves out, see `Select::add_conditions`.
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    for condition in conditions {
+        match condition.looks_up() || !here.is_empty() && !condition.cannot_fail() {
+            true => here.push(condition),
+            false => there.push(condition),
+        }
+    }
     rest.filter = Expr::all(here);
     let of_rows = rest.of_rows();
     let columns: BTreeSet<_> = of_rows.into_iter().flat_map(Expr::columns).collect();

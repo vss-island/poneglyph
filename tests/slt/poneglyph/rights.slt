@@ -787,3 +787,109 @@ GRANT USAGE ON SCHEMA public TO PUBLIC
 
 statement ok
 REVOKE CREATE ON SCHEMA public FROM c_3
+
+# A statement needs INSERT only on the columns that it has values for.
+
+statement ok
+CREATE TABLE c_part (a int, b int)
+
+statement ok
+GRANT INSERT (a) ON c_part TO c_3
+
+statement ok
+SET ROLE c_3
+
+statement ok
+INSERT INTO c_part VALUES (1), (2)
+
+statement ok
+INSERT INTO c_part SELECT 3
+
+statement ok
+INSERT INTO c_part DEFAULT VALUES
+
+statement error (42501)
+INSERT INTO c_part VALUES (1, 2)
+
+statement error (42501)
+INSERT INTO c_part SELECT 1, 2
+
+statement error (42501)
+INSERT INTO c_part (b) VALUES (2)
+
+statement ok
+RESET ROLE
+
+query I
+SELECT count(*) FROM c_part
+----
+4
+
+statement ok
+REVOKE INSERT (a) ON c_part FROM c_3
+
+statement ok
+GRANT UPDATE (a) ON c_part TO c_3
+
+# This leaves the one on the column.
+statement ok
+REVOKE SELECT ON c_part FROM c_3
+
+query BB
+SELECT has_column_privilege('c_3', 'c_part', 'a', 'UPDATE'), has_column_privilege('c_3', 'c_part', 'a', 'INSERT')
+----
+t f
+
+statement ok
+SET ROLE c_3
+
+statement error (42501)
+INSERT INTO c_part DEFAULT VALUES
+
+# The owner of a sequence can start it again without UPDATE.
+
+statement ok
+REVOKE UPDATE ON SEQUENCE c_mine FROM c_3
+
+statement ok
+ALTER SEQUENCE c_mine RESTART WITH 10
+
+statement error (42501)
+SELECT setval('c_mine', 3)
+
+query IB
+SELECT nextval('c_mine'), has_any_column_privilege('c_mine', 'SELECT')
+----
+10 t
+
+statement error (22023)
+SELECT has_any_column_privilege('c_mine', 'NONSENSE')
+
+# A lock is for the table in the schema that it names.
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE TABLE public.pg_class (id int PRIMARY KEY)
+
+statement ok
+SET ROLE c_3
+
+statement ok
+BEGIN
+
+statement ok
+LOCK TABLE pg_catalog.pg_class IN ACCESS SHARE MODE
+
+statement error (42501)
+LOCK TABLE public.pg_class IN ACCESS SHARE MODE
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE public.pg_class

@@ -124,6 +124,9 @@ impl Change<'_> {
         if !self.what.is_grant && kind == Kind::Table {
             // Those on columns go with them.
             let all = all.common(Kind::Column.all());
+            if all.is_none() {
+                return Ok(());
+            }
             for column in access.columns.keys().copied().collect::<Vec<_>>() {
                 self.make_for_column(access, column, all, (title, name))?;
             }
@@ -153,7 +156,7 @@ impl Change<'_> {
 
     /// Whether the actor has any right, so that it may know why nothing happens.
     fn has_any(&self, access: &Access, kind: Kind) -> bool {
-        !access.rights_of(kind, &self.actor.roles).is_none()
+        self.actor.is_superuser() || !access.rights_of(kind, &self.actor.roles).is_none()
     }
 
     /// Returns `false` if the actor may not give or take any of these.

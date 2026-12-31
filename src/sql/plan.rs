@@ -285,9 +285,8 @@ impl Plan {
 fn plan_lock(lock: &ast::Lock, catalog: &Catalog) -> Result<Plan, SqlError> {
     for table in &lock.tables {
         check_maintained(Some(&table.name), &[], catalog)?;
-        if let (_, name) = split_name(&table.name)?
-            && catalog.has(&name)
-        {
+        let (schema, name) = split_name(&table.name)?;
+        if schema.is_none_or(|schema| schema == "public") && catalog.has(&name) {
             needs::note(Need::of(&name, Rights::SELECT));
         }
     }

@@ -205,6 +205,7 @@ impl Session {
         let Err(mut error) = result else {
             return Ok(());
         };
+        error = self.without_hidden_values(error);
         self.fail();
         error = self.or_altered(error, &copy.table);
         if copy.in_parts && copy.count > 0 {

@@ -268,7 +268,11 @@ impl System {
             (Privilege::AnyColumn, [Value::Int(oid)]) => match relation(oid) {
                 Some(listed) => {
                     let columns = 0..listed.columns().len();
-                    let mut found = false;
+                    // A sequence has no columns here.
+                    let mut found = match listed.access() {
+                        Some(access) => of(access, listed.kind())?,
+                        None => has(&of_system(), None)?,
+                    };
                     for index in columns {
                         found |= column(listed, index)?;
                     }

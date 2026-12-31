@@ -600,7 +600,7 @@ impl StartupHandler for Connection {
                 let is_allowed = self.database.check_may_connect(&user);
                 is_allowed.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
                 let mut session = self.session.lock().await;
-                session.set_user(&user);
+                let role = session.set_user(&user);
                 // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
                 for (name, value) in client.metadata() {
                     let _ = session.set_first(&name.to_lowercase(), value);
@@ -615,7 +615,7 @@ impl StartupHandler for Connection {
                 drop(session);
                 self.database
                     .clients
-                    .enter(number, key_bytes(&key), &user, self.client.clone());
+                    .enter(number, key_bytes(&key), role, self.client.clone());
                 client.set_pid_and_secret_key(number, key);
                 let mut parameters = DefaultServerParameterProvider::default();
                 parameters.server_version = SERVER_VERSION.into();

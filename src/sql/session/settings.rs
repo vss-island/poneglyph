@@ -13,7 +13,7 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{FIRST_ISOLATION, ISOLATION, Modes, Plan, SetChange};
 use crate::sql::read_error;
 use crate::sql::rights::Role;
-use crate::sql::settings::{ROLE, SESSION_USER, Settings, checked, late_isolation};
+use crate::sql::settings::{Settings, checked, late_isolation};
 use crate::sql::user::Via;
 use crate::sql::value::Value;
 
@@ -103,14 +103,10 @@ impl Session {
             SetChange::One(name, value) => settings.set(name, value.as_deref()),
             SetChange::Back(name) => settings.set(name, first.get_set(name)),
             SetChange::All => {
-                // Nor do these go back.
-                let kept = [ISOLATION, ROLE, SESSION_USER].map(|name| {
-                    let value = settings.get_set(name).map(str::to_string);
-                    (name, value)
-                });
-                *settings = first.clone();
-                let mut kept = kept.iter();
-                kept.try_for_each(|(name, value)| settings.set(name, value.as_deref()))
+                // Nor do the level and the roles go back.
+                let before = std::mem::replace(settings, first.clone());
+                settings.set(ISOLATION, before.get_set(ISOLATION))?;
+                settings.keep_roles_of(&before)
             }
         };
         self.change_settings(change, is_local)
@@ -122,27 +118,26 @@ impl Session {
         if self.acting.as_ref().is_none_or(|a| a.0 != catalog.edition) {
             self.numbers.renew_user(users);
         }
-        let settings = self.settings();
-        let chosen = settings.get_set(ROLE).or(settings.get_set(SESSION_USER));
-        let user = self.numbers.user();
-        let name = chosen.unwrap_or(&user);
-        let known = self.acting.as_ref().filter(|(_, known, _)| known == name);
-        if let Some((edition, _, role)) = known
+        let session = self.settings().chosen_session_role();
+        let session = session.map(|(name, role)| users.known_name(role).unwrap_or(name));
+        self.numbers.set_session_user(session);
+        // A role stays the same one if it gets another name, and somebody else can have its old name then.
+        let chosen = self.settings().chosen_role();
+        let role = match chosen {
+            Some((_, role)) => role,
+            None => self.numbers.user_role(users),
+        };
+        if let Some((edition, known)) = self.acting
+            && known == role
             // The built-in one can do everything, whatever else changes.
-            && (*edition == catalog.edition || *role == Role::FIRST)
+            && (edition == catalog.edition || role == Role::FIRST)
         {
             return;
         }
-        // A role stays the same one if it gets another name, and somebody else can have its old name then.
-        let role = match (known, chosen) {
-            (Some((.., role)), _) => *role,
-            (None, Some(name)) => users.role(name).unwrap_or(Role::NOBODY),
-            (None, None) => self.numbers.user_role(users),
-        };
+        let user = self.numbers.user();
+        let name = chosen.map_or(&*user, |(name, _)| name);
         let actor = Actor::of(users, role, users.known_name(role).unwrap_or(name).into());
-        // Another one could be made any time.
-        let is_there = role != Role::NOBODY;
-        self.acting = is_there.then(|| (catalog.edition, name.into(), role));
+        self.acting = Some((catalog.edition, role));
         self.numbers.set_actor(actor.into());
     }
 
@@ -153,6 +148,7 @@ impl Session {
         name: Option<&str>,
         is_local: bool,
     ) -> Result<(), SqlError> {
+        let mut chosen = None;
         if let Some(name) = name {
             let catalog = self.catalog();
             let users = &catalog.users;
@@ -160,8 +156,8 @@ impl Session {
                 let message = format!("role \"{name}\" does not exist");
                 SqlError::new(code::INVALID_PARAMETER, message)
             })?;
-            let own = match self.settings().get_set(SESSION_USER) {
-                Some(user) if !is_session => users.role(user).unwrap_or(Role::NOBODY),
+            let own = match self.settings().chosen_session_role() {
+                Some((_, role)) if !is_session => role,
                 _ => self.numbers.user_role(users),
             };
             let may = own == role
@@ -176,15 +172,9 @@ impl Session {
                 let message = format!("permission denied to set {what} \"{name}\"");
                 return Err(SqlError::new(code::DENIED, message));
             }
+            chosen = Some((name, role));
         }
-        self.acting = None;
-        let change = |settings: &mut Settings| {
-            if is_session {
-                settings.set(ROLE, None)?;
-            }
-            let of = if is_session { SESSION_USER } else { ROLE };
-            settings.set(of, name)
-        };
+        let change = |settings: &mut Settings| settings.choose_role(is_session, chosen);
         self.change_settings(change, is_local)
     }
 

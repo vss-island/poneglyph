@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::error::{SqlError, code};
+use super::rights::Role;
 
 /// Settings with the value that they have at first. For most, this is the only one.
 const SETTINGS: [(&str, &str); 33] = [
@@ -108,7 +109,12 @@ pub(crate) fn no_setting(name: &str) -> SqlError {
 
 /// What a connection has set. Clones share it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Settings(Option<Arc<BTreeMap<String, String>>>);
+pub(crate) struct Settings {
+    set: Option<Arc<BTreeMap<String, String>>>,
+    /// The roles that [`ROLE`] and [`SESSION_USER`] name. Somebody else can get such a name later.
+    role: Option<Role>,
+    session_role: Option<Role>,
+}
 
 /// The most bytes of all names and values, because a client can make up names such as `shop.user`.
 const MAX_SIZE: usize = 64 << 10;
@@ -125,18 +131,18 @@ impl Settings {
 
     /// Whether a transaction that begins to read now sees everything as of one time.
     pub fn is_repeatable(&self) -> bool {
-        self.0.is_some() && self.get("transaction_isolation") == Some("repeatable read")
+        self.set.is_some() && self.get("transaction_isolation") == Some("repeatable read")
     }
 
     /// The same, but only if the connection has set it.
     pub fn get_set(&self, name: &str) -> Option<&str> {
-        self.0.as_ref()?.get(name).map(String::as_str)
+        self.set.as_ref()?.get(name).map(String::as_str)
     }
 
     /// Takes a value that comes from [`checked`].
     pub fn set(&mut self, name: &str, value: Option<&str>) -> Result<(), SqlError> {
         // Without what this replaces.
-        let others = self.0.iter().flat_map(|all| all.iter());
+        let others = self.set.iter().flat_map(|all| all.iter());
         let others = others.filter(|(other, _)| *other != name);
         let size: usize = others.map(|(name, value)| name.len() + value.len()).sum();
         if value.is_some_and(|value| size + name.len() + value.len() > MAX_SIZE) {
@@ -149,17 +155,58 @@ impl Settings {
 
     /// The same for what [`Self::set`] has accepted before.
     pub fn keep(&mut self, name: &str, value: Option<&str>) {
-        let mut all = self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default();
+        let mut all = self
+            .set
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
         match value {
             Some(value) => all.insert(name.into(), value.into()),
             None => all.remove(name),
         };
-        self.0 = (!all.is_empty()).then(|| Arc::new(all));
+        self.set = (!all.is_empty()).then(|| Arc::new(all));
+    }
+
+    /// Whom `SET ROLE` has chosen, or `SET SESSION AUTHORIZATION`.
+    pub fn chosen_role(&self) -> Option<(&str, Role)> {
+        let role = self.get_set(ROLE).zip(self.role);
+        role.or_else(|| self.chosen_session_role())
+    }
+
+    /// Whom `SET SESSION AUTHORIZATION` has chosen.
+    pub fn chosen_session_role(&self) -> Option<(&str, Role)> {
+        self.get_set(SESSION_USER).zip(self.session_role)
+    }
+
+    /// Takes the name and the number of a role that the client may be.
+    pub fn choose_role(
+        &mut self,
+        is_session: bool,
+        chosen: Option<(&str, Role)>,
+    ) -> Result<(), SqlError> {
+        let (name, role) = chosen.unzip();
+        if is_session {
+            self.set(SESSION_USER, name)?;
+            self.session_role = role;
+            // It ends what `SET ROLE` has said.
+            self.set(ROLE, None)?;
+            self.role = None;
+        } else {
+            self.set(ROLE, name)?;
+            self.role = role;
+        }
+        Ok(())
+    }
+
+    /// Takes the roles from others.
+    pub fn keep_roles_of(&mut self, other: &Self) -> Result<(), SqlError> {
+        self.choose_role(true, other.chosen_session_role())?;
+        self.choose_role(false, other.get_set(ROLE).zip(other.role))
     }
 
     /// How long something may take, if that is limited.
     pub fn timeout(&self, name: &str) -> Option<Duration> {
-        self.0.as_ref()?;
+        self.set.as_ref()?;
         let value = milliseconds(name, self.get(name)?).ok()?;
         (value > 0).then(|| Duration::from_millis(value))
     }

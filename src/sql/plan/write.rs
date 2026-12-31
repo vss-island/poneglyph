@@ -111,6 +111,8 @@ pub(super) fn plan_insert(
     let defaults: Vec<Expr> = all.map(|index| default_value(&table, index)).collect();
     let mut query = Select::nothing();
     let mut rows = None;
+    // How many columns the statement has values for.
+    let mut count = 0;
     let values = insert.source.as_ref().map(|source| (source, &*source.body));
     if let Some((source, SetExpr::Values(values))) = values {
         let mut blank = blank_query("VALUES (1)");
@@ -122,6 +124,7 @@ pub(super) fn plan_insert(
         for values in &values.rows {
             let values = &values.content;
             check_count(values.len())?;
+            count = count.max(values.len());
             let mut row = defaults.clone();
             for (value, index) in values.iter().zip(&targets) {
                 if is_default(value) {
@@ -143,6 +146,7 @@ pub(super) fn plan_insert(
         let types: Vec<_> = targets.iter().map(|i| table.columns[*i].ty).collect();
         let source = plan_source(source, tables, binder.params, binder.around, &types)?;
         check_count(source.columns.len())?;
+        count = source.columns.len();
         query.output = defaults;
         for (position, (from, index)) in source.columns.iter().zip(&targets).enumerate() {
             let value = Typed {
@@ -228,8 +232,14 @@ pub(super) fn plan_insert(
             Some(returning)
         }
     };
+    // The others get their defaults.
+    targets.truncate(count);
+    if targets.is_empty() {
+        targets = (0..table.columns.len()).collect();
+    }
     needs::note(Need {
         columns: targets,
+        is_any: count == 0,
         ..Need::of(&table.name, Rights::INSERT)
     });
     let is_read = |e: &Expr| e.columns().iter().any(|i| *i < table.columns.len());

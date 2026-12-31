@@ -10,9 +10,8 @@ use crate::sql::catalog::{Catalog, Default, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{Restart, SequencePlan};
 use crate::sql::rights::{Kind, Role};
-use crate::sql::sequence::{NewSequence, Owner, Sequence};
-use crate::sql::system::CatalogFunction;
-use crate::sql::value::{Type, Value};
+use crate::sql::sequence::{NewSequence, Owner, Sequence, State};
+use crate::sql::value::Type;
 
 impl Open {
     /// Makes or alters a sequence. Returns `false` if nothing changes.
@@ -131,12 +130,11 @@ impl Open {
         {
             let catalog = self.own.catalog(db);
             let sequence = catalog.sequence_named(name).expect("it was just made");
-            let args = [
-                Value::Int(sequence.oid()),
-                Value::Int(number),
-                Value::Bool(false),
-            ];
-            numbers.call(CatalogFunction::SetNumber, &catalog, &args)?;
+            let state = State {
+                last: number,
+                is_called: false,
+            };
+            numbers.set_number(sequence, state)?;
         }
         Ok(true)
     }
