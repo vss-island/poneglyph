@@ -965,6 +965,8 @@ fn rows_after_an_offset_are_not_read_without_their_index() {
         let mut places = Places::find(table, &query, Some(60), None, None, &own, count).unwrap();
         let mut scans = places.scans(&query, Some(60), ReadAt::Latest, None, false);
         let at = db.ledger.time_to_read().unwrap();
+        // A shard can't be looked at as of a time that it hasn't promised to keep yet. Asking it changes that.
+        fetch(&db, &query, None, None, None, &own, Reading::AsOf(at)).unwrap();
         let skipped = in_order::skip(&db, &query, &mut scans, 30, at).unwrap()?;
         for (_, scan) in &mut scans {
             Arc::make_mut(scan).at = ReadAt::AsOf(at);
@@ -973,7 +975,7 @@ fn rows_after_an_offset_are_not_read_without_their_index() {
     };
     let start = std::time::Instant::now();
     let (skipped, scans) = loop {
-        // A shard can still be making the index, or be busy.
+        // A shard can be busy.
         match skipped() {
             Some((30, scans)) => break (30, scans),
             _ => assert!(start.elapsed().as_secs() < 30),
