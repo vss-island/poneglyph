@@ -281,7 +281,7 @@ Index Scan using e_next on e
 EXPLAIN SELECT id FROM e WHERE n + 1 = 3
 Seq Scan on e
   Shards: 4 of 4
-  Filter: conditions on n + 1
+  Filter: conditions on n
 
 EXPLAIN SELECT id FROM e WHERE n = 1 AND (state = 'open' OR id = 1)
 Seq Scan on e

@@ -422,17 +422,24 @@ insert into parts values (6, 0, 6)
 statement error (22012)
 create index on parts (m) where 10 / n > 1
 
+# Two indexes with the same expression, of which one has all rows.
 statement ok
-delete from parts where n = 0
+create table shares (id int primary key, n int)
 
 statement ok
-create index on parts ((10 / n))
+create index on shares ((10 / n)) where n <> 0
+
+statement ok
+create index on shares ((10 / n))
 
 statement error (22012)
-insert into parts values (7, 0, 0)
+insert into shares values (1, 0)
+
+statement ok
+insert into shares values (1, 10), (3, null), (5, 2)
 
 query II rowsort
-select id, 10 / n from parts
+select id, 10 / n from shares
 ----
 1 1
 3 NULL
