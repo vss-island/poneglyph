@@ -736,14 +736,15 @@ fn run_filled(
 /// The table as all shards know it, or `None` if it is new, was dropped, or has another definition by now.
 ///
 /// In the last case, the query was planned for the old one, and only its version makes the shards refuse that. A view that has
-/// changed shows in nothing else.
+/// changed shows in nothing else. A transaction can read by an older definition on purpose, see [`Table::newer`].
 ///
 /// It doesn't have the indexes that the transaction makes itself. The shards don't have them either, and there somebody
 /// else's index can have the same number.
 fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
     // Somebody else can have made another table with the name and the number of a new one.
     let newest = catalog.newest(table)?;
-    if table.is_new || newest.version != table.version {
+    let is_known = newest.version == table.version || table.newer == Some(newest.version);
+    if table.is_new || !is_known {
         return None;
     }
     Some(match table.shows_time {
