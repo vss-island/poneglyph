@@ -3,17 +3,20 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    self, AlterSchemaOperation, ArrayElemTypeDef, DataType, Expr, ObjectName, SchemaName,
-    Statement as Sql, VisitMut, VisitorMut,
+    self, AlterSchemaOperation, ArrayElemTypeDef, DataType, Expr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, ObjectName, SchemaName, Statement as Sql, Value, VisitMut, VisitorMut,
 };
 
 use super::create_table::check_name;
 use super::user::RoleName;
 use super::{Plan, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
+use crate::sql::catalog::Catalog;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::name::{Name, PUBLIC};
+use crate::sql::schema::SYSTEM;
+use crate::sql::system::{split_names, type_named, with_schema};
 
 #[derive(Clone, Debug)]
 pub(crate) enum SchemaPlan {
@@ -61,7 +64,7 @@ pub(super) fn schema_named(name: &ObjectName) -> Result<String, SqlError> {
 }
 
 /// Fails if nobody may give a schema this name.
-fn check_new_schema(name: &str) -> Result<(), SqlError> {
+pub(in crate::sql) fn check_new_schema(name: &str) -> Result<(), SqlError> {
     check_name(name)?;
     if name.starts_with("pg_") {
         let message = format!("unacceptable schema name \"{name}\"");
@@ -193,6 +196,182 @@ pub(super) fn with_schemas_of_types<T: VisitMut + Clone>(sql: &T, types: &Types)
         };
         let name = &found.ty.definition().name;
         (name.schema() != PUBLIC).then(|| name.clone())
+    });
+    sql
+}
+
+/// What a text names that Postgres would keep the number of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::sql) enum Quoted {
+    /// `'t'::regclass`, or the sequence in `nextval('q')`.
+    Relation,
+    /// `'t'::regtype`
+    Type,
+}
+
+impl Quoted {
+    fn of(ty: &DataType) -> Option<Self> {
+        match ty {
+            DataType::Regclass => Some(Self::Relation),
+            DataType::Custom(name, _) => {
+                let (schema, name) = split_name(name).ok()?;
+                let is_type = schema.is_none_or(|s| s == SYSTEM) && name == "regtype";
+                is_type.then_some(Self::Type)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Asked like [`TypeNames`], but for what is in quotes.
+struct QuotedNames<F>(F);
+
+impl<F: FnMut(Quoted, Option<&str>, &str) -> Option<Name>> QuotedNames<F> {
+    fn change(&mut self, what: Quoted, value: &mut Value) {
+        let Value::SingleQuotedString(text) = value else {
+            return;
+        };
+        let parts = split_names(text).unwrap_or_default();
+        let new = match &parts[..] {
+            [name] => (self.0)(what, None, name),
+            [schema, name] => (self.0)(what, Some(schema), name),
+            _ => None,
+        };
+        if let Some(new) = new {
+            *text = with_schema(&new);
+        }
+    }
+}
+
+impl<F: FnMut(Quoted, Option<&str>, &str) -> Option<Name>> VisitorMut for QuotedNames<F> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Cast {
+                data_type, expr, ..
+            } => {
+                if let (Some(what), Expr::Value(value)) = (Quoted::of(data_type), &mut **expr) {
+                    self.change(what, &mut value.value);
+                }
+            }
+            Expr::TypedString(typed) => {
+                if let Some(what) = Quoted::of(&typed.data_type) {
+                    self.change(what, &mut typed.value.value);
+                }
+            }
+            Expr::Function(function) => {
+                let takes_sequence = matches!(split_name(&function.name), Ok((schema, name))
+                    if schema.as_deref().is_none_or(|schema| schema == SYSTEM)
+                        && ["nextval", "currval", "setval"].contains(&&*name));
+                if takes_sequence
+                    && let FunctionArguments::List(list) = &mut function.args
+                    && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))) =
+                        list.args.first_mut()
+                {
+                    self.change(Quoted::Relation, &mut value.value);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives other names to what SQL has in quotes, as [`rename_types`] does for types.
+pub(in crate::sql) fn rename_quoted(
+    sql: &mut impl VisitMut,
+    new: impl FnMut(Quoted, Option<&str>, &str) -> Option<Name>,
+) {
+    let _ = sql.visit(&mut QuotedNames(new));
+}
+
+/// The same as [`with_schemas_of_types`] for the names in quotes. They get their schema even if it is `public`, because they are
+/// looked up on the search path of whoever reads the view.
+pub(super) fn with_schemas_in_quotes<T: VisitMut>(mut sql: T, catalog: &Catalog) -> T {
+    rename_quoted(&mut sql, |what, schema, name| {
+        if schema.is_some() {
+            return None;
+        }
+        match what {
+            Quoted::Relation if catalog.system_table(None, name).is_some() => None,
+            Quoted::Relation => {
+                let found = catalog.path.iter().map(|schema| Name::new(schema, name));
+                let mut found = found.filter(|name| catalog.has(name) || catalog.is_key(name));
+                found.next()
+            }
+            Quoted::Type if type_named(name).is_some() => None,
+            Quoted::Type => {
+                let found = catalog.types.find(None, name)?;
+                Some(found.ty.definition().name.clone())
+            }
+        }
+    });
+    sql
+}
+
+/// Gives the tables in a query their schema.
+struct WholeTables<'a> {
+    catalog: &'a Catalog,
+    /// The names in `WITH` that hide tables, for each query around.
+    hidden: Vec<Vec<String>>,
+    /// The `WITH` of these queries, which are changed already.
+    with: Vec<Option<ast::With>>,
+}
+
+impl VisitorMut for WholeTables<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+        let mut with = query.with.take();
+        let mut names = Vec::new();
+        if let Some(with) = &mut with {
+            if with.recursive {
+                let all = with.cte_tables.iter();
+                names.extend(all.map(|cte| name_of(&cte.alias.name)));
+            }
+            for cte in &mut with.cte_tables {
+                // A query sees only those before it.
+                self.hidden.push(names.clone());
+                let _ = cte.query.visit(self);
+                self.hidden.pop();
+                names.push(name_of(&cte.alias.name));
+            }
+        }
+        self.with.push(with);
+        self.hidden.push(names);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+        query.with = self.with.pop().flatten();
+        self.hidden.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut ast::TableFactor) -> ControlFlow<()> {
+        if let ast::TableFactor::Table {
+            name, args: None, ..
+        } = factor
+            && let Ok((None, own)) = split_name(name)
+            && !self.hidden.iter().flatten().any(|hidden| *hidden == own)
+            && self.catalog.system_table(None, &own).is_none()
+        {
+            let found = self.catalog.resolve(None, &own);
+            if found.schema() != PUBLIC && self.catalog.has(&found) {
+                *name = found.written();
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Without a schema, a table in a stored query is in `public`, like a type.
+pub(super) fn with_schemas_of_tables<T: VisitMut>(mut sql: T, catalog: &Catalog) -> T {
+    let _ = sql.visit(&mut WholeTables {
+        catalog,
+        hidden: Vec::new(),
+        with: Vec::new(),
     });
     sql
 }

@@ -12,7 +12,7 @@ use sqlparser::ast::{self, Statement as Sql};
 use super::computed::Computed;
 use super::create_table::check_name;
 use super::parse::{parse, size_of};
-use super::schema::with_schemas_of_types;
+use super::schema::{with_schemas_in_quotes, with_schemas_of_tables, with_schemas_of_types};
 use super::with::Tables;
 use super::with_changes::has_changes;
 use super::{Derived, Plan, new_name, plan_subquery, unsupported_clause};
@@ -109,7 +109,9 @@ impl ViewPlan {
             let message = "views must not contain data-modifying statements in WITH";
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }
+        // Who reads it can have another search path.
         let query = with_schemas_of_types(&*self.query, &catalog.types);
+        let query = with_schemas_of_tables(with_schemas_in_quotes(query, catalog), catalog);
         let sql = query.to_string();
         let is_same = |sql: &str| matches!(parse_view(sql), Ok(view) if view.query == query);
         if !is_same(&sql) {
@@ -120,7 +122,7 @@ impl ViewPlan {
         let mut tables = Tables::new(catalog);
         tables.views.seen = Some(Rc::clone(&seen));
         let mut params = Vec::new();
-        let select = plan_subquery(&self.query, &tables, &mut params, &mut Vec::new())?;
+        let select = plan_subquery(&query, &tables, &mut params, &mut Vec::new())?;
         if !params.is_empty() {
             let message = "a view can't have parameters such as $1";
             return Err(SqlError::new(code::NO_PARAMETER, message));

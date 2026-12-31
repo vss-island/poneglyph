@@ -1076,7 +1076,7 @@ impl<'a> Draft<'a> {
                     }
                 }
                 for check in &mut self.table().checks {
-                    check.sql = renamed_condition(&check.sql, None, Some(to))?;
+                    check.sql = renamed_condition(&check.sql, None, Some(&new))?;
                 }
                 Ok(())
             }

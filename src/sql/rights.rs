@@ -576,23 +576,35 @@ impl Common {
         if int(input)? != Self::VERSION {
             return None;
         }
+        // Before there were other schemas, it began with the owner of `public`.
+        let is_older = matches!(Value::load(&mut { *input })?, Value::Int(_));
         let mut common = Self {
-            schema: match Value::load(input)? {
-                Value::Bool(true) => Some(Access::load(input)?),
-                Value::Bool(false) => None,
-                _ => return None,
+            schema: match is_older {
+                true => Some(Access::load(input)?),
+                false => match Value::load(input)? {
+                    Value::Bool(true) => Some(Access::load(input)?),
+                    Value::Bool(false) => None,
+                    _ => return None,
+                },
             },
-            schema_comment: match Value::load(input)? {
-                Value::Text(comment) => Some(comment),
-                Value::Null => None,
-                _ => return None,
+            schema_comment: match is_older {
+                true => Some(COMMENT_ON_PUBLIC.into()),
+                false => match Value::load(input)? {
+                    Value::Text(comment) => Some(comment),
+                    Value::Null => None,
+                    _ => return None,
+                },
             },
             database: Access::load(input)?,
             defaults: BTreeMap::new(),
         };
         for _ in 0..int(input)? {
             let role = Role(int(input)?);
-            let schema = Some(int(input)?).filter(|schema| *schema != 0);
+            let schema = match Value::load(input)? {
+                Value::Int(schema) if !is_older => Some(schema).filter(|schema| *schema != 0),
+                Value::Bool(in_public) if is_older => in_public.then_some(super::system::PUBLIC),
+                _ => return None,
+            };
             let kind = int(input)?;
             let mut kinds = Kind::ALL.into_iter();
             let kind = kinds.find(|known| *known as i64 == kind)?;
@@ -752,5 +764,35 @@ mod tests {
                 assert_eq!(Access::decode(&bytes[..len]), None, "{len}");
             }
         }
+    }
+
+    #[test]
+    fn rights_from_before_there_were_other_schemas_can_be_read() {
+        let (owner, other) = (Role(3), Role(4));
+        let mut acl = Acl::default();
+        acl.grant(owner, other, Rights::SELECT, false);
+        let mut schema = Access::of(owner);
+        schema.acl = Some(acl.clone());
+        let mut old = vec![Value::Int(Common::VERSION)];
+        schema.push(&mut old);
+        Access::default().push(&mut old);
+        old.push(Value::Int(2));
+        for in_public in [false, true] {
+            old.extend([Value::Int(3), Value::Bool(in_public)]);
+            old.push(Value::Int(Kind::Table as i64));
+            acl.encode(&mut old);
+        }
+        let key = |schema| (owner, schema, Kind::Table);
+        let expected = Common {
+            schema: Some(schema),
+            defaults: [
+                (key(None), acl.clone()),
+                (key(Some(super::super::system::PUBLIC)), acl),
+            ]
+            .into(),
+            ..Common::default()
+        };
+        assert_eq!(Common::decode(&encode_row(&old)).as_ref(), Some(&expected));
+        assert_eq!(Common::decode(&expected.encode()), Some(expected));
     }
 }

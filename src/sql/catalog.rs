@@ -792,6 +792,9 @@ impl Relation {
                 query.view.as_ref().map_or("", Name::schema)
             }
             Self::Schema(table) => table.schema,
+            Self::Computed(computed) if computed.sequence.is_some() => {
+                computed.sequence.as_ref().map_or("", Name::schema)
+            }
             Self::Query(_)
             | Self::With(_)
             | Self::Operation(_)
@@ -2183,6 +2186,8 @@ impl Catalog {
     fn set_path(&mut self, path: &SearchPath) {
         let mut hasher = DefaultHasher::new();
         path.hash(&mut hasher);
+        // Something new can come before what a name has meant until now.
+        self.changes.hash(&mut hasher);
         self.edition.path = match path.is_usual() {
             true => 0,
             false => hasher.finish().max(1),

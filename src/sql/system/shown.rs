@@ -1,16 +1,17 @@
 //! Writes the SQL that somebody gave for a view, a `CHECK` or a default so that it means the same for others: with the
 //! names that the tables and columns have now, and with their schema for those who don't look into it.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     self, DataType, Expr, Ident, ObjectName, Query, SelectItem, SetExpr, TableFactor, VisitMut,
-    VisitorMut,
+    Visitor, VisitorMut,
 };
 
 use super::{SchemaTable, System};
-use crate::sql::bind::{ANY_SCHEMA, name_of, split_name};
-use crate::sql::name::Name;
+use crate::sql::bind::{name_of, split_name};
+use crate::sql::name::{Name, PUBLIC};
 use crate::sql::plan::{blank_query, parse_expression};
 use crate::sql::view::{Read, View};
 
@@ -25,6 +26,30 @@ struct Shown<'a> {
     with: Vec<Option<ast::With>>,
     /// What each query around reads.
     scopes: Vec<Vec<Source>>,
+    /// What the tables and their aliases are called anywhere in the view.
+    names: BTreeSet<String>,
+}
+
+/// Collects [`Shown::names`].
+struct Names(BTreeSet<String>);
+
+impl Visitor for Names {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        let (name, alias) = match factor {
+            TableFactor::Table { name, alias, .. } => (split_name(name).ok(), alias),
+            TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => (None, alias),
+            _ => return ControlFlow::Continue(()),
+        };
+        self.0.extend(name.map(|(_, name)| name));
+        self.0.extend(alias.as_ref().map(|a| name_of(&a.name)));
+        ControlFlow::Continue(())
+    }
 }
 
 /// Something that a query reads.
@@ -44,7 +69,11 @@ impl System {
         match view.parsed() {
             Ok(parsed) => {
                 let mut query = parsed.query.clone();
-                let _ = query.visit(&mut Shown::new(self, Some(view)));
+                let mut names = Names(BTreeSet::new());
+                let _ = ast::Visit::visit(&query, &mut names);
+                let mut shown = Shown::new(self, Some(view));
+                shown.names = names.0;
+                let _ = VisitMut::visit(&mut query, &mut shown);
                 format!(" {query:#};")
             }
             Err(_) => format!(" {};", view.new.sql),
@@ -75,6 +104,7 @@ impl<'a> Shown<'a> {
             hidden: Vec::new(),
             with: Vec::new(),
             scopes: Vec::new(),
+            names: BTreeSet::new(),
         }
     }
 
@@ -86,7 +116,7 @@ impl<'a> Shown<'a> {
                 } => {
                     let (schema, own) = split_name(name).ok()?;
                     let is_table = schema.is_some() || (args.is_none() && !self.is_hidden(&own));
-                    let schema = schema.unwrap_or_else(|| ANY_SCHEMA.into());
+                    let schema = schema.unwrap_or_else(|| PUBLIC.into());
                     (alias, Some((own, is_table.then_some(schema))))
                 }
                 TableFactor::Derived { alias, .. }
@@ -132,7 +162,7 @@ impl<'a> Shown<'a> {
             }
             let is_used = |new: &String| {
                 let mut all = around.clone().chain(&sources);
-                all.any(|source| source.name == *new || source.shown == *new)
+                self.names.contains(new) || all.any(|source| source.shown == *new)
             };
             let mut new = (1..).map(|number| format!("{name}_{number}"));
             let new = new.find(|new| !is_used(new));
@@ -144,11 +174,8 @@ impl<'a> Shown<'a> {
     /// What `s.t` is called now in `s.t.a`.
     fn source(&self, schema: &str, table: &str) -> Option<&Source> {
         self.scopes.iter().rev().find_map(|scope| {
-            let with = |schema: &str| {
-                let mut named = scope.iter().filter(|source| source.name == table);
-                named.find(|source| source.schema.as_deref() == Some(schema))
-            };
-            with(schema).or_else(|| with(ANY_SCHEMA))
+            let mut named = scope.iter().filter(|source| source.name == table);
+            named.find(|source| source.schema.as_deref() == Some(schema))
         })
     }
 
@@ -363,7 +390,7 @@ impl VisitorMut for Shown<'_> {
             return ControlFlow::Continue(());
         };
         let mut sources = self.scopes.last().into_iter().flatten();
-        let written_schema = schema.as_deref().unwrap_or(ANY_SCHEMA);
+        let written_schema = schema.as_deref().unwrap_or(PUBLIC);
         let source = sources
             .find(|source| source.name == own && source.schema.as_deref() == Some(written_schema));
         let shown = source.map_or_else(|| own.clone(), |source| source.shown.clone());

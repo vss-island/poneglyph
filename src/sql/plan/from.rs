@@ -8,12 +8,11 @@ use super::computed::plan_function;
 use super::{
     Computed, Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause,
 };
-use crate::sql::bind::{
-    ANY_SCHEMA, Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name,
-};
+use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
 use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
+use crate::sql::name::PUBLIC;
 use crate::sql::value::{Type, Value};
 
 /// More tables than this can't be joined, because handling a join takes stack space for each.
@@ -61,7 +60,7 @@ impl From {
                 name, alias: None, ..
             } if !named.0.schema().is_empty() => Some(match known.is_in_view() {
                 // It can be in another one now.
-                true => split_name(name)?.0.unwrap_or_else(|| ANY_SCHEMA.into()),
+                true => split_name(name)?.0.unwrap_or_else(|| PUBLIC.into()),
                 false => named.0.schema().into(),
             }),
             _ => None,

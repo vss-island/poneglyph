@@ -5,9 +5,10 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::name::Name;
+use crate::sql::needs;
 use crate::sql::plan::{ViewPlan, check_view};
 use crate::sql::rights::Kind;
-use crate::sql::view::{Forbidden, View, view_needed};
+use crate::sql::view::{Forbidden, NewView, View, view_needed};
 
 impl Open {
     /// Returns `false` if nothing changes.
@@ -24,7 +25,7 @@ impl Open {
             };
             let access = &old.new.about.access;
             self.actor().check_owner(access, "view", name)?;
-            let mut new = plan.resolve(&catalog)?;
+            let mut new = self.new_view(plan, &catalog)?;
             new.about = old.new.about.clone();
             plan.check_replaces(old, &new, &catalog)?;
             if new == old.new {
@@ -40,7 +41,7 @@ impl Open {
             return Ok(is_changed);
         }
         self.check_may_make(&catalog, name.schema())?;
-        let mut new = plan.resolve(&catalog)?;
+        let mut new = self.new_view(plan, &catalog)?;
         new.about = self.first_about(&catalog, name.schema(), Kind::Table);
         let definition = new.encode()?;
         let mut needs = Vec::new();
@@ -51,6 +52,14 @@ impl Open {
         self.make(db, Source::View(name.clone()), definition, needs)?;
         self.check_new_view(db, name)?;
         Ok(true)
+    }
+
+    /// Works out what the view is, for somebody who may look into all the schemas that its query names. Whether they may read the
+    /// tables only matters to those who read the view.
+    fn new_view(&self, plan: &ViewPlan, catalog: &Catalog) -> Result<NewView, SqlError> {
+        let (new, needs) = needs::collect(|| plan.resolve(catalog));
+        needs::check_schemas(&needs, catalog, &self.actor())?;
+        new
     }
 
     /// Fails if a view that was just made can't be read. It can have too many others within it.

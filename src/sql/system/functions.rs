@@ -352,10 +352,13 @@ impl CatalogFunction {
                 let ty = u32::try_from(*oid)
                     .ok()
                     .and_then(|oid| system.types.with_oid(oid));
-                let ty = ty.and_then(|ty| ty.element().unwrap_or(ty).enumeration());
-                Ok(ty.map_or(Value::Null, |ty| {
-                    let title = system.shown_type(ty);
-                    Value::Bool(title == quoted(ty.definition().name.plain()))
+                let name = ty.and_then(|ty| {
+                    let of = ty.element().unwrap_or(ty).enumeration()?;
+                    let array = if ty.element().is_some() { "_" } else { "" };
+                    Some(format!("{array}{}", of.definition().name.plain()))
+                });
+                Ok(name.map_or(Value::Null, |name| {
+                    Value::Bool(system.type_oid(&quoted(&name)) == Some(*oid))
                 }))
             }
             (Self::IndexDefinition, [Value::Int(oid), rest @ ..]) => {

@@ -26,6 +26,15 @@ pub(super) struct DeferredMark {
 }
 
 impl Deferred {
+    /// Foreign keys with these names are in another schema from now on.
+    pub fn move_named(&mut self, from: &str, to: &str, mut is_moved: impl FnMut(&str) -> bool) {
+        let named = self.named.iter();
+        let named = named.filter(|(name, _)| name.schema() == from && is_moved(name.plain()));
+        let moved = named.map(|(name, said)| (Name::new(to, name.plain()), *said));
+        let moved: Vec<_> = moved.collect();
+        self.named.extend(moved);
+    }
+
     /// Whether nobody has to look at this foreign key now.
     pub fn waits(&self, table: &Table, reference: &Reference) -> bool {
         // They have the schema of their table.

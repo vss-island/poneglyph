@@ -19,12 +19,12 @@ SELECT shop.items.name, public.items.stock FROM shop.items JOIN items USING (id)
  compass | 7
 ```
 
-Tables, views, sequences, types and indexes are in a schema. What is made without the name of one goes to `public`, which every database has.
+Tables, views, sequences, types and indexes are in a schema. At first, what is made without the name of one goes to `public`, which every database has.
 An index is always in the schema of its table. Users and roles belong to the whole database.
 
 ## Leave the schema out
 
-`search_path` says where to look for a name without a schema, and in which order. The first schema of it that exists is also where new things go:
+`search_path` says where to look for a name without a schema, and in which order. Schemas that aren't there, or that you may not use, are skipped. The first of the others is also where new things go:
 
 ```sql
 SET search_path = shop, public;
@@ -86,5 +86,8 @@ Whoever has no `USAGE` on a schema doesn't find its tables without the schema's 
 
 - `CREATE SCHEMA … CREATE TABLE …` in one statement. Write two.
 - `ALTER ROLE … SET search_path`. Set it in the options of the connection, such as `options=-csearch_path=shop`.
-- `USAGE` isn't checked for casts to a type, or for `nextval` of a sequence by its name.
+- `DROP SCHEMA … CASCADE` fails if a table in another schema has a column with a type from it. Drop that column first.
+- If somebody drops or renames `public` while a transaction of somebody else makes a table in it, both can work. The table is then in no schema
+  until there is a `public` again: `CREATE SCHEMA public`.
+- `USAGE` isn't checked for types that a cast or a column names, or for `nextval` of a sequence by its name.
 - Nothing can go into the system schemas, such as `pg_catalog`, and they can't be changed.

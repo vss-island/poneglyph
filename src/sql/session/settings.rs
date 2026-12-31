@@ -149,7 +149,8 @@ impl Session {
             Some((_, role)) => role,
             None => self.numbers.user_role(&catalog.users),
         };
-        if setting.is_none() && catalog.schemas.is_empty() && role == Role::FIRST {
+        let is_usual = catalog.schemas.is_empty() && catalog.common.schema.is_some();
+        if setting.is_none() && is_usual && role == Role::FIRST {
             return SearchPath::default();
         }
         let changes = (catalog.edition, catalog.rights_as_of);

@@ -10,7 +10,7 @@ use crate::sql::enums::no_type;
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
 use crate::sql::name::{Name, PUBLIC};
-use crate::sql::plan::{DropKind, DropPlan, Only, SchemaPlan};
+use crate::sql::plan::{DropKind, DropPlan, Only, SchemaPlan, check_new_schema};
 use crate::sql::rights::{Access, Common, Kind, Rights};
 use crate::sql::schema::{Schema, no_schema};
 use crate::sql::system::SchemaTable;
@@ -31,6 +31,8 @@ impl Session {
                 };
                 let role = open.may_give_to(&catalog, &owner)?;
                 let name = name.as_ref().unwrap_or(&owner);
+                // It can be the name of a role, which can be longer.
+                check_new_schema(name)?;
                 if exists(&catalog, name) {
                     return match if_not_exists {
                         true => Ok(false),
@@ -148,11 +150,23 @@ impl Open {
             self.make_schema(db, to, &about)?;
             let catalog = self.own.catalog(db);
             self.change_tables(db, &catalog, pending)?;
+            self.deferred.move_named(name, to, |_| true);
+            let catalog = self.own.catalog(db);
+            let (old, new) = (catalog.schema_oid(name)?, catalog.schema_oid(to)?);
+            let mut common = catalog.common.clone();
+            let defaults = std::mem::take(&mut common.defaults).into_iter();
+            let moved = defaults.map(|((role, schema, kind), acl)| {
+                let schema = schema.map(|oid| if oid == old { new } else { oid });
+                ((role, schema, kind), acl)
+            });
+            common.defaults = moved.collect();
+            self.keep_common(db, &catalog, &common)?;
             self.forget_schema(db, name)?;
             return Ok(true);
         }
         let schema = catalog.schemas.get(name).ok_or_else(|| no_schema(name))?;
         pending.redefined.extend([schema.with(to, |_| {})]);
+        self.deferred.move_named(name, to, |_| true);
         self.change_tables(db, &catalog, pending)
     }
 
@@ -235,7 +249,7 @@ impl Open {
         let types = types.map(|made| made.ty.definition().name.clone());
         let types: Vec<_> = types.filter(is_there).collect();
         if !types.is_empty() {
-            self.drop_types(db, &types, false, false)?;
+            self.drop_types(db, &types, false, true)?;
         }
         for name in &dropped {
             self.forget_schema(db, name)?;
@@ -302,6 +316,13 @@ impl Open {
         self.check_may_make(&catalog, schema)?;
         if name.schema() == schema {
             return Ok(false);
+        }
+        if let Some(table) = catalog.table(name) {
+            let mut references = table.references.iter();
+            self.deferred
+                .move_named(name.schema(), schema, |constraint| {
+                    references.any(|reference| reference.name == constraint)
+                });
         }
         self.change_tables(db, &catalog, moves.apply(&catalog)?)
     }

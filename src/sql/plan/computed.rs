@@ -10,6 +10,7 @@ use crate::sql::bind::{Around, Binder, Scope, Typed, function_name, name_of, set
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
+use crate::sql::name::Name;
 use crate::sql::sequence::Sequence;
 use crate::sql::system::{CatalogFunction, Known};
 use crate::sql::value::{Type, Value};
@@ -26,6 +27,8 @@ const SEQUENCE_COLUMNS: [(&str, Type); 3] = [
 pub(crate) struct Computed {
     /// Only for messages.
     pub name: String,
+    /// The sequence that it is.
+    pub sequence: Option<Name>,
     pub columns: Vec<Column>,
     pub source: Source,
 }
@@ -107,6 +110,7 @@ impl Computed {
             .unzip();
         Self {
             name: sequence.name.plain().into(),
+            sequence: Some(sequence.name.clone()),
             columns,
             source: Source::Function {
                 function: SetFunction::Unnest,
@@ -180,6 +184,7 @@ pub(super) fn plan_values(
     let source = Source::Values(rows.collect::<Result<_, _>>()?);
     let relation = Relation::Computed(Arc::new(Computed {
         name: String::new(),
+        sequence: None,
         columns: columns.iter().map(|c| Column::new(&c.name, c.ty)).collect(),
         source,
     }));
@@ -336,6 +341,7 @@ pub(super) fn plan_function(
     }
     let computed = Computed {
         name: table.clone(),
+        sequence: None,
         columns,
         source: Source::Function {
             function,

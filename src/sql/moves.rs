@@ -6,7 +6,9 @@ use super::catalog::{Catalog, Column, Default, NewIndex, Pending, Table};
 use super::enums;
 use super::error::{SqlError, code};
 use super::name::{Name, PUBLIC};
-use super::plan::{parse, parse_expression, rename_types};
+use super::plan::{
+    Quoted, parse, parse_expression, rename_quoted, rename_types, renamed_condition,
+};
 use super::sequence::NewSequence;
 use super::view::NewView;
 
@@ -70,12 +72,18 @@ impl Moves {
 
     /// The same for the query of a view.
     fn query(&self, sql: &str) -> Result<Option<String>, SqlError> {
-        if self.types.is_empty() {
-            return Ok(None);
-        }
         let old = parse(sql)?;
         let mut new = old.clone();
         rename_types(&mut new, |schema, name| self.type_in_sql(schema, name));
+        rename_quoted(&mut new, |what, schema, name| {
+            // Those without a schema are from before there were others, or are not there.
+            let name = Name::new(schema.unwrap_or(PUBLIC), name);
+            let names = match what {
+                Quoted::Relation => &self.relations,
+                Quoted::Type => &self.types,
+            };
+            names.get(&name).cloned()
+        });
         let is_same = new == old;
         Ok(match (is_same, &new[..]) {
             (false, [query]) => Some(query.to_string()),
@@ -104,10 +112,9 @@ impl Moves {
             if let Some(new) = self.expression(&check.sql)? {
                 check.sql = new;
             }
-            // The name of the table can be there, too.
-            if table.name.plain() != old.name.plain() {
-                let to = Some(table.name.plain());
-                check.sql = super::plan::renamed_condition(&check.sql, None, to)?;
+            // The name of the table can be there too, also with its schema.
+            if table.name != old.name {
+                check.sql = renamed_condition(&check.sql, None, Some(&table.name))?;
             }
         }
         Ok(table)

@@ -40,7 +40,7 @@ use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
 pub(crate) use schema::SchemaPlan;
-pub(super) use schema::rename_types;
+pub(super) use schema::{Quoted, check_new_schema, rename_quoted, rename_types};
 use schema::{plan_alter_schema, plan_create_schema};
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
@@ -331,6 +331,7 @@ fn check_maintained(
     };
     let (schema, name) = split_name(name)?;
     let known = catalog.resolve(schema.as_deref(), &name);
+    needs::note(Need::of(&known, Rights::NONE));
     let found = match (catalog.table(&known), catalog.view(&known)) {
         (Some(table), _) => table.columns.as_slice(),
         (_, Some(view)) => view.new.columns.as_slice(),

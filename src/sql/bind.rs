@@ -212,15 +212,12 @@ pub(crate) struct Item {
 pub(crate) struct NamedTable {
     /// The name that qualifies columns, which is the alias if there is one.
     pub name: String,
-    /// The schema that can be in front of that. There is none for an alias, and [`ANY_SCHEMA`] if it isn't known.
+    /// The schema that can be in front of that. There is none for an alias.
     pub schema: Option<String>,
     pub table: Relation,
     /// The position of the first column among those of all tables.
     pub first: usize,
 }
-
-/// The schema of a table that the query of a view names without one. It could be in another one when the view was made.
-pub(crate) const ANY_SCHEMA: &str = "\0";
 
 /// Several columns with the same name that count as one.
 #[derive(Clone)]
@@ -3245,12 +3242,6 @@ fn find_table<'s>(
     schema: Option<&str>,
     name: &str,
 ) -> Result<Option<&'s NamedTable>, SqlError> {
-    let has_schema = |t: &&NamedTable| t.name == name && t.schema.as_deref() == schema;
-    // One whose schema isn't known is only meant if no other table fits.
-    let schema = schema.map(|schema| match scope.tables().any(|t| has_schema(&t)) {
-        true => schema,
-        false => ANY_SCHEMA,
-    });
     let is_it = |t: &&NamedTable| {
         t.name == name && schema.is_none_or(|schema| t.schema.as_deref() == Some(schema))
     };

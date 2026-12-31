@@ -13,6 +13,7 @@ use crate::sql::catalog::{Check, Table};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
+use crate::sql::name::Name;
 
 /// Resolves new `CHECK`s of a table, and gives names to those without one. Returns them with those that it has
 /// already.
@@ -106,7 +107,7 @@ pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, Sql
 pub(in crate::sql) fn renamed_condition(
     sql: &str,
     column: Option<(&str, &str)>,
-    table: Option<&str>,
+    table: Option<&Name>,
 ) -> Result<String, SqlError> {
     let mut condition = parse_expression(sql)?;
     let new = |name: &str| Ident::with_quote('"', name);
@@ -121,10 +122,13 @@ pub(in crate::sql) fn renamed_condition(
         match e {
             Ast::Identifier(name) => rename(name),
             Ast::CompoundIdentifier(names) => {
-                if let [.., of, name] = &mut names[..] {
+                if let [schema @ .., of, name] = &mut names[..] {
                     rename(name);
                     if let Some(table) = table {
-                        *of = new(table);
+                        *of = new(table.plain());
+                        if let [.., schema] = schema {
+                            *schema = new(table.schema());
+                        }
                     }
                 }
             }

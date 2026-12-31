@@ -1417,7 +1417,7 @@ fn numbers(columns: &[usize]) -> Value {
 }
 
 /// As in SQL.
-fn with_schema(name: &Name) -> String {
+pub(crate) fn with_schema(name: &Name) -> String {
     format!("{}.{}", quoted(name.schema()), quoted(name.plain()))
 }
 

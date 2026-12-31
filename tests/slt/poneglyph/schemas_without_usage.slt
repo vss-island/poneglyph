@@ -59,6 +59,15 @@ statement error (42501)
 select * from s1.nothing
 
 statement error (42501)
+analyze s1.t
+
+statement error (42501)
+vacuum s1.t
+
+statement error (42501)
+analyze s1.nothing
+
+statement error (42501)
 insert into s1.t (a) values (3)
 
 statement error (42501)
@@ -610,3 +619,52 @@ drop schema s4, r_y cascade
 
 statement ok
 drop role r_a, r_b, r_x
+
+# Neither can they make a view of what is in there, which would show its columns.
+statement ok
+create schema hidden
+
+statement ok
+create table hidden.t (id int primary key, secret text)
+
+statement ok
+create role looker
+
+statement ok
+create schema looker authorization looker
+
+statement ok
+set role looker
+
+statement error (42501)
+create view v as select * from hidden.t
+
+statement error (42501)
+create view v as select * from hidden.nothing
+
+statement ok
+create view v as select 1 as id
+
+statement error (42501)
+create or replace view v as select id from hidden.t
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema hidden to looker
+
+statement ok
+set role looker
+
+statement ok
+create or replace view v as select id from hidden.t
+
+statement error (42501)
+select * from v
+
+statement ok
+reset role
+
+statement ok
+drop schema hidden, looker cascade

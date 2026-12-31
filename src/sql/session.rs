@@ -2746,7 +2746,10 @@ impl Open {
         }
         let mut change = Pending::default();
         for mut table in renewed.into_values() {
-            for name in drop.names.iter().filter(|_| drop.kind == DropKind::Index) {
+            let is_of_it = |name: &&Name| {
+                (catalog.index(name)).is_some_and(|(of, _)| of.number == table.number)
+            };
+            for name in drop.names.iter().filter(is_of_it) {
                 Arc::make_mut(&mut table.about).forget(name.plain());
             }
             let new = ((&table.name).into(), table.encode());

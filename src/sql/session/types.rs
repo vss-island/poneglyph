@@ -9,7 +9,7 @@ use crate::sql::enums::{self, Definition, Enum, Id, label_exists, no_type, type_
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
 use crate::sql::name::Name;
-use crate::sql::plan::{TypeChange, TypePlan, check_view};
+use crate::sql::plan::{DropKind, DropPlan, TypeChange, TypePlan, check_view};
 use crate::sql::rights::Kind;
 use crate::sql::system::type_named;
 use crate::sql::view::NewView;
@@ -19,7 +19,7 @@ impl Session {
         self.change_tables(plan.tag(), |open, db| match plan {
             TypePlan::Create { name, labels } => open.make_type(db, name, labels),
             TypePlan::Alter { name, change } => open.alter_type(db, name, change),
-            TypePlan::Drop { names, if_exists } => open.drop_types(db, names, *if_exists, true),
+            TypePlan::Drop { names, if_exists } => open.drop_types(db, names, *if_exists, false),
         })
         .await
     }
@@ -125,13 +125,14 @@ impl Open {
         self.change_tables(db, &catalog, pending)
     }
 
-    /// Returns `false` if there is nothing to drop.
+    /// Returns `false` if there is nothing to drop. With their schema, it doesn't matter to whom they belong, and views that name
+    /// them go too.
     pub(super) fn drop_types(
         &mut self,
         db: &Database,
         names: &[Name],
         if_exists: bool,
-        must_own: bool,
+        with_schema: bool,
     ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
         let mut pending = Pending::default();
@@ -142,7 +143,7 @@ impl Open {
                     false => return Err(no_type(name)),
                 }
             };
-            if must_own {
+            if !with_schema {
                 let access = &made.about.access;
                 self.actor().check_owner(access, "type", name)?;
             }
@@ -158,6 +159,20 @@ impl Open {
         if pending.dropped.is_empty() {
             return Ok(false);
         }
+        if with_schema {
+            let names = broken_views(&catalog, &pending)?;
+            if !names.is_empty() {
+                let drop = DropPlan {
+                    kind: DropKind::View,
+                    names,
+                    if_exists,
+                    cascade: true,
+                };
+                self.drop_tables(db, &drop, false)?;
+            }
+            let catalog = self.own.catalog(db);
+            return self.change_tables(db, &catalog, pending);
+        }
         let names: Vec<_> = names.iter().map(Name::plain).collect();
         self.check_all_views(&catalog, &pending, &names.join(", "))?;
         self.change_tables(db, &catalog, pending)
@@ -170,17 +185,10 @@ impl Open {
         change: &Pending,
         name: &str,
     ) -> Result<(), SqlError> {
-        if before.all_views().next().is_none() {
-            return Ok(());
+        match broken_views(before, change)?.first() {
+            Some(view) => Err(type_needed(name, &format!("view {}", view.full()))),
+            None => Ok(()),
         }
-        let after = before.after(change, super::new_tables::next_view());
-        let after = after.map_err(super::ledger_error)?;
-        for view in after.all_views() {
-            if check_view(view, &after, None).is_err() {
-                return Err(type_needed(name, &format!("view {}", view.name.full())));
-            }
-        }
-        Ok(())
     }
 
     /// What the commit has to find as it is now, so that the table or view with this name has the right types. Those that
@@ -220,4 +228,16 @@ fn has(columns: &[Column], ty: Enum) -> bool {
 fn type_needed(name: &str, by: &str) -> SqlError {
     let message = format!("cannot drop or change type {name} because {by} depends on it");
     SqlError::new(code::NEEDED, message)
+}
+
+/// The views that would not work any more after a change.
+fn broken_views(before: &Catalog, change: &Pending) -> Result<Vec<Name>, SqlError> {
+    if before.all_views().next().is_none() {
+        return Ok(Vec::new());
+    }
+    let after = before.after(change, super::new_tables::next_view());
+    let after = after.map_err(super::ledger_error)?;
+    let broken = after.all_views();
+    let broken = broken.filter(|view| check_view(view, &after, None).is_err());
+    Ok(broken.map(|view| view.name.clone()).collect())
 }
