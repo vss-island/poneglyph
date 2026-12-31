@@ -2378,7 +2378,7 @@ impl Session {
         open.need_referred_rows(&self.db)?;
         open.name_versions();
         open.keep_numbers(&self.db);
-        let relied_on = open.number_new_tables(&self.db);
+        let relied_on = open.number_new_tables(&self.db, &settings);
         let cursors = std::mem::take(&mut open.cursors);
         if open.writes.is_empty() {
             self.settings = settings;

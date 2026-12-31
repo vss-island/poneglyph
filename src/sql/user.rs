@@ -198,6 +198,8 @@ impl Users {
             let new = user.groups.iter().filter(counts).map(|group| group.of);
             rest.extend(new.filter(|of| found.insert(*of)));
         }
+        // What belongs to nobody known isn't its own.
+        found.remove(&Role::NOBODY);
         found
     }
 
