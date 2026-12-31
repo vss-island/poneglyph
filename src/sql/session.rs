@@ -740,7 +740,7 @@ impl Session {
         };
         let actor = self.numbers.actor();
         let can_read = actor.is_superuser() || {
-            let catalog = self.rights();
+            let catalog = self.catalog();
             // Somebody else can have made another table with this name.
             let table = catalog.table(&row.table).filter(|table| {
                 let mut indexes = table.indexes.iter().map(|index| index.number);
@@ -1037,11 +1037,10 @@ impl Session {
         }
     }
 
-    /// The same with the rights that count now.
-    fn rights(&self) -> Arc<Catalog> {
-        match &self.transaction {
-            Some(open) => open.own.rights(&self.db),
-            None => self.db.catalog(),
+    /// After this, [`Self::catalog`] has the rights that count now.
+    fn renew_rights(&mut self) {
+        if let Some(open) = &mut self.transaction {
+            open.own.renew_rights(&self.db);
         }
     }
 
@@ -1092,6 +1091,7 @@ impl Session {
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
+            self.renew_rights();
             // It can be older than the last change of a table.
             let catalog = self.catalog();
             let newer = match prepared.edition {
@@ -1100,10 +1100,9 @@ impl Session {
             };
             let result = match newer {
                 Ok(newer) => {
-                    let rights = self.rights();
-                    self.find_actor(&rights);
-                    let is_own = !rights.edition.is_shared();
-                    self.numbers.set_rights(is_own.then(|| rights.clone()));
+                    self.find_actor(&catalog);
+                    let is_own = !catalog.edition.is_shared();
+                    self.numbers.set_rights(is_own.then(|| catalog.clone()));
                     let (plan, needs) = match newer.as_deref() {
                         Some(newer) => (&newer.plan, &newer.needs[..]),
                         None => (plan, &prepared.needs[..]),
@@ -1115,10 +1114,11 @@ impl Session {
                     let is_too_old = open.is_some_and(|open| open.own.is_too_old(&self.db));
                     let is_allowed = match plan.changes_a_definition() {
                         _ if is_too_old && !plan.can_end_failure() => Err(tables_changed()),
-                        true => needs::check_schema(&rights, &actor),
+                        true => needs::check_schema(&catalog, &actor),
                         false => Ok(()),
                     };
-                    let is_allowed = is_allowed.and_then(|()| needs::check(needs, &rights, &actor));
+                    let is_allowed =
+                        is_allowed.and_then(|()| needs::check(needs, &catalog, &actor));
                     let changes_rows = matches!(
                         plan,
                         Plan::Insert(_) | Plan::Change(_) | Plan::WithChanges(_)
@@ -1207,7 +1207,7 @@ impl Session {
                 let catalog = self.catalog();
                 let newer = prepared.plan_again(&catalog)?;
                 let needs = newer.as_ref().map_or(&prepared.needs, |newer| &newer.needs);
-                needs::check(needs, &self.rights(), &self.numbers.actor())?;
+                needs::check(needs, &catalog, &self.numbers.actor())?;
                 let newer = newer.as_ref().map(|newer| &newer.plan);
                 let plan = newer.or(prepared.plan());
                 (plan.cloned().unwrap_or(Plan::Rollback), &args[..])
@@ -1655,6 +1655,7 @@ impl Session {
         let open = self
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
+        open.own.renew_rights(&self.db);
         if open.own.catalog(&self.db).has(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
@@ -1761,6 +1762,7 @@ impl Session {
             // The table or an index with this name may have been made or dropped on another node.
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
+        open.own.renew_rights(&self.db);
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
         open.check_owns(&catalog, &new.table)?;
@@ -1823,6 +1825,7 @@ impl Session {
             let open = self
                 .transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
+            open.own.renew_rights(&self.db);
             let first = open.writes.is_empty();
             if !change(open, &self.db)? {
                 if alone {

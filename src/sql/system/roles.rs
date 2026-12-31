@@ -249,19 +249,28 @@ impl System {
             Ok(actor.is_superuser() || has(&asked, acl, owner, &actor.roles))
         };
         let of = |access: &Access, kind| has(&access.acl(kind), Some(access.owner));
+        let of_listed = |listed: &Listed, access: &Access| {
+            let acl = match listed {
+                // Nobody can give rights on an index, and those on its table don't count.
+                Listed::Index(_) => Acl::first(Kind::Table, access.owner),
+                _ => access.acl(listed.kind()),
+            };
+            has(&acl, Some(access.owner))
+        };
         // Everybody can read the system tables.
         let of_system = || Acl::for_everybody(Rights::SELECT);
         let column = |listed: &Listed, index: usize| match listed.access() {
             Some(access) => {
-                let acl = access.columns.get(&index).cloned().unwrap_or_default();
-                Ok(of(access, listed.kind())? || has(&acl, None)?)
+                let acl = access.columns.get(&index);
+                let acl = acl.filter(|_| !matches!(listed, Listed::Index(_)));
+                Ok(of_listed(listed, access)? || has(&acl.cloned().unwrap_or_default(), None)?)
             }
             None => has(&of_system(), None),
         };
         let found = match (what, object) {
             (Privilege::Table, [Value::Int(oid)]) => match relation(oid) {
                 Some(listed) => match listed.access() {
-                    Some(access) => of(access, listed.kind())?,
+                    Some(access) => of_listed(listed, access)?,
                     None => has(&of_system(), None)?,
                 },
                 None => return Ok(Value::Null),
@@ -271,7 +280,7 @@ impl System {
                     let columns = 0..listed.columns().len();
                     // A sequence has no columns here.
                     let mut found = match listed.access() {
-                        Some(access) => of(access, listed.kind())?,
+                        Some(access) => of_listed(listed, access)?,
                         None => has(&of_system(), None)?,
                     };
                     for index in columns {

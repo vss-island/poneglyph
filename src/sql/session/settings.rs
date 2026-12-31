@@ -116,7 +116,7 @@ impl Session {
     pub(super) fn find_actor(&mut self, catalog: &Catalog) {
         let users = &catalog.users;
         // The second one counts what others do while a transaction has its own tables.
-        let edition = (catalog.edition, catalog.changes);
+        let edition = (catalog.edition, catalog.rights_as_of);
         if self.acting.as_ref().is_none_or(|a| a.0 != edition) {
             self.numbers.renew_user(users);
         }

@@ -906,3 +906,26 @@ NULL
 
 statement error (55000)
 SELECT set_config('is_superuser', NULL, false)
+
+# An index belongs to whoever has its table, but the rights on that don't count for it.
+
+statement ok
+CREATE TABLE with_index (id int PRIMARY KEY)
+
+statement ok
+CREATE ROLE reads_it
+
+statement ok
+GRANT SELECT ON with_index TO reads_it, PUBLIC
+
+query BBB
+SELECT has_table_privilege('reads_it', 'with_index', 'SELECT'),
+  has_table_privilege('reads_it', 'with_index_pkey', 'SELECT'),
+  has_any_column_privilege('reads_it', 'with_index_pkey', 'SELECT')
+----
+t f f
+
+query B
+SELECT has_table_privilege('with_index_pkey', 'SELECT')
+----
+t

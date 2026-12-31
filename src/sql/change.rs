@@ -565,15 +565,12 @@ impl OwnRows {
         }
     }
 
-    /// The same with the rights that count now, also if others have changed them since the transaction changed a table.
-    pub fn rights(&self, db: &Database) -> Arc<Catalog> {
-        let newest = db.catalog();
-        match &self.changed {
-            Some((_, catalog)) => match catalog.with_rights_of(&newest) {
-                Some(newer) => newer.into(),
-                None => catalog.clone(),
-            },
-            None => newest,
+    /// Takes over the rights that others have changed since the transaction changed a table. Each statement begins with this.
+    pub fn renew_rights(&mut self, db: &Database) {
+        if let Some((_, catalog)) = &mut self.changed
+            && let Some(newer) = catalog.with_rights_of(&db.catalog())
+        {
+            *catalog = newer.into();
         }
     }
 

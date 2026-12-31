@@ -324,6 +324,70 @@ async fn what_is_revoked_is_gone_in_open_transactions() {
     }
 }
 
+/// The same for what comes next in a transaction that has made a table, and is no statement about rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_transactions_follow_the_newest_rights() {
+    let server = Server::start(1);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE secret (id int PRIMARY KEY); CREATE ROLE reader; CREATE USER ann;
+               CREATE USER maker SUPERUSER; GRANT CREATE ON SCHEMA public TO ann";
+    run(&first, sql).await;
+    let ann = connect(&server, "ann").await;
+    let begin = "BEGIN; CREATE TABLE own (id int PRIMARY KEY)";
+    let makes = [
+        "CREATE TABLE b (id int PRIMARY KEY)",
+        "CREATE TABLE b AS SELECT 1 AS n",
+        "CREATE VIEW b AS SELECT 1 AS n",
+        "CREATE SEQUENCE b",
+        "CREATE TYPE b AS ENUM ('x')",
+        "CREATE INDEX b ON own (id)",
+    ];
+    for sql in makes {
+        run(&ann, begin).await;
+        run(&first, "REVOKE CREATE ON SCHEMA public FROM ann").await;
+        let error = simple(&ann, sql).await.expect_err(sql);
+        assert_eq!(state(&error), "42501", "{sql}");
+        run(&ann, "ROLLBACK").await;
+        run(&first, "GRANT CREATE ON SCHEMA public TO ann").await;
+    }
+    run(&first, "GRANT reader TO ann").await;
+    run(&ann, begin).await;
+    run(&first, "REVOKE reader FROM ann").await;
+    let error = simple(&ann, "SET ROLE reader").await.expect_err("SET ROLE");
+    assert_eq!(state(&error), "42501");
+    run(&ann, "ROLLBACK").await;
+
+    let defaults = "ALTER DEFAULT PRIVILEGES FOR ROLE ann";
+    run(
+        &first,
+        &format!("{defaults} GRANT SELECT ON TABLES TO reader"),
+    )
+    .await;
+    run(&ann, begin).await;
+    let sql = format!("{defaults} REVOKE SELECT ON TABLES FROM reader");
+    run(&first, &sql).await;
+    run(&ann, "CREATE TABLE b (id int PRIMARY KEY); COMMIT").await;
+    let can_read = |role: &str, table: &str| {
+        format!("SELECT has_table_privilege('{role}', '{table}', 'SELECT')")
+    };
+    for (table, expected) in [("own", true), ("b", false)] {
+        let row = first.query_one(&can_read("reader", table), &[]).await;
+        assert_eq!(row.unwrap().get::<_, bool>(0), expected, "{table}");
+    }
+
+    // Both new roles have the same number until the commit.
+    let maker = connect(&server, "maker").await;
+    run(&maker, "BEGIN; CREATE ROLE local").await;
+    let sql = "CREATE ROLE remote; GRANT SELECT ON secret TO remote; GRANT remote TO ann";
+    run(&first, sql).await;
+    let row = maker.query_one(&can_read("local", "secret"), &[]).await;
+    assert!(!row.unwrap().get::<_, bool>(0));
+    run(&maker, "SET LOCAL ROLE local").await;
+    let error = simple(&maker, "SELECT * FROM secret").await;
+    assert_eq!(state(&error.expect_err("SELECT")), "42501");
+    run(&maker, "ROLLBACK").await;
+}
+
 /// `SET ROLE` chooses a role, and not whoever has its name later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chosen_role_stays_the_same() {

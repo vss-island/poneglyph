@@ -197,6 +197,13 @@ pub(crate) struct Acl(pub Vec<Grant>);
 pub(crate) struct HasDependents;
 
 impl Acl {
+    fn forget(&mut self, roles: &BTreeSet<Role>) {
+        self.0.retain(|grant| !roles.contains(&grant.to));
+        for grant in self.0.iter_mut().filter(|g| roles.contains(&g.by)) {
+            grant.by = Role::NOBODY;
+        }
+    }
+
     /// What it is before the first `GRANT`.
     pub fn first(kind: Kind, owner: Role) -> Self {
         let mut all = Vec::new();
@@ -424,6 +431,18 @@ impl Access {
         self.owner = owner;
     }
 
+    /// Leaves out what is about some roles.
+    pub fn forget(&mut self, roles: &BTreeSet<Role>) {
+        let columns = self.columns.values_mut();
+        self.acl
+            .iter_mut()
+            .chain(columns)
+            .for_each(|acl| acl.forget(roles));
+        if roles.contains(&self.owner) {
+            self.owner = Role::NOBODY;
+        }
+    }
+
     /// All roles that it is about.
     pub fn roles(&self) -> BTreeSet<Role> {
         let all = self.acl.iter().chain(self.columns.values());
@@ -509,6 +528,14 @@ impl Default for Common {
 }
 
 impl Common {
+    /// See [`Access::forget`].
+    pub fn forget(&mut self, roles: &BTreeSet<Role>) {
+        self.schema.forget(roles);
+        self.database.forget(roles);
+        self.defaults.retain(|(role, ..), _| !roles.contains(role));
+        self.defaults.values_mut().for_each(|acl| acl.forget(roles));
+    }
+
     /// The name of its entry in the list of tables, which no table can have.
     pub const ENTRY: &str = "\0rights";
     /// Says that an entry is this one.

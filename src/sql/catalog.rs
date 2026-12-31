@@ -1467,6 +1467,8 @@ pub(crate) struct Catalog {
     referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
     /// How often the list of tables had changed, see [`changes`](crate::state::changes).
     pub changes: u64,
+    /// The same for the rights. Those of a transaction can be newer than its tables, see [`Self::with_rights_of`].
+    pub rights_as_of: u64,
     pub edition: Edition,
     /// All tables with an earlier time than this one are here.
     pub as_of: Time,
@@ -1625,6 +1627,7 @@ impl Catalog {
             common_entry,
             types,
             changes,
+            rights_as_of: changes,
             edition,
             list: [].into(),
             first_new: None,
@@ -1734,6 +1737,8 @@ impl Catalog {
     fn with_list(&self, list: Vec<state::Table>, view: u64) -> Result<Self, Error> {
         let mut new = Self::load(list, self.as_of)?;
         new.changes = self.changes;
+        // Those in the list are the ones from then.
+        new.rights_as_of = self.changes;
         new.edition.view = view;
         new.first_new = self.first_new;
         let is_new = |number: TableNumber| self.first_new.is_some_and(|first| number >= first);
@@ -1769,23 +1774,29 @@ impl Catalog {
     /// Without this, a transaction that makes a table would keep the rights from when it did. One that has changed something
     /// older can't go on when this returns something, see [`Self::is_too_old`].
     pub fn with_rights_of(&self, newest: &Self) -> Option<Self> {
-        if newest.changes == self.changes {
+        if newest.changes == self.rights_as_of {
             return None;
         }
         // Later numbers can stand for something else there.
         let is_same = |number: TableNumber| self.place_among_new(number).is_none();
         let mut new = self.clone();
-        new.changes = newest.changes;
+        new.rights_as_of = newest.changes;
+        new.system = OnceLock::new();
+        new.system_with_schemas = OnceLock::new();
+        let later = newest.users.all().filter(|(_, user)| !is_same(user.number));
+        let later: BTreeSet<_> = later.map(|(_, user)| Role::of(user.number)).collect();
         new.users = Users::default();
-        for (users, is_theirs) in [(&newest.users, true), (&self.users, false)] {
-            for (name, user) in users.all() {
-                if is_same(user.number) == is_theirs {
-                    new.users.insert(name.into(), user.clone());
-                }
-            }
+        for (name, user) in newest.users.all().filter(|(_, user)| is_same(user.number)) {
+            let mut user = user.clone();
+            user.forget(&later);
+            new.users.insert(name.into(), user);
+        }
+        for (name, user) in self.users.all().filter(|(_, user)| !is_same(user.number)) {
+            new.users.insert(name.into(), user.clone());
         }
         if self.common_entry.is_none_or(is_same) {
             new.common.clone_from(&newest.common);
+            new.common.forget(&later);
         }
         let tables = newest.tables.values();
         let mut rights: HashMap<_, _> = tables.map(|t| (t.number, &t.about.access)).collect();
@@ -1794,35 +1805,49 @@ impl Catalog {
         let sequences = newest.sequences.by_number.values();
         rights.extend(sequences.map(|s| (s.number, &s.about.access)));
         let newer = |number, access: &Access| {
-            let newer = rights.get(&number).filter(|_| is_same(number));
-            newer.filter(|newer| **newer != access).copied()
+            let newer = rights.get(&number).filter(|_| is_same(number))?;
+            if **newer == *access {
+                return None;
+            }
+            let mut newer = Access::clone(newer);
+            newer.forget(&later);
+            Some(newer)
         };
+        for sequence in new.sequences.by_number.values_mut() {
+            if let Some(access) = newer(sequence.number, &sequence.about.access) {
+                Arc::make_mut(&mut Arc::make_mut(sequence).about).access = access;
+            }
+        }
         for table in new.tables.values_mut() {
             if let Some(access) = newer(table.number, &table.about.access) {
-                let about = &mut Arc::make_mut(table).about;
-                Arc::make_mut(about).access.clone_from(access);
+                Arc::make_mut(&mut Arc::make_mut(table).about).access = access;
+            }
+            if !table.sequences.is_empty() {
+                for sequence in &mut Arc::make_mut(table).sequences {
+                    if let Some(newer) = new.sequences.by_number.get(&sequence.number) {
+                        sequence.clone_from(newer);
+                    }
+                }
             }
         }
         for view in new.views.values_mut() {
             if let Some(access) = newer(view.number, &view.new.about.access) {
-                let about = &mut Arc::make_mut(view).new.about;
-                Arc::make_mut(about).access.clone_from(access);
+                Arc::make_mut(&mut Arc::make_mut(view).new.about).access = access;
             }
         }
-        for sequence in new.sequences.by_number.values_mut() {
-            if let Some(access) = newer(sequence.number, &sequence.about.access) {
-                let about = &mut Arc::make_mut(sequence).about;
-                Arc::make_mut(about).access.clone_from(access);
-            }
-        }
+        new.referrers = referrers(&new.tables);
         Some(new)
     }
 
     /// Whether the commit of a transaction that has changed `pending` will fail, because others have changed something as
     /// well. This one is the transaction's own.
     pub fn is_too_old(&self, newest: &Self, pending: &Pending) -> bool {
+        let is_old = |number: &TableNumber| self.place_among_new(*number).is_none();
         let mut numbers = pending.dropped.iter().chain(pending.redefined.keys());
-        newest.changes != self.changes && numbers.any(|n| self.place_among_new(*n).is_none())
+        // Or both have made the entry with the rights on the schema.
+        let is_common_twice =
+            self.common_entry.is_some_and(|n| !is_old(&n)) && newest.common_entry.is_some();
+        newest.changes != self.changes && numbers.any(is_old) || is_common_twice
     }
 
     /// Which of the new tables and indexes this is, from 0, or `None` if it isn't new.

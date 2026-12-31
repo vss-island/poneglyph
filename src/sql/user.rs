@@ -229,6 +229,14 @@ pub(super) fn name_in(entry: &str) -> &str {
 }
 
 impl User {
+    /// Leaves out what is about some roles.
+    pub fn forget(&mut self, roles: &BTreeSet<Role>) {
+        self.groups.retain(|group| !roles.contains(&group.of));
+        for group in self.groups.iter_mut().filter(|g| roles.contains(&g.by)) {
+            group.by = Role::NOBODY;
+        }
+    }
+
     /// The built-in one.
     pub fn first(password: Option<Verifier>) -> Self {
         Self {
