@@ -414,6 +414,19 @@ pub(crate) struct SelectForUpdate {
 pub struct OutputColumn {
     pub name: String,
     pub ty: Type,
+    /// Whether it is known to be a `varchar`, whose type here is [`Type::Text`]. Only matters while planning.
+    #[serde(skip)]
+    pub is_varchar: bool,
+}
+
+impl OutputColumn {
+    pub fn new(name: impl Into<String>, ty: Type) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            is_varchar: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

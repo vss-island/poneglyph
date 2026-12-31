@@ -489,10 +489,7 @@ fn columns_of(plan: &Plan) -> Option<Vec<OutputColumn>> {
 const QUERY_PLAN: &str = "QUERY PLAN";
 
 fn show_columns(name: &str) -> Vec<OutputColumn> {
-    vec![OutputColumn {
-        name: name.into(),
-        ty: Type::Text,
-    }]
+    vec![OutputColumn::new(name, Type::Text)]
 }
 
 fn backup_columns() -> Vec<OutputColumn> {
@@ -501,10 +498,7 @@ fn backup_columns() -> Vec<OutputColumn> {
         ("bytes", Type::Int8),
         ("new_bytes", Type::Int8),
     ];
-    let columns = columns.map(|(name, ty)| OutputColumn {
-        name: name.into(),
-        ty,
-    });
+    let columns = columns.map(|(name, ty)| OutputColumn::new(name, ty));
     columns.into()
 }
 

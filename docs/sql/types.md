@@ -246,7 +246,7 @@ much room as a `text`, so a `text` with a `CHECK` is as good for codes such as `
 
 A `char(n)` that is compared with a `text` becomes one without the spaces at its end, and those of the `text` count. With a
 `varchar(n)`, they count on neither side, as in Postgres. A column that was made as `varchar` without a number is a `text`, and so is
-a `varchar` that a subquery returns, a prepared statement takes or an array has.
+a `varchar` that a `UNION` returns, a prepared statement takes or an array has.
 
 ## Enums
 

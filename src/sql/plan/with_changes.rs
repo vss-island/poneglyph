@@ -9,6 +9,7 @@ use super::with::{changes_rows, check_name, count_uses, plan_one, uses};
 use super::{
     Derived, Kept, Named, Plan, Reader, Select, Tables, With, plan_write, unsupported_clause,
 };
+use crate::sql::bind::is_varchar;
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::Type;
@@ -92,7 +93,7 @@ pub(super) fn plan_with_changes(
     };
     if is_merge {
         for plan in parts.iter_mut().map(|(_, plan)| plan).chain([&mut last]) {
-            plan.be_part_of_merge();
+            plan.be_part_of_merge()?;
         }
     }
     Ok(Plan::WithChanges(Arc::new(WithChanges {
@@ -144,18 +145,39 @@ fn columns_of(named: &Named) -> Vec<super::OutputColumn> {
     let column = |c: &Column| super::OutputColumn {
         name: c.name.clone(),
         ty: c.ty,
+        is_varchar: is_varchar(c),
     };
     named.columns.iter().map(column).collect()
 }
 
 impl Plan {
-    fn be_part_of_merge(&mut self) {
-        if let Self::Change(change) = self {
-            let change = Arc::make_mut(change);
-            change.is_merge = true;
-            // So that it finds a row as often as there are others for it.
-            change.rows.distinct_on = 0;
+    fn be_part_of_merge(&mut self) -> Result<(), SqlError> {
+        match self {
+            Self::Change(change) => {
+                let change = Arc::make_mut(change);
+                change.is_merge = true;
+                // So that it finds a row as often as there are others for it.
+                change.rows.distinct_on = 0;
+            }
+            Self::Insert(insert) => {
+                // Its values are the output of a query, which could have more than they can.
+                let Some(Relation::Query(values)) = insert.query.tables.first() else {
+                    return Ok(());
+                };
+                let (code, what) = match (&values.select.grouping, &values.select.tables[..]) {
+                    (Some(_), _) => (code::GROUPING, "aggregate functions"),
+                    (_, [Relation::Windowed(windowed), ..]) if windowed.calls.is_empty() => {
+                        (code::UNSUPPORTED, "set-returning functions")
+                    }
+                    (_, [Relation::Windowed(_), ..]) => (code::WINDOWING, "window functions"),
+                    _ => return Ok(()),
+                };
+                let message = format!("{what} are not allowed in VALUES");
+                return Err(SqlError::new(code, message));
+            }
+            _ => (),
         }
+        Ok(())
     }
 
     /// The same with the rows of the parts before it.

@@ -444,3 +444,22 @@ select * from g order by id
 2 12 5
 3 30 2
 4 40 6
+
+# The values of an INSERT are for one row
+statement error (42803)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (max(s.a), 1)
+
+statement error (42P20)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (row_number() over (), 1)
+
+statement error (0A000)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (generate_series(1, 2), 1)
+
+# A condition of one clause can be random
+statement ok
+merge into k using (values (70), (71)) s (a) on k.a = s.a when matched then do nothing when not matched and random() < 2 then insert values (s.a, (select max(x.a) from s x))
+
+query I
+select count(*) from k where a >= 70
+----
+2

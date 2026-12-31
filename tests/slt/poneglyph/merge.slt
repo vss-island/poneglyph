@@ -87,3 +87,17 @@ revoke all on w from mm
 
 statement ok
 drop role mm
+
+# What several clauses need is evaluated for each of them
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id when matched and random() < 0.5 then delete when matched then update set v = 1
+
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id and random() < 0.5 when matched then delete when not matched then insert values (s.id)
+
+statement ok
+merge into w using (select 2 as id, random() as r) s on w.id = s.id when matched and r < 0.5 then update set v = 1 when matched then update set v = 1
+
+# The table and not the query has to be read
+statement error (0A000)
+with w as (select 7 as id) merge into w using (values (2)) s (id) on w.id = s.id when matched then delete

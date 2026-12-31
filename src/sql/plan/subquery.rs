@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
+use super::create_table_as::limit_of;
 use super::query::{Untyped, plan_query};
 use super::{Joined, Order, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::{Aggregate, Around};
@@ -94,11 +95,16 @@ impl Derived {
             return Err(SqlError::new(code::BAD_REFERENCE, message));
         }
         let mut names = names.into_iter();
-        let column = |c: &OutputColumn| Column::new(&names.next().unwrap_or(c.name.clone()), c.ty);
+        let columns = select.columns.iter().enumerate();
+        let columns = columns.map(|(index, c)| Column {
+            // A comparison with a `char(n)` needs to know what is a `varchar`.
+            limit: limit_of(&select, index),
+            ..Column::new(&names.next().unwrap_or(c.name.clone()), c.ty)
+        });
         Ok(Self {
             name,
             view: None,
-            columns: select.columns.iter().map(column).collect(),
+            columns: columns.collect(),
             select,
         })
     }

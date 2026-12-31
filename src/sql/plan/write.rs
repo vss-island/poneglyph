@@ -445,9 +445,13 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
     };
     let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
-        let (expr, ty) = binder.bind_output(&e)?;
-        returning.output.push(expr);
-        returning.columns.push(OutputColumn { name, ty });
+        let bound = binder.bind_key(&e)?;
+        returning.output.push(bound.expr);
+        returning.columns.push(OutputColumn {
+            name,
+            ty: bound.ty.unwrap_or(Type::Text),
+            is_varchar: bound.is_varchar,
+        });
     }
     refuse_dependent(binder, before, "RETURNING")?;
     Ok(returning)

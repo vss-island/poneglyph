@@ -45,7 +45,7 @@ pub(crate) struct Typed {
     pub ty: Option<Type>,
     /// Whether it is known to be a `varchar`. The type of one is [`Type::Text`], and only a comparison with a `char(n)`
     /// treats them differently.
-    is_varchar: bool,
+    pub is_varchar: bool,
 }
 
 impl Typed {
@@ -449,7 +449,7 @@ impl<'a> Binder<'a> {
         Ok((self.convert(bound, ty, false)?, ty))
     }
 
-    /// Binds an expression of `GROUP BY`.
+    /// Binds an expression of `GROUP BY` or `RETURNING`. The type is always known afterwards.
     pub fn bind_key(&mut self, ast: &ast::Expr) -> Result<Typed, SqlError> {
         let bound = self.bind(ast)?;
         let (ty, is_varchar) = (bound.ty.unwrap_or(Type::Text), bound.is_varchar);
@@ -1324,10 +1324,7 @@ impl<'a> Binder<'a> {
         let texts = texts.map(|(value, ty)| cast(value, *ty, Type::Text));
         let row = Expr::Array(texts.collect());
         select.output.push(row);
-        select.columns = vec![OutputColumn {
-            name: "row".into(),
-            ty: array_of(Type::Text)?,
-        }];
+        select.columns = vec![OutputColumn::new("row", array_of(Type::Text)?)];
         let index = self.add_subquery(select, SubqueryKind::Value, args);
         let value = |(i, ty): (usize, Type)| {
             let place = Expr::Const(Value::Int(i as i64 + 1));
@@ -3524,7 +3521,7 @@ fn needs_pairs(list: &mut [Typed]) -> bool {
 }
 
 /// Whether a column was made as `varchar(n)`.
-fn is_varchar(column: &Column) -> bool {
+pub(crate) fn is_varchar(column: &Column) -> bool {
     matches!(column.limit, Limit::Length(_)) && column.ty == Type::Text
 }
 

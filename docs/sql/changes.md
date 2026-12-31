@@ -126,7 +126,9 @@ SELECT * FROM stock ORDER BY item;
   by itself. After `BEGIN` it can't, so the `COMMIT` fails with the error 40001, and you [try again](../guides/transactions.md).
 - If two clients insert the same new row, one of them can fail with the error 23505, as in Postgres. To add one row or change it,
   [`ON CONFLICT`](#on-conflict) is the better choice: it never fails in this way, and it is faster.
-- Not supported: `RETURNING`, `INSERT DEFAULT VALUES`, `OVERRIDING`, `MERGE` inside of `WITH`, and changes in the `WITH` before it.
+- Not supported: `RETURNING`, `INSERT DEFAULT VALUES`, `OVERRIDING`, `MERGE` inside of `WITH`, changes in the `WITH` before it, and a query in
+  that `WITH` with the name of the table. If several clauses need a condition, it can't have something that changes every time, such as
+  `random()`.
 
 ## New tables from a query
 

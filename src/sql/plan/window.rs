@@ -73,10 +73,8 @@ impl Needed<'_> {
             _ => e.ty,
         };
         self.output.push(e.expr);
-        self.columns.push(OutputColumn {
-            name: "?column?".into(),
-            ty: ty.unwrap_or(Type::Text),
-        });
+        let column = OutputColumn::new("?column?", ty.unwrap_or(Type::Text));
+        self.columns.push(column);
         self.output.len() - 1
     }
 }
@@ -207,10 +205,7 @@ impl Derived {
             unreachable!("it is a function");
         };
         let columns = |list: &[Column]| -> Vec<_> {
-            let list = list.iter().map(|c| OutputColumn {
-                name: c.name.clone(),
-                ty: c.ty,
-            });
+            let list = list.iter().map(|c| OutputColumn::new(&c.name, c.ty));
             list.collect()
         };
         let mut rows = Select {
@@ -224,10 +219,7 @@ impl Derived {
         let mut all = rows.columns.clone();
         all.extend(columns(&function.columns));
         // Nobody looks at the types of the arguments.
-        let arg = |_: &Expr| OutputColumn {
-            name: "?column?".into(),
-            ty: Type::Text,
-        };
+        let arg = |_: &Expr| OutputColumn::new("?column?", Type::Text);
         rows.columns.extend(args.iter().map(arg));
         rows.take_subqueries(subqueries);
 

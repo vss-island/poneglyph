@@ -64,6 +64,14 @@ pub(super) fn plan_merge(
         return Err(SqlError::new(code::DUPLICATE_ALIAS, message)
             .hint("The name is used both as MERGE target table and data source."));
     }
+    let mut names = with.iter().flat_map(|with| &with.cte_tables);
+    if let Ok((None, table)) = split_name(table)
+        && names.any(|cte| name_of(&cte.alias.name) == table)
+    {
+        // The conditions would read that query instead of the table.
+        let what = format!("MERGE INTO {table} after a WITH that gives a query the same name");
+        return Err(SqlError::unsupported(what));
+    }
     let builder = Builder {
         table,
         target,
@@ -96,21 +104,47 @@ pub(super) fn plan_merge(
     let tables = Tables::new(catalog);
     let (tables, _) = plan_with(added, |_| 0, &tables, params, &mut Vec::new())?;
     plan_query(&whole, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
+    // Each clause evaluates it and the conditions of those before it again, so they must stay the same. An error in one
+    // comes up again when its clause is planned.
+    let mut check_same = |condition: &Ast| {
+        select_of(&mut whole).selection = Some(condition.clone());
+        let mut params = params.clone();
+        let query = Untyped::Gets(&[]);
+        match plan_query(&whole, &tables, &mut params, &mut Vec::new(), query) {
+            Ok(mut select) => match select.is_random() {
+                true => Err(SqlError::unsupported(
+                    "a condition of MERGE that several clauses need and that changes every time",
+                )
+                .hint("Compute such a value in the query after USING instead.")),
+                false => Ok(()),
+            },
+            Err(_) => Ok(()),
+        }
+    };
+    if clauses.len() > 1 {
+        check_same(on)?;
+    }
 
     // The rows are for the first clause whose condition they meet. By its kind: none of its conditions so far, or `None`
     // if one had none.
     let mut left: [Option<Option<Ast>>; 3] = [const { Some(None) }; 3];
     let mut actions = Vec::new();
-    for clause in clauses {
-        let kind = match clause.clause_kind {
-            MergeClauseKind::Matched => 0,
-            MergeClauseKind::NotMatchedBySource => 1,
-            MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget => 2,
-        };
+    let kind_of = |clause: &ast::MergeClause| match clause.clause_kind {
+        MergeClauseKind::Matched => 0,
+        MergeClauseKind::NotMatchedBySource => 1,
+        MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget => 2,
+    };
+    for (index, clause) in clauses.iter().enumerate() {
+        let kind = kind_of(clause);
         let Some(before) = left[kind].clone() else {
             let message = "unreachable WHEN clause specified after unconditional WHEN clause";
             return Err(SqlError::new(code::SYNTAX, message));
         };
+        if let Some(predicate) = &clause.predicate
+            && clauses[index + 1..].iter().any(|c| kind_of(c) == kind)
+        {
+            check_same(predicate)?;
+        }
         let condition = and(before.clone(), clause.predicate.clone());
         left[kind] = clause.predicate.as_ref().map(|predicate| {
             let not = Ast::IsNotTrue(nested(predicate.clone()).into());

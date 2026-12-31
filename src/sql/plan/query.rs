@@ -208,6 +208,7 @@ pub(super) fn plan_body(
     for (e, name) in &items {
         let bound = binder.bind(e)?;
         stays.push(bound.ty.is_none() && !is_distinct && matches!(untyped, Untyped::Stays(_)));
+        let is_varchar = bound.is_varchar;
         let ty = bound.ty.or(types.get(output.len()).copied());
         let ty = ty.unwrap_or(Type::Text);
         output.push(match stays.last() {
@@ -217,6 +218,7 @@ pub(super) fn plan_body(
         columns.push(OutputColumn {
             name: name.clone(),
             ty,
+            is_varchar,
         });
     }
     let having = select.having.as_ref();

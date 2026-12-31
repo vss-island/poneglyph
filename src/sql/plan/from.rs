@@ -460,7 +460,11 @@ fn plan_join(
         binder.scope = Scope::new(vec![both]);
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
         let types = [sides[0].ty, sides[1].ty];
-        let ty = Binder::common_type(types, "JOIN/USING")?;
+        let ty = match types[0] {
+            // Of these two, Postgres takes the first one.
+            Some(Type::Char(_)) if sides[1].is_varchar => Type::Char(0),
+            _ => Binder::common_type(types, "JOIN/USING")?,
+        };
         // Not always as that type: a `real` and an `integer` are compared as `double precision`.
         let [a, b] = <[_; 2]>::try_from(sides).expect("two went in");
         let (a, b) = binder.pair("=", a, b)?;
@@ -469,8 +473,13 @@ fn plan_join(
             None => same,
             Some(on) => Expr::And(Box::new(on), Box::new(same)),
         });
-        let [left, right] = [(left, types[0]), (right, types[1])]
-            .map(|(e, from)| if from == Some(ty) { e } else { cast_to(e, ty) });
+        let [left, right] =
+            [(left, types[0]), (right, types[1])].map(|(e, from)| match (from, ty) {
+                (Some(from), _) if from == ty => e,
+                // They only have other lengths.
+                (Some(Type::Char(_)), Type::Char(_)) => e,
+                _ => cast_to(e, ty),
+            });
         merged.push(Merged {
             name,
             value: match kind {
@@ -527,12 +536,14 @@ pub(super) fn qualified(table: &NamedTable, column: &str) -> Ast {
     Ast::CompoundIdentifier(names.collect())
 }
 
-/// Different types only fit together if they are numbers, or a date and a time. An oid is a number too.
+/// Different types only fit together if they are texts, numbers, or a date and a time. An oid is a number too.
 fn cast_to(e: Ast, ty: Type) -> Ast {
     Ast::Cast {
         kind: ast::CastKind::Cast,
         expr: Box::new(e),
         data_type: match ty {
+            Type::Text => ast::DataType::Text,
+            Type::Char(_) => ast::DataType::Custom(vec![Ident::new("bpchar")].into(), Vec::new()),
             Type::Int4 => ast::DataType::Integer(None),
             Type::Int8 => ast::DataType::BigInt(None),
             Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
