@@ -93,6 +93,44 @@ After `FROM` or `USING` there can be all that a query can have there: several ta
   40001, and you [try again](../guides/transactions.md). Without `BEGIN`, the statement tries again by itself. What it has read in the other
   tables isn't checked again.
 
+## MERGE
+
+`MERGE` compares the rows of a table with those of another one, or of a query, and does for each what the first fitting clause says:
+
+```sql
+CREATE TABLE stock (item text PRIMARY KEY, count integer NOT NULL);
+CREATE TABLE deliveries (item text, count integer);
+INSERT INTO stock VALUES ('apple', 5), ('pear', 2), ('plum', 0);
+INSERT INTO deliveries VALUES ('apple', 10), ('fig', 3), ('plum', 0);
+
+MERGE INTO stock USING deliveries AS d ON stock.item = d.item
+WHEN MATCHED AND stock.count + d.count = 0 THEN DELETE
+WHEN MATCHED THEN UPDATE SET count = stock.count + d.count
+WHEN NOT MATCHED THEN INSERT (item, count) VALUES (d.item, d.count);
+
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
+ item  | count
+-------+-------
+ apple |    15
+ fig   |     3
+ pear  |     2
+```
+
+- The clauses are `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE` as in Postgres 17, for rows of the table that
+  nothing fits. Each can have a condition after `AND`. `DO NOTHING` leaves the row as it is.
+- If several rows of the source would change the same row, the statement fails with the error 21000.
+- All of it reads the tables as they were at one moment. If another transaction changes one of the rows that it changes before the end, the
+  statement starts again by itself. After `BEGIN` it can't, so the `COMMIT` fails with the error 40001, and you [try again](../guides/transactions.md).
+- If two clients insert the same new row, one of them can fail with the error 23505, as in Postgres. To add one row or change it,
+  [`ON CONFLICT`](#on-conflict) is the better choice: it never fails in this way, and it is faster.
+- Not supported: `RETURNING`, `INSERT DEFAULT VALUES`, `OVERRIDING`, `MERGE` inside of `WITH`, changes in the `WITH` before it, and a query in
+  that `WITH` with the name of the table. If several clauses need a condition, it can't have something that changes every time, such as
+  `random()`. A statement can have 100 clauses. Conditions can't name the schema of the source as in `public.deliveries.item`, but an alias
+  works.
+
 ## New tables from a query
 
 ```sql

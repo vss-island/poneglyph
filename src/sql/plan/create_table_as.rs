@@ -224,7 +224,17 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
 }
 
 /// The limit of a column of the query. It has one if it shows a column of a table as it is, or converts to a type with one.
-fn limit_of(select: &Select, index: usize) -> Limit {
+pub(super) fn limit_of(select: &Select, index: usize) -> Limit {
+    let column = &select.columns[index];
+    if column.ty == Type::Text && !column.is_varchar {
+        // Also if it is a `varchar` that was made a `text`, which leaves the expression as it is.
+        return Limit::None;
+    }
+    limit_shown(select, index)
+}
+
+/// The same, but a `varchar` that was made a `text` still has its limit.
+fn limit_shown(select: &Select, index: usize) -> Limit {
     if let Type::Char(length @ 1..) = select.columns[index].ty {
         return Limit::Char(length);
     }
@@ -245,11 +255,10 @@ fn limit_of(select: &Select, index: usize) -> Limit {
     for table in &select.tables {
         if let Some(column) = table.columns().get(position) {
             return match table {
-                Relation::Query(query) => limit_of(&query.select, position),
                 Relation::Windowed(windowed) => {
                     let results = windowed.calls.len() + windowed.sets.len();
                     let of_row = position.checked_sub(results);
-                    of_row.map_or(Limit::None, |index| limit_of(&windowed.rows, index))
+                    of_row.map_or(Limit::None, |index| limit_shown(&windowed.rows, index))
                 }
                 _ => column.limit,
             };

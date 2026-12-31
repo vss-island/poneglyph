@@ -171,10 +171,7 @@ pub(super) fn plan_values(
             Some(ty) if rows.iter().all(|row| row[index].ty.is_none()) => *ty,
             _ => Binder::common_type(rows.iter().map(|row| row[index].ty), "VALUES")?,
         };
-        columns.push(OutputColumn {
-            name: format!("column{}", index + 1),
-            ty,
-        });
+        columns.push(OutputColumn::new(format!("column{}", index + 1), ty));
     }
     let rows = rows.into_iter().map(|row| {
         let row = row.into_iter().zip(&columns);

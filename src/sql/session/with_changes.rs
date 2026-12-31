@@ -24,20 +24,39 @@ impl Session {
     ) -> Result<Outcome, SqlError> {
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let settings = self.numbers.shown_settings();
+        let last_numbers = self.numbers.last();
+        let mut was_there = false;
         // A part can need what another one has found, so none may guess.
         let can_guess = std::mem::replace(&mut self.can_guess, false);
         let result = loop {
             let open = self
                 .transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
-            open.parts = Some(Parts {
-                before: open.own.clone(),
-                written: HashSet::new(),
-                gone: Vec::new(),
-                unchecked: Vec::new(),
-            });
-            let mut result = self.run_parts(all, params).await;
-            let open = self.transaction.as_mut();
+            // Otherwise somebody else could change a row between two parts of a `MERGE`, and none of them would act.
+            let needs_one_time = all.is_merge && open.own.as_of.is_none();
+            let has_time = match needs_one_time {
+                true => self.read_as_of_now(),
+                false => Ok(()),
+            };
+            if let Some(open) = &mut self.transaction {
+                open.parts = Some(Parts {
+                    before: open.own.clone(),
+                    written: HashSet::new(),
+                    gone: Vec::new(),
+                    unchecked: Vec::new(),
+                });
+            }
+            let mut result = match has_time {
+                Ok(()) => self.run_parts(all, params).await,
+                Err(e) => Err(e),
+            };
+            let mut open = self.transaction.as_mut();
+            if let Some(open) = &mut open
+                && needs_one_time
+            {
+                open.own.as_of = None;
+            }
             if let Some((open, parts)) = open.and_then(|open| open.parts.take().map(|p| (open, p)))
                 && result.is_ok()
             {
@@ -52,8 +71,16 @@ impl Session {
             }
             match result {
                 Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
+                // Somebody else may have inserted the row at the same time. Then it is there now.
+                Err(e) if alone && all.is_merge && e.code == code::UNIQUE && !was_there => {
+                    was_there = true;
+                    self.transaction = None;
+                }
                 result => break result,
             }
+            // Without what this try has set with `set_config`, and without its numbers.
+            self.numbers.show_again(settings.clone());
+            self.numbers.set_last(last_numbers.clone());
         };
         self.can_guess = can_guess;
         result
@@ -64,12 +91,18 @@ impl Session {
         all: &WithChanges,
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
+        let time = Value::Timestamptz(chrono::Utc::now().timestamp_micros());
         let mut known = Vec::new();
+        let mut total = 0;
         for (named, plan) in &all.parts {
             // They never have such parts themselves.
-            let outcome = Box::pin(self.run_plan(&plan.with_rows(&known), params)).await;
+            let outcome = Box::pin(self.run_plan(&plan.with_rows(&known, &time), params)).await;
             let rows = match outcome {
                 Ok(Outcome::Rows { rows, .. }) => Ok(rows),
+                Ok(Outcome::Changed { count, .. }) => {
+                    total += count;
+                    Ok(Vec::new())
+                }
                 Ok(_) => Ok(Vec::new()),
                 // It matters only if somebody reads it.
                 Err(e) if matches!(plan, Plan::Select(_)) && select::is_of_values(&e) => Err(e),
@@ -83,7 +116,17 @@ impl Session {
             };
             known.push((named.clone(), Arc::new(kept)));
         }
-        Box::pin(self.run_plan(&all.last.with_rows(&known), params)).await
+        let last = Box::pin(self.run_plan(&all.last.with_rows(&known, &time), params)).await?;
+        if !all.is_merge {
+            return Ok(last);
+        }
+        if let Outcome::Changed { count, .. } = last {
+            total += count;
+        }
+        Ok(Outcome::Changed {
+            tag: "MERGE",
+            count: total,
+        })
     }
 }
 

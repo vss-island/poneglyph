@@ -489,10 +489,7 @@ fn columns_of(plan: &Plan) -> Option<Vec<OutputColumn>> {
 const QUERY_PLAN: &str = "QUERY PLAN";
 
 fn show_columns(name: &str) -> Vec<OutputColumn> {
-    vec![OutputColumn {
-        name: name.into(),
-        ty: Type::Text,
-    }]
+    vec![OutputColumn::new(name, Type::Text)]
 }
 
 fn backup_columns() -> Vec<OutputColumn> {
@@ -501,10 +498,7 @@ fn backup_columns() -> Vec<OutputColumn> {
         ("bytes", Type::Int8),
         ("new_bytes", Type::Int8),
     ];
-    let columns = columns.map(|(name, ty)| OutputColumn {
-        name: name.into(),
-        ty,
-    });
+    let columns = columns.map(|(name, ty)| OutputColumn::new(name, ty));
     columns.into()
 }
 
@@ -2412,6 +2406,16 @@ impl Session {
             };
             open.note_looks();
             open.pin_kept();
+            if change.is_merge {
+                let mut seen = HashSet::new();
+                let mut keys = found.iter().map(|row| change.table.row_key(&row.old));
+                if keys.any(|key| open.has_changed_since(&key) || !seen.insert(key)) {
+                    let message = "MERGE command cannot affect row a second time";
+                    return Err(SqlError::new(code::CARDINALITY, message).hint(
+                        "Ensure that not more than one source row matches any one target row.",
+                    ));
+                }
+            }
             // As in Postgres, a statement changes a row only once.
             if open.own.len() > 0 {
                 found.retain(|row| !open.has_changed_since(&change.table.row_key(&row.old)));

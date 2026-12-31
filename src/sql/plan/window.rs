@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
+use super::subquery::columns_of;
 use super::{Computed, Derived, Joined, OutputColumn, Select, SetFunction, Source, Subquery};
-use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall};
+use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall, is_varchar};
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
@@ -73,10 +74,8 @@ impl Needed<'_> {
             _ => e.ty,
         };
         self.output.push(e.expr);
-        self.columns.push(OutputColumn {
-            name: "?column?".into(),
-            ty: ty.unwrap_or(Type::Text),
-        });
+        let column = OutputColumn::new("?column?", ty.unwrap_or(Type::Text));
+        self.columns.push(column);
         self.output.len() - 1
     }
 }
@@ -133,7 +132,7 @@ impl Select {
                         call
                     } else {
                         let (expr, ty) = (Expr::Column(*index), None);
-                        calls.len() + sets.len() + needed.place(Typed { expr, ty })
+                        calls.len() + sets.len() + needed.place(Typed::maybe(expr, ty))
                     };
                 }
             });
@@ -208,8 +207,8 @@ impl Derived {
         };
         let columns = |list: &[Column]| -> Vec<_> {
             let list = list.iter().map(|c| OutputColumn {
-                name: c.name.clone(),
-                ty: c.ty,
+                is_varchar: is_varchar(c),
+                ..OutputColumn::new(&c.name, c.ty)
             });
             list.collect()
         };
@@ -224,10 +223,7 @@ impl Derived {
         let mut all = rows.columns.clone();
         all.extend(columns(&function.columns));
         // Nobody looks at the types of the arguments.
-        let arg = |_: &Expr| OutputColumn {
-            name: "?column?".into(),
-            ty: Type::Text,
-        };
+        let arg = |_: &Expr| OutputColumn::new("?column?", Type::Text);
         rows.columns.extend(args.iter().map(arg));
         rows.take_subqueries(subqueries);
 
@@ -278,11 +274,7 @@ impl Derived {
         Self {
             view: None,
             name: function.name.clone(),
-            columns: select
-                .columns
-                .iter()
-                .map(|c| Column::new(&c.name, c.ty))
-                .collect(),
+            columns: columns_of(&select),
             select,
         }
     }

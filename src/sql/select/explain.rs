@@ -38,7 +38,8 @@ impl Explained {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         self.write(0, true, &mut lines);
-        lines
+        // Such a character marks the names that nobody wrote. A client could stop reading there.
+        lines.iter().map(|line| line.replace('\0', "")).collect()
     }
 
     fn write(&self, indent: usize, is_first: bool, lines: &mut Vec<String>) {
@@ -90,6 +91,9 @@ pub(crate) fn explain(
         }
         Plan::WithChanges(all) => {
             let mut whole = explain(db, &all.last, params, now, own)?.unwrap_or_default();
+            if all.is_merge {
+                whole = Explained::new("Merge", vec![whole]);
+            }
             for (index, (named, part)) in all.parts.iter().enumerate() {
                 if let Some(part) = explain(db, part, params, now, own)? {
                     let name = format!("CTE {}", named.name);

@@ -1,0 +1,482 @@
+# MERGE
+
+statement ok
+create table t (id int primary key, v int, note text default 'none', n int generated always as identity)
+
+statement ok
+create table s (id int, v int, what text)
+
+statement ok
+insert into t (id, v) select g, g * 10 from generate_series(1, 6) g
+
+statement ok
+insert into s values (1, 100, 'up'), (2, 200, 'del'), (7, 700, 'new'), (8, null, 'new'), (3, 300, 'skip')
+
+statement ok
+merge into t using s on t.id = s.id when matched and what = 'up' then update set v = t.v + s.v, note = what when matched and what = 'del' then delete when not matched and s.v is not null then insert (id, v) values (s.id, s.v) when not matched then insert values (s.id, 0, default, default)
+
+query ?
+select id, v, note from t order by id
+----
+1 110 up
+3 30 none
+4 40 none
+5 50 none
+6 60 none
+7 700 none
+8 0 none
+
+statement ok
+merge into t as a using (select id * 2 as id, v from s where v is not null) as b on a.id = b.id when matched then do nothing when not matched then insert (id, v, note) values (b.id, b.v, 'from ' || b.id)
+
+query ?
+select id, v, note from t order by id
+----
+1 110 up
+2 100 "from 2"
+3 30 none
+4 40 none
+5 50 none
+6 60 none
+7 700 none
+8 0 none
+14 700 "from 14"
+
+statement ok
+merge into t using s on t.id = s.id when matched then delete
+
+query ?
+select id from t order by id
+----
+4
+5
+6
+14
+
+statement ok
+merge into t using s on false when not matched then do nothing
+
+statement error (23505)
+merge into t using (values (1, 1), (1, 2)) as x (id, v) on t.id = x.id when not matched then insert (id, v) values (x.id, x.v)
+
+statement error (21000)
+merge into t using (values (4, 1), (4, 2)) as x (id, v) on t.id = x.id when matched then update set v = x.v
+
+statement error (21000)
+merge into t using (values (4, 1), (4, 2)) as x (id, v) on t.id = x.id when matched and x.v = 1 then update set v = x.v when matched then delete
+
+statement ok
+merge into t using (values (4, 1), (4, 2)) as x (id, v) on t.id = x.id when matched and x.v = 1 then update set v = x.v when matched then do nothing
+
+statement ok
+merge into t using (values (4, 1), (4, 2)) as x (id, v) on t.id = x.id when matched and x.v = 1 then update set v = x.v
+
+query ?
+select id, v from t order by id
+----
+4 1
+5 50
+6 60
+14 700
+
+statement error (42712)
+merge into t using t on true when matched then delete
+
+statement error (42712)
+merge into t using s as t on true when matched then delete
+
+statement error (42702)
+merge into t using s on id = 3 when not matched then insert (id) values (9)
+
+statement error (42P01)
+merge into t using s on t.id = s.id when not matched then insert (id) values (t.id)
+
+statement error (42P01)
+merge into t using s on t.id = s.id when not matched and t.id = 1 then insert (id) values (s.id)
+
+statement error (42601)
+merge into t using s on t.id = s.id when matched then delete when matched then delete
+
+statement error (42601)
+merge into t using s on t.id = s.id
+
+statement error (42P01)
+merge into nothing using s on true when matched then delete
+
+statement error (42P01)
+merge into t using nothing on true when matched then delete
+
+statement error (42703)
+merge into t using s on t.nothing = s.id when matched then delete
+
+statement error (42703)
+merge into t using s on t.id = s.id when matched then update set nothing = 1
+
+statement error (42703)
+merge into t using s on t.id = s.id when not matched then insert (id, nothing) values (1, 2)
+
+statement error (42601)
+merge into t using s on t.id = s.id when not matched then insert (id, v) values (1)
+
+statement error (42601)
+merge into t using s on t.id = s.id when not matched then insert (id) values (1, 2)
+
+statement error (42701)
+merge into t using s on t.id = s.id when not matched then insert (id, id) values (1, 2)
+
+statement error (428C9)
+merge into t using s on t.id = s.id when not matched then insert (id, n) values (s.id, 5)
+
+statement error (42804)
+merge into t using s on t.id = s.id when matched and s.v then delete
+
+statement error (22P02)
+merge into t using s on t.id = s.id when matched then update set v = 'abc'
+
+statement error (22P02)
+merge into t using s on t.id = s.id when not matched then insert (id, v) values (s.id, 'abc')
+
+statement ok
+merge into t using s on t.id = s.id when not matched then insert (id, v) values (s.id, '12')
+
+query ?
+select id, v from t order by id
+----
+1 12
+2 12
+3 12
+4 1
+5 50
+6 60
+7 12
+8 12
+14 700
+
+statement ok
+with x as (select 4 as id, 44 as v union all select 40, 400) merge into t using x on t.id = x.id when matched then update set v = x.v when not matched then insert (id, v) values (x.id, x.v)
+
+query ?
+select id, v from t order by id
+----
+1 12
+2 12
+3 12
+4 44
+5 50
+6 60
+7 12
+8 12
+14 700
+40 400
+
+statement ok
+with s as (select 5 as id, 55 as v) merge into t using s on t.id = s.id when matched then update set v = s.v, note = default
+
+query ?
+select id, v, note from t order by id
+----
+1 12 none
+2 12 none
+3 12 none
+4 44 none
+5 55 none
+6 60 none
+7 12 none
+8 12 none
+14 700 "from 14"
+40 400 none
+
+query ?
+select id, v from t order by id
+----
+1 12
+2 12
+3 12
+4 44
+5 55
+6 60
+7 12
+8 12
+14 700
+40 400
+
+statement ok
+merge into t using s on t.id = s.id and s.what = 'new' when matched and exists (select 1 from s x where x.v > 600) then update set v = (select max(v) from s) when not matched then do nothing
+
+query ?
+select id, v from t order by id
+----
+1 12
+2 12
+3 12
+4 44
+5 55
+6 60
+7 700
+8 700
+14 700
+40 400
+
+statement ok
+create table c (a int, b int, v text, primary key (a, b), unique (v), check (a < 100))
+
+statement ok
+insert into c values (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z')
+
+statement ok
+merge into c using (values (1, 1, 'q'), (5, 5, 'x')) n (a, b, v) on c.a = n.a and c.b = n.b when matched then update set v = n.v when not matched then insert values (n.a, n.b, n.v)
+
+query ?
+select * from c order by 1, 2
+----
+1 1 q
+1 2 y
+2 1 z
+5 5 x
+
+statement ok
+merge into c using (values (1, 2), (6, 6)) n (a, b) on c.a = n.a and c.b = n.b when matched then delete when not matched then insert values (n.a, n.b, 'y')
+
+query ?
+select * from c order by 1, 2
+----
+1 1 q
+2 1 z
+5 5 x
+6 6 y
+
+statement error (23514)
+merge into c using (values (7, 7)) n (a, b) on c.a = n.a when not matched then insert values (n.a + 100, n.b, 'w')
+
+statement error (23505)
+merge into c using (values (7, 7)) n (a, b) on c.a = n.a when not matched then insert values (n.a, n.b, 'z')
+
+statement error (23505)
+merge into c using (values (1, 1)) n (a, b) on c.a = n.a when matched then update set a = 2
+
+statement ok
+merge into c using (values (1, 1)) n (a, b) on c.a = n.a when matched then update set a = 3, b = c.b + 1
+
+query ?
+select * from c order by 1, 2
+----
+2 1 z
+3 2 q
+5 5 x
+6 6 y
+
+statement ok
+create table p (id int primary key)
+
+statement ok
+create table f (id int primary key, p int references p on delete cascade)
+
+statement ok
+insert into p values (1), (2), (3)
+
+statement ok
+insert into f values (1, 1), (2, 2)
+
+statement ok
+merge into p using (values (1), (4)) n (id) on p.id = n.id when matched then delete when not matched then insert values (n.id)
+
+query ?
+select * from p order by 1
+----
+2
+3
+4
+
+query ?
+select * from f order by 1
+----
+2 2
+
+statement error (23503)
+merge into f using (values (9, 9)) n (id, p) on f.id = n.id when not matched then insert values (n.id, n.p)
+
+statement ok
+begin
+
+statement ok
+merge into p using (values (1), (4)) n (id) on p.id = n.id when matched then delete when not matched then insert values (n.id)
+
+statement ok
+merge into p using (values (1), (4)) n (id) on p.id = n.id when matched then delete when not matched then insert values (n.id)
+
+query ?
+select * from p order by 1
+----
+2
+3
+4
+
+statement ok
+rollback
+
+statement ok
+begin read only
+
+statement ok
+merge into p using (values (1)) n (id) on p.id = n.id when matched then do nothing
+
+statement ok
+rollback
+
+statement ok
+create view vt as select * from p
+
+statement error (0A000)
+merge into vt using (values (1)) n (id) on vt.id = n.id when matched then delete
+
+statement ok
+merge into p using vt on p.id = vt.id when matched then delete
+
+query ?
+select * from p
+----
+
+statement ok
+create table k (a int, b int)
+
+statement ok
+insert into k values (1, 1), (1, 1), (2, 2)
+
+statement ok
+merge into k using (values (1), (3)) n (a) on k.a = n.a when matched then update set b = b + 1 when not matched then insert values (n.a, 0)
+
+query ?
+select * from k order by a, b
+----
+1 2
+1 2
+2 2
+3 0
+
+statement ok
+prepare m (int, int) as merge into k using (select $1 as a, $2 as b) n on k.a = n.a when matched then update set b = n.b when not matched then insert values (n.a, n.b)
+
+statement ok
+execute m (3, 33)
+
+statement ok
+execute m (4, 44)
+
+query ?
+select * from k order by a, b
+----
+1 2
+1 2
+2 2
+3 33
+4 44
+
+statement ok
+merge into k using generate_series(3, 5) as g on k.a = g when matched then update set b = g when not matched then insert values (g, -g)
+
+query ?
+select * from k order by a, b
+----
+1 2
+1 2
+2 2
+3 3
+4 4
+5 -5
+
+statement error (21000)
+merge into k using k as o on k.a = o.a + 1 when matched then update set b = o.b when not matched and o.a > 3 then insert values (o.a * 10, o.b)
+
+query ?
+select * from k order by a, b
+----
+1 2
+1 2
+2 2
+3 3
+4 4
+5 -5
+
+statement ok
+merge into k using (select 5 a) o on k.a = o.a when matched then delete
+
+statement ok
+create table g (id int generated by default as identity primary key, v int unique, w int default 5)
+
+statement ok
+merge into g using (values (1), (2)) s (v) on g.v = s.v when not matched then insert (v) values (s.v)
+
+statement ok
+merge into g using (values (1), (2)) s (v) on g.v = s.v when matched then update set v = s.v + 10 when not matched then insert (id, v) values (default, s.v)
+
+statement ok
+merge into g using (values (3)) s (v) on g.v = s.v when not matched then insert values (default, s.v)
+
+statement error (42601)
+merge into g using (values (3)) s (v) on g.v = s.v when matched then do nothing when matched then delete
+
+statement ok
+merge into only g using (select 1) on g.v = 3 when matched then update set (v, w) = (30, 6)
+
+query ?
+select * from g order by id
+----
+1 11 5
+2 12 5
+3 30 6
+
+statement ok
+begin isolation level repeatable read
+
+statement ok
+merge into g using (values (30), (40)) s (v) on g.v = s.v when matched then update set w = 1 when not matched then insert (v) values (s.v)
+
+statement ok
+merge into g using (values (30), (40)) s (v) on g.v = s.v when matched then update set w = g.w + 1 when not matched then insert (v) values (s.v)
+
+statement ok
+commit
+
+query ?
+select * from g order by id
+----
+1 11 5
+2 12 5
+3 30 2
+4 40 6
+
+# The values of an INSERT are for one row
+statement error (42803)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (max(s.a), 1)
+
+statement error (42P20)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (row_number() over (), 1)
+
+statement error (0A000)
+merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then insert values (generate_series(1, 2), 1)
+
+# A condition of one clause can be random
+statement ok
+merge into k using (values (70), (71)) s (a) on k.a = s.a when matched then do nothing when not matched and random() < 2 then insert values (s.a, (select max(x.id) from s x))
+
+query I
+select count(*) from k where a >= 70
+----
+2
+
+# A clause that does nothing has to be right too
+statement error (42703)
+merge into k using (values (70)) s (a) on k.a = s.a when matched and missing = 1 then do nothing
+
+statement error (42P01)
+merge into k using (values (70)) s (a) on k.a = s.a when not matched and k.a = 1 then do nothing
+
+statement error (42804)
+merge into k using (values (70)) s (a) on k.a = s.a when matched and s.a then do nothing
+
+# So do columns that get their default
+statement error (42703)
+merge into k using (values (90)) s (a) on k.a = s.a when not matched then insert (missing, a) values (default, s.a)
+
+statement error (42701)
+merge into k using (values (90)) s (a) on k.a = s.a when not matched then insert (a, a) values (default, s.a)

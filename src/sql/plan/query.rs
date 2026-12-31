@@ -180,11 +180,11 @@ pub(super) fn plan_body(
                 None => output_alias(e, &items, &binder).unwrap_or(e),
             };
             let before = binder.subqueries.len();
-            let (expr, ty) = binder.bind_output(e)?;
+            let key = binder.bind_key(e)?;
             if binder.subqueries.len() > before {
                 with_subqueries.push((e.clone(), keys.len()));
             }
-            keys.push(Typed { expr, ty: Some(ty) });
+            keys.push(key);
         }
         binder.grouping = Some(Grouping {
             keys,
@@ -208,6 +208,7 @@ pub(super) fn plan_body(
     for (e, name) in &items {
         let bound = binder.bind(e)?;
         stays.push(bound.ty.is_none() && !is_distinct && matches!(untyped, Untyped::Stays(_)));
+        let is_varchar = bound.is_varchar;
         let ty = bound.ty.or(types.get(output.len()).copied());
         let ty = ty.unwrap_or(Type::Text);
         output.push(match stays.last() {
@@ -217,6 +218,7 @@ pub(super) fn plan_body(
         columns.push(OutputColumn {
             name: name.clone(),
             ty,
+            is_varchar,
         });
     }
     let having = select.having.as_ref();
@@ -250,7 +252,7 @@ pub(super) fn plan_body(
                 && std::mem::take(&mut stays[index])
             {
                 let expr = std::mem::replace(&mut output[index], Expr::Column(0));
-                output[index] = binder.convert(Typed { expr, ty: None }, Type::Text, false)?;
+                output[index] = binder.convert(Typed::maybe(expr, None), Type::Text, false)?;
             }
         }
         *result = stays;

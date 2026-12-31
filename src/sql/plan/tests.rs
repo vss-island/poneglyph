@@ -1119,3 +1119,12 @@ fn a_query_gets_only_what_it_needs_from_the_row_around_it() {
     let count = place(within, "count");
     assert_eq!(args(within), [Expr::Outer(0), Expr::Column(count)]);
 }
+
+#[test]
+fn a_merge_has_no_columns() {
+    let on = "MERGE INTO items i USING items s ON i.id = s.id WHEN MATCHED";
+    for action in ["DELETE", "DO NOTHING"] {
+        let plan = plan(&format!("{on} THEN {action}"), &shop()).unwrap();
+        assert_eq!(plan.columns(), None, "{action}");
+    }
+}

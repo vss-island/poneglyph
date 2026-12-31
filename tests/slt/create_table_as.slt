@@ -333,3 +333,25 @@ INSERT INTO windowed VALUES ('abc', 1, 100)
 
 statement ok
 INSERT INTO windowed VALUES ('abc', 1000000, 99.99)
+
+# A varchar that was made a text has no limit
+statement ok
+create table short_names (n varchar(3))
+
+statement ok
+insert into short_names values ('abc')
+
+statement ok
+create table long_names as select n::text from short_names
+
+statement ok
+insert into long_names values ('abcdef')
+
+statement ok
+create table more_names as select n from (select n, row_number() over () from short_names) s
+
+statement error (22001)
+insert into more_names values ('abcdef')
+
+statement ok
+drop table short_names, long_names, more_names

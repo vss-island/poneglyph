@@ -242,7 +242,7 @@ impl Select {
             return Ok(());
         }
         let expr = std::mem::replace(&mut self.output[column], Expr::Column(0));
-        self.output[column] = binder.convert(Typed { expr, ty: from }, to, false)?;
+        self.output[column] = binder.convert(Typed::maybe(expr, from), to, false)?;
         Ok(())
     }
 

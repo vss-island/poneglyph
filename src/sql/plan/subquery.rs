@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
+use super::create_table_as::limit_of;
 use super::query::{Untyped, plan_query};
 use super::{Joined, Order, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::{Aggregate, Around};
@@ -82,6 +83,16 @@ pub(super) fn plan_source(
     plan_query(query, tables, params, around, Untyped::Gets(types))
 }
 
+/// What the readers of a query see. A comparison with a `char(n)` needs to know what is a `varchar`, so they have limits.
+pub(super) fn columns_of(select: &Select) -> Vec<Column> {
+    let columns = select.columns.iter().enumerate();
+    let columns = columns.map(|(index, c)| Column {
+        limit: limit_of(select, index),
+        ..Column::new(&c.name, c.ty)
+    });
+    columns.collect()
+}
+
 impl Derived {
     /// `names` are those of the first columns, if they get others.
     pub fn new(name: String, select: Select, names: Vec<String>) -> Result<Self, SqlError> {
@@ -93,12 +104,14 @@ impl Derived {
             );
             return Err(SqlError::new(code::BAD_REFERENCE, message));
         }
-        let mut names = names.into_iter();
-        let column = |c: &OutputColumn| Column::new(&names.next().unwrap_or(c.name.clone()), c.ty);
+        let mut columns = columns_of(&select);
+        for (column, name) in columns.iter_mut().zip(names) {
+            column.name = name;
+        }
         Ok(Self {
             name,
             view: None,
-            columns: select.columns.iter().map(column).collect(),
+            columns,
             select,
         })
     }
@@ -296,6 +309,12 @@ impl Select {
         self.visit(|e| found |= e.has(|e| matches!(e, Expr::Outer(_))));
         self.visit_sources(|select| found |= select.needs_outer());
         found
+    }
+
+    /// See [`Expr::fill_statement_time`].
+    pub fn fill_statement_time(&mut self, time: &Value) {
+        self.visit(|e| e.fill_statement_time(time));
+        self.visit_inner(|select| select.fill_statement_time(time));
     }
 
     /// Whether this, or a query within it, has something new every time.

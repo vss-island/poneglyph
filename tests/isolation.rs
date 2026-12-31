@@ -630,3 +630,84 @@ fn a_connection_that_ends_takes_its_transaction_with_it() {
     let found = setup.judge.run(&Read.sql()).unwrap();
     assert_eq!(rows_of(&found.rows), Rows::from([(1, 11), (2, 20)]));
 }
+
+/// Each client counts with `MERGE`, which adds to a row or makes it, and turns other rows on and off.
+#[test]
+fn merges_at_the_same_time_lose_nothing() {
+    const CLIENTS: usize = 6;
+    let dir = tempfile::TempDir::new().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 3).unwrap());
+    let mut connection = database.connect().unwrap();
+    for sql in [
+        "CREATE TABLE counts (id int PRIMARY KEY, n int NOT NULL)",
+        "CREATE TABLE lights (id int PRIMARY KEY)",
+    ] {
+        connection.run(sql).unwrap();
+    }
+    let count = "MERGE INTO counts c USING generate_series($1::int, $1 + 2) AS i ON c.id = i
+         WHEN MATCHED THEN UPDATE SET n = n + 1 WHEN NOT MATCHED THEN INSERT VALUES (i, 1)";
+    let switch = "MERGE INTO lights l USING generate_series($1::int, $1 + 2) AS i ON l.id = i
+         WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (i)";
+    let done: Vec<[Rows; 2]> = std::thread::scope(|scope| {
+        let work = |client: usize| {
+            let database = &database;
+            move || {
+                let mut rng = Rng(client as u64 + 1);
+                let mut connection = database.connect().unwrap();
+                let mut done = [Rows::new(), Rows::new()];
+                for _ in 0..150 {
+                    let first = rng.below(6) as i64;
+                    let kind = rng.below(2);
+                    let sql = [count, switch][kind].replace("$1", &first.to_string());
+                    let in_steps = rng.below(3) == 0;
+                    loop {
+                        if in_steps {
+                            connection.run("BEGIN").unwrap();
+                        }
+                        let result = connection.run(&sql).and_then(|answer| {
+                            assert_eq!(answer.count, 3);
+                            match in_steps {
+                                true => connection.run("COMMIT").map(|_| ()),
+                                false => Ok(()),
+                            }
+                        });
+                        let Err(e) = result else {
+                            break;
+                        };
+                        // Somebody else has changed a row, or inserted it.
+                        assert!(
+                            ["40001", "23505"].contains(&e.code.to_string().as_str()),
+                            "{e:?}"
+                        );
+                        let _ = connection.run("ROLLBACK");
+                    }
+                    for id in first..first + 3 {
+                        *done[kind].entry(id).or_default() += 1;
+                    }
+                }
+                done
+            }
+        };
+        let threads: Vec<_> = (0..CLIENTS).map(|n| scope.spawn(work(n))).collect();
+        let joined = threads.into_iter().map(|thread| thread.join().unwrap());
+        joined.collect()
+    });
+    let mut wanted = [Rows::new(), Rows::new()];
+    for (kind, rows) in done
+        .into_iter()
+        .flat_map(|done| done.into_iter().enumerate())
+    {
+        for (id, n) in rows {
+            *wanted[kind].entry(id).or_default() += n;
+        }
+    }
+    let [counts, mut lights] = wanted;
+    let found = connection.run("SELECT id, n FROM counts").unwrap().rows;
+    assert_eq!(rows_of(&found), counts);
+    lights.retain(|_, n| *n % 2 == 1);
+    let found = connection.run("SELECT id, 1 FROM lights").unwrap().rows;
+    assert_eq!(
+        rows_of(&found),
+        lights.into_keys().map(|id| (id, 1)).collect()
+    );
+}

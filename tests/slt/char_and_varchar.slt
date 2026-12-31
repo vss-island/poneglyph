@@ -1,0 +1,316 @@
+# Spaces at the end count for nothing when a char(n) is compared with a varchar(n), but they do with a text.
+
+statement ok
+CREATE TABLE spaced (id int PRIMARY KEY, c char(5), v varchar(10), t text)
+
+statement ok
+INSERT INTO spaced VALUES (1, 'ab', 'ab', 'ab'), (2, 'ab', 'ab   ', 'ab   '), (3, 'ab  ', 'ab ', 'ab '), (4, '', ' ', ' '), (5, 'a', 'a  b', 'a')
+
+query I
+SELECT id FROM spaced WHERE c = v ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM spaced WHERE v > c ORDER BY id
+----
+5
+
+query I
+SELECT id FROM spaced WHERE c = t ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM spaced WHERE v = t ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM spaced WHERE v BETWEEN c AND c ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM spaced WHERE c = 'ab '::varchar ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM spaced WHERE c IN ('ab '::varchar, 'x'::varchar(3)) ORDER BY id
+----
+1
+2
+3
+
+query II
+SELECT id, CASE c WHEN v THEN 1 ELSE 0 END FROM spaced ORDER BY id
+----
+1 1
+2 1
+3 1
+4 1
+5 0
+
+query II
+SELECT a.id, b.id FROM spaced a JOIN spaced b ON a.c = b.v AND a.id = b.id ORDER BY 1
+----
+1 1
+2 2
+3 3
+4 4
+
+query I
+SELECT id FROM spaced a WHERE EXISTS (SELECT 1 FROM spaced b WHERE b.c = a.v AND b.id = 1) ORDER BY id
+----
+1
+2
+3
+
+query TI
+SELECT v = c, count(*) FROM spaced GROUP BY c, v HAVING v = c ORDER BY v
+----
+t 1
+t 1
+t 1
+t 1
+
+# An index finds the same rows.
+statement ok
+CREATE INDEX spaced_v ON spaced (v)
+
+statement ok
+CREATE INDEX spaced_c ON spaced (c)
+
+query I
+SELECT id FROM spaced WHERE v = 'ab'::char(4) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM spaced WHERE c = 'ab '::varchar ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM spaced WHERE (c, id) = (v, 2)
+----
+2
+
+query I
+SELECT id FROM spaced GROUP BY id HAVING v = c ORDER BY id
+----
+1
+2
+3
+4
+
+# Also if the varchar comes from a subquery, a view or a WITH
+statement ok
+create table padded (c varchar(5), v int)
+
+statement ok
+create table fixed (c char(5) primary key, v int)
+
+statement ok
+insert into padded values ('ab ', 2), ('cd ', 3)
+
+statement ok
+insert into fixed values ('ab', 1)
+
+statement ok
+create view padded_view as select v, c from padded
+
+query I
+select count(*) from fixed join (select c from padded) p on fixed.c = p.c
+----
+1
+
+query I
+select count(*) from fixed join padded_view p on fixed.c = p.c
+----
+1
+
+query I
+with p as materialized (select * from padded) select count(*) from fixed join p on fixed.c = p.c
+----
+1
+
+query I
+select count(*) from fixed join (select c, count(*) from padded group by c) p on fixed.c = p.c
+----
+1
+
+query I
+select count(*) from fixed join (select c, row_number() over () from padded) p on fixed.c = p.c
+----
+1
+
+query I
+select count(*) from fixed join (select c::text from padded) p on fixed.c = p.c
+----
+0
+
+statement ok
+merge into fixed using padded p on fixed.c = p.c when matched then update set v = p.v when not matched then insert values (p.c, p.v)
+
+query TI
+select c, v from fixed order by v
+----
+"ab   " 2
+"cd   " 3
+
+statement ok
+drop view padded_view
+
+statement ok
+drop table padded, fixed
+
+# With USING
+statement ok
+create table u4 (c char(4), a int)
+
+statement ok
+create table u6 (c char(6), b int)
+
+statement ok
+create table uv (c varchar(6), v int)
+
+statement ok
+create table ut (c text, t int)
+
+statement ok
+insert into u4 values ('ab', 1), ('x', 2)
+
+statement ok
+insert into u6 values ('ab', 3)
+
+statement ok
+insert into uv values ('ab ', 4)
+
+statement ok
+insert into ut values ('ab', 5), ('x ', 6)
+
+query TIII
+select c || '|', a, b, t from u4 join u6 using (c) join ut using (c)
+----
+ab| 1 3 5
+
+query TII
+select c || '|', a, v from u4 natural join uv
+----
+ab| 1 4
+
+query TII
+select c || '|', v, a from uv join u4 using (c)
+----
+"ab |" 4 1
+
+query TII
+select c || '|', a, t from u4 full join ut using (c) order by a, t
+----
+ab| 1 5
+x| 2 NULL
+x| NULL 6
+
+query TII
+select c || '|', a, v from u4 full join uv using (c) order by a, v
+----
+ab| 1 4
+x| 2 NULL
+
+query TII
+select c || '|', b, a from u6 right join u4 using (c) order by a
+----
+ab| 3 1
+x| NULL 2
+
+statement ok
+drop table u4, u6, uv, ut
+
+# Each one of several is compared by itself
+query BBI
+select 'a '::text in ('x'::char(2), 'a '::varchar(5)), 'a '::text between 'a'::char(2) and 'a '::varchar(5), case 'a '::text when 'a'::char(2) then 1 when 'a '::varchar(5) then 2 else 0 end
+----
+t t 2
+
+statement ok
+create table six (v varchar(5), w varchar(5), c char(5), t text)
+
+statement ok
+insert into six values ('a ', 'a', 'a', 'a '), ('a ', 'a ', 'b', 'a'), ('a ', 'a', 'b', 'a')
+
+query BBBBBB
+select v in (c, w), v in (c, t), v not in (c, w), t in (c, v), c in (v, t), v in (w, t) from six order by c, w desc
+----
+t t f t t t
+t f f f f t
+f f t f f f
+
+query BBII
+select v between c and w, v between c and t, case v when c then 1 when w then 2 else 0 end, case v when t then 1 when c then 2 else 0 end from six order by c, w desc
+----
+f t 1 1
+f f 2 0
+f f 0 0
+
+query B
+select v::text = c from six group by v, c order by c
+----
+f
+f
+
+query T
+select nullif('ab '::varchar(5), 'x'::char(5)) || '|'
+----
+ab|
+
+statement ok
+drop table six
+
+query B
+select (select 'ab ')::varchar(5) = 'ab'::char(5) group by (select 'ab ')::varchar(5)
+----
+t
+
+statement ok
+create table va (k varchar(5))
+
+statement ok
+create table ca (k char(5))
+
+statement ok
+insert into va values ('ab ')
+
+statement ok
+insert into ca values ('ab')
+
+query I
+select count(*) from va full join ca using (k) join ca as d using (k)
+----
+1
+
+statement ok
+create table beside as select v.k from va v, unnest(array[v.k]) u
+
+statement error (22001)
+insert into beside values ('abcdef')
+
+statement ok
+drop table va, ca, beside
