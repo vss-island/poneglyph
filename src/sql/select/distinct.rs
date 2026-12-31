@@ -13,8 +13,8 @@ pub(super) struct Distinct {
     size: usize,
 }
 
-/// The sets can be half empty, and have one more byte for each value.
-const SIZE_OF_INTEGER: usize = 2 * size_of::<i64>() + 2;
+/// The sets have one more byte for each place, and right after they have grown, only 7 of 16 places are taken.
+const SIZE_OF_INTEGER: usize = ((size_of::<i64>() + 1) * 16).div_ceil(7);
 
 impl Distinct {
     pub fn insert(&mut self, value: Cow<Value>) {

@@ -258,7 +258,7 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
   there is a partner. If there are at most three rows, each still looks for itself, and stops at the first one that it finds. That goes
   for up to 100 rows if an index helps with the other conditions.
 - **An index is enough by itself** also in queries of several tables, unless something has changed since the time that they read.
-- **`OFFSET` counts the rows that it leaves out** without reading more than their keys, or what the condition needs. That takes the
+- **`OFFSET` counts the rows that it leaves out** without reading more than their keys, or what the condition and computed values need. That takes the
   shards in the common order of their rows, and lets others have them every 0.2 ms.
 - **A page in the order of the key or an index** reads only as many rows as it has, from all shards together.
 - **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.

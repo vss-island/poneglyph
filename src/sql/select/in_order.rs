@@ -352,8 +352,8 @@ struct Next<'a> {
 }
 
 impl Next<'_> {
-    /// Goes to the next row.
-    fn go_on(&mut self) -> Result<Step, SqlError> {
+    /// Goes to the next row. There can be many keys without one, so this can take too long too.
+    fn go_on(&mut self, pace: &Pace) -> Result<Step, SqlError> {
         self.key.clear();
         match &mut self.rows {
             Rows::OfTable(rows) => loop {
@@ -361,6 +361,9 @@ impl Next<'_> {
                     return Ok(Step::End);
                 };
                 let Some((posted_at, row)) = found.row else {
+                    if pace.is_over() {
+                        return Err(took_too_long());
+                    }
                     continue;
                 };
                 self.key.extend_from_slice(found.key);
@@ -455,7 +458,7 @@ pub(super) fn read(
             row: Vec::new(),
             posted_at: None,
         };
-        match source.go_on()? {
+        match source.go_on(pace)? {
             Step::Row => sources.push(source),
             Step::End => {}
             Step::Cut => return Ok(None),
@@ -470,7 +473,7 @@ pub(super) fn read(
         if pace.is_over_after(source.key.len() + source.row.len()) {
             return Err(took_too_long());
         }
-        match source.go_on()? {
+        match source.go_on(pace)? {
             Step::Row => {}
             Step::End => drop(sources.swap_remove(next)),
             Step::Cut => return Ok(None),
