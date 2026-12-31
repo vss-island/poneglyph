@@ -361,7 +361,7 @@ impl Ledger {
         Option<Changed>,
         oneshot::Receiver<Result<CommitReceipt, Reject>>,
     ) {
-        let shard = transaction.coordinator(self.shard_count());
+        let shard = self.places().coordinator(&transaction);
         let has_copies = self.places().has_copies();
         let changed = has_copies.then(|| Changed::by(&transaction, &self.recent));
         let (channel, reply) = oneshot::channel();
@@ -392,7 +392,7 @@ impl Ledger {
 
     /// The same, but nobody hears of the outcome.
     pub(crate) fn commit_unseen(&self, transaction: Transaction) {
-        let shard = transaction.coordinator(self.shard_count());
+        let shard = self.places().coordinator(&transaction);
         self.send(
             shard,
             transaction,

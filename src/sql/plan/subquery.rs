@@ -148,6 +148,7 @@ impl Select {
             limit: None,
             offset: None,
             subqueries: Vec::new(),
+            first_of_each: None,
         }
     }
 

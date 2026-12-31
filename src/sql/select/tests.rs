@@ -12,6 +12,7 @@ use super::access::*;
 use super::subquery::Answer;
 use super::*;
 use crate::indexes::{self, Index};
+use crate::sql::plan::FirstOfEach;
 
 /// A `UNION ALL` reads no more rows of a query than it can need.
 #[test]
@@ -1049,6 +1050,157 @@ fn a_scan_of_several_shards_can_pause() {
             rows.iter().map(|r| line(r)).collect::<Vec<_>>(),
             ["1 40", "3 40"]
         );
+    }
+}
+
+/// The first rows for each of several values come from the places where they are first, and nothing after them is read.
+#[test]
+fn a_scan_stops_after_the_first_rows_of_each_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 2).unwrap());
+    let mut connection = db.connect().unwrap();
+    let long = "x".repeat(2 * indexes::MAX_VALUES);
+    let rows = (0..300).map(|id| {
+        let (a, b) = (id % 7, id * 37 % 101);
+        // Some entries of the last index are cut off.
+        let text = if a == 3 { &long[..] } else { "x" };
+        match id % 10 {
+            0 => format!("({id}, {a}, NULL, '{text}{b}')"),
+            _ => format!("({id}, {a}, {b}, '{text}{b}')"),
+        }
+    });
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    // With the second key, all rows with the same value are on one shard.
+    for (table, key) in [("t", "id"), ("u", "a, id")] {
+        let sql = format!(
+            "CREATE TABLE {table} (id int, a int, b int, s text, PRIMARY KEY ({key})); \
+             CREATE INDEX {table}_b ON {table} (a, b); CREATE INDEX {table}_s ON {table} (a, s); \
+             INSERT INTO {table} VALUES {rows}"
+        );
+        connection.run(&sql).unwrap();
+    }
+    let before = db.ledger.time_to_read().unwrap();
+    let count = db.ledger.shard_count();
+    let own = OwnRows::default();
+    // The values that are next to each other must not become one place.
+    let query = |table: &str, rest: &str| {
+        let sql = format!("SELECT a, id, b, s FROM {table} WHERE a IN (1, 2, 3, 5) {rest}");
+        select(&sql, &db.catalog())
+    };
+    for (table, rest, order, most, places) in [
+        ("t", "", "a, b DESC, id DESC", 3, Some(4)),
+        ("t", "", "b, id", 2, Some(4)),
+        ("t", "AND id % 2 = 0", "b DESC, id DESC", 4, Some(4)),
+        ("t", "AND b < 50", "b DESC", 3, Some(4)),
+        ("t", "", "id DESC", 5, None),
+        ("u", "", "id DESC", 5, Some(4)),
+        ("u", "", "b DESC, id DESC", 3, Some(4)),
+        ("t", "", "s DESC, id DESC", 3, Some(4)),
+        ("t", "", "", 1, Some(4)),
+        ("t", "", "b, id DESC", 3, None),
+        ("t", "", "b NULLS FIRST", 3, None),
+        ("t", "", "b + 1", 3, None),
+    ] {
+        let of_all = query(table, rest);
+        let sorted = match order {
+            "" => query(table, rest),
+            order => query(table, &format!("{rest} ORDER BY {order}")),
+        };
+        let columns = sorted.order.iter().map(|o| Order {
+            by: SortKey::Expr(match &o.by {
+                SortKey::Output(index) => sorted.output[*index].clone(),
+                SortKey::Expr(e) => e.clone(),
+            }),
+            ..o.clone()
+        });
+        let first = Arc::new(Select {
+            first_of_each: Some(Arc::new(FirstOfEach {
+                columns: vec![1],
+                order: columns.collect(),
+                most,
+            })),
+            ..of_all.clone()
+        });
+        let choice = choose_places(table_of(&first), &first, None, None);
+        let found = choice.first_of_each.map(|_| choice.accesses.len());
+        assert_eq!(found, places, "{order}");
+        if places.is_none() {
+            continue;
+        }
+        let of_all = Arc::new(of_all);
+        for (at, step) in [
+            (ReadAt::Latest, 1_000),
+            (ReadAt::AsOf(before), 1_000),
+            (ReadAt::AsOf(before), 1),
+            (ReadAt::AsOf(before), 7),
+        ] {
+            if let ReadAt::AsOf(_) = at {
+                // So this has to look at what was there before.
+                let sql = format!("UPDATE {table} SET b = b + 1 WHERE id % 5 = 1");
+                connection.run(&sql).unwrap();
+            }
+            let read = |select: &Arc<Select>| {
+                let places = Places::find(table_of(select), select, None, None, None, &own, count);
+                let scans = places.unwrap().scans(select, None, at, None, false);
+                let of_shard = |(shard, scan): &(ShardId, Arc<Scan>)| {
+                    let mut running = Running::new(scan.clone());
+                    let look = |running: &mut Running| {
+                        looked_up(30_000, || {
+                            let look = |state: &State, _| running.look(state, &Pace::rows(step));
+                            db.ledger.look_at(*shard, &Scope::All, look).ok()
+                        })
+                    };
+                    while look(&mut running).expect("it is only busy").is_none() {}
+                    let rows = merge(select, vec![running.end().unwrap()], None);
+                    rows.unwrap()
+                };
+                scans.iter().map(of_shard).collect::<Vec<_>>()
+            };
+            for (mut all, mut found) in read(&of_all).into_iter().zip(read(&first)) {
+                // What decides about the order, without those that have to be read because their entries are cut off.
+                let keys = |rows: &mut Vec<Vec<Value>>| {
+                    let mut keys = Vec::new();
+                    for a in [1, 2, 3, 5] {
+                        let mut own: Vec<_> =
+                            rows.iter().filter(|r| r[0] == Value::Int(a)).collect();
+                        own.sort_by(|x, y| {
+                            let differ = sorted.order.iter().map(|o| {
+                                let by = match &o.by {
+                                    SortKey::Output(index) => *index,
+                                    SortKey::Expr(Expr::Column(column)) => [1, 0, 2, 3][*column],
+                                    SortKey::Expr(_) => unreachable!("it is no column"),
+                                };
+                                part::compare(&x[by], &y[by], o.descending, o.nulls_first)
+                            });
+                            differ.fold(Ordering::Equal, Ordering::then)
+                        });
+                        keys.push(own.into_iter().take(most).cloned().collect::<Vec<_>>());
+                    }
+                    keys
+                };
+                let len = found.len();
+                let values = all.iter().map(|row| row[0].to_text(Type::Int4));
+                let values = values.collect::<HashSet<_>>().len();
+                let (all, found) = (keys(&mut all), keys(&mut found));
+                match order {
+                    "" => {}
+                    "b DESC" => {
+                        let values = |rows: Vec<Vec<Vec<Value>>>| -> Vec<_> {
+                            rows.into_iter()
+                                .flatten()
+                                .map(|row| row[2].clone())
+                                .collect()
+                        };
+                        assert_eq!(values(found), values(all), "{order} {step}");
+                    }
+                    _ => assert_eq!(found, all, "{order} {step}"),
+                }
+                match order.starts_with('s') {
+                    true => assert!(len < 55),
+                    false => assert_eq!(len, values * most, "{order} {step}"),
+                }
+            }
+        }
     }
 }
 

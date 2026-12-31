@@ -106,6 +106,7 @@ struct Machines {
 impl Machines {
     fn new(seed: u64, shards: usize, memory: usize) -> Self {
         let mut c = Cluster::with_memory(seed, shards, memory);
+        c.goes_anywhere = goes_anywhere(seed);
         for shard in &mut c.shards {
             shard.close_log().unwrap(); // Only a log without copies has space ahead.
         }

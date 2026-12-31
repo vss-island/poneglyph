@@ -84,6 +84,9 @@ ORDER BY name;
 - Another one has one result for each different list of the values that it uses. For up to 3 of these, it runs for each. For more, it
   reads its tables only once, and looks up up to 10,000 values by the primary key or an index. That needs memory for what it reads, or
   only for the sums if all it does with the columns around it is to compare them by `=`.
+- With `ORDER BY` and `LIMIT`, or only `LIMIT`, it reads no more than the first rows for each of these lists from each shard. That needs an
+  index, or a primary key, on the columns that it compares by `=` and then on those that it sorts by. An example is `(account, id)` for the last
+  entries of each account. Other conditions can only be about its own table.
 - It also runs for each of these lists if the primary key or an index finds the rows of each one faster by its order or by a condition
   other than `=`, as for the last price before a day.
 - It still runs for each of these lists if there isn't enough memory for that, if it has another such subquery within it, or if a query in

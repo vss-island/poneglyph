@@ -39,6 +39,8 @@ pub(crate) struct Scan {
     pub(super) is_whole: bool,
     /// The range leaves out rows that the filter doesn't, so without the index this would find too many.
     pub(super) needs_index: bool,
+    /// Of each access, only so many rows are needed, the first ones in this direction.
+    pub(super) first_of_each: Option<(usize, Direction)>,
     /// That of the statement, if it runs on this node.
     #[serde(skip)]
     pub(super) interrupt: Option<Interrupt>,
@@ -63,6 +65,7 @@ impl Scan {
             limit: None,
             offset: None,
             subqueries: Vec::new(),
+            first_of_each: None,
         };
         Self {
             select: Arc::new(select),
@@ -75,6 +78,7 @@ impl Scan {
             hidden: HashSet::new(),
             is_whole: false,
             needs_index: false,
+            first_of_each: None,
             interrupt: None,
         }
     }
@@ -163,9 +167,11 @@ pub(crate) struct Running {
     /// The access that is being read, and how far.
     access: usize,
     seen: Seen,
+    /// How many rows it has found there.
+    found: usize,
     /// The shard can't use the index, so this looks at everything.
     without_index: bool,
-    /// Whether the values of an entry were cut off, so that the order of the entries says nothing.
+    /// Whether the values of an entry in this access were cut off, so that the order of the entries says nothing.
     is_cut: bool,
     /// Whether the entries of the index are read as they are now, because nothing is newer.
     by_entries: bool,
@@ -229,6 +235,26 @@ enum Step {
     Pause(Seen),
 }
 
+/// How many rows of one access are enough, see [`Scan::first_of_each`].
+struct Limit<'a> {
+    most: Option<usize>,
+    found: &'a mut usize,
+    /// See [`Running::is_cut`]. Then the first ones may come later.
+    is_cut: &'a mut bool,
+}
+
+impl Limit<'_> {
+    /// Notes how many rows there were before the last one, and are now. Returns whether that is enough.
+    fn is_reached(&mut self, before: usize, now: usize) -> bool {
+        let Some(most) = self.most else {
+            return false;
+        };
+        // Without `most`, a part can also leave out some again.
+        *self.found += now - before;
+        *self.found >= most && !*self.is_cut
+    }
+}
+
 impl Running {
     pub fn new(scan: Arc<Scan>) -> Self {
         Self {
@@ -238,6 +264,7 @@ impl Running {
             has_others: false,
             access: 0,
             seen: Seen::Nothing,
+            found: 0,
             without_index: false,
             is_cut: false,
             by_entries: false,
@@ -392,6 +419,7 @@ impl Running {
         if !std::mem::replace(&mut self.has_begun, true) {
             self.access = 0;
             self.seen = Seen::Nothing;
+            self.found = 0;
             self.is_cut = false;
             self.without_index = false;
             part.has_new_index |= state.has_other_indexes(table.number, &table.indexes);
@@ -421,9 +449,13 @@ impl Running {
         let direction = scan
             .direction
             .filter(|_| accesses.len() == 1 && !self.without_index);
+        let first_of_each = scan.first_of_each.filter(|_| !self.without_index);
+        let most = first_of_each.map(|(most, _)| most);
+        let reads_in = direction.or(first_of_each.map(|(_, direction)| direction));
+        let reads_in = reads_in.unwrap_or(Direction::Ascending);
         let mut near = match accesses.first() {
             Some(Access::Index { index, .. }) if self.by_entries => {
-                let direction = direction.unwrap_or(Direction::Ascending);
+                let direction = reads_in;
                 let rows = state.rows_near(table.number, direction);
                 Some((state.entries_near(*index, direction), rows))
             }
@@ -431,20 +463,26 @@ impl Running {
         };
         while let Some(access) = accesses.get(self.access) {
             part.is_ordered = direction.is_some() && !self.is_cut;
-            let direction = direction.unwrap_or(Direction::Ascending);
-            let place = (access, direction, &self.seen);
+            let place = (access, reads_in, &self.seen);
+            let mut limit = Limit {
+                most,
+                found: &mut self.found,
+                is_cut: &mut self.is_cut,
+            };
             let step = if let Some((entries, rows)) = &mut near {
                 let covering = self.covering.as_mut().and_then(Option::as_mut);
                 let is_last = self.access + 1 == accesses.len();
                 let entries = (entries, is_last, rows);
-                scan.add_entries(entries, covering, place, part, &mut self.is_cut, pace)?
+                scan.add_entries(entries, covering, place, part, &mut limit, pace)?
             } else {
-                scan.add(state, at, place, part, &mut self.is_cut, pace)?
+                scan.add(state, at, place, part, &mut limit, pace)?
             };
             match step {
                 Step::Done => {
                     self.access += 1;
                     self.seen = Seen::Nothing;
+                    self.found = 0;
+                    self.is_cut = false;
                 }
                 Step::Full => return Ok(true),
                 Step::Pause(seen) => {
@@ -510,7 +548,7 @@ impl Scan {
         mut covering: Option<&mut Covering>,
         (access, direction, seen): (&Access, Direction, &Seen),
         part: &mut Part<Arc<Select>>,
-        is_cut: &mut bool,
+        limit: &mut Limit<'_>,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
         let Access::Index { range, .. } = access else {
@@ -524,6 +562,7 @@ impl Scan {
         entries.go_to(&range, is_last)?;
         while let Some(found) = entries.next()? {
             let mut size = found.entry.len();
+            let before = part.len();
             let progress = if self.hidden.contains(found.row_key) {
                 Progress::More
             } else if let Some(covering) = covering.as_mut().filter(|_| !found.is_cut) {
@@ -534,7 +573,7 @@ impl Scan {
                 part.add(&row)?
             } else {
                 if found.is_cut {
-                    *is_cut = true;
+                    *limit.is_cut = true;
                     part.is_ordered = false;
                 }
                 let add = |at, row: &[u8]| {
@@ -546,6 +585,9 @@ impl Scan {
             };
             if progress.is_full() {
                 return Ok(Step::Full);
+            }
+            if limit.is_reached(before, part.len()) {
+                return Ok(Step::Done);
             }
             if pace.is_over_after(size) {
                 return Ok(Step::Pause(Seen::Rows(found.entry.into())));
@@ -561,7 +603,7 @@ impl Scan {
         at: Time,
         (access, direction, seen): (&Access, Direction, &Seen),
         part: &mut Part<Arc<Select>>,
-        is_cut: &mut bool,
+        limit: &mut Limit<'_>,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
         let table = self.table();
@@ -581,10 +623,11 @@ impl Scan {
                 for found in state.rows_by_index(*index, at, &range, direction)? {
                     let found = found?;
                     if found.is_cut {
-                        *is_cut = true;
+                        *limit.is_cut = true;
                         part.is_ordered = false;
                     }
                     let size = found.row.as_ref().map_or(0, |(_, row)| row.value.len());
+                    let before = part.len();
                     if let Some((key, row)) = found.row
                         && !self.hidden.contains(&key)
                         && part
@@ -592,6 +635,9 @@ impl Scan {
                             .is_full()
                     {
                         return Ok(Step::Full);
+                    }
+                    if limit.is_reached(before, part.len()) {
+                        return Ok(Step::Done);
                     }
                     if pace.is_over_after(size) {
                         return Ok(Step::Pause(Seen::Rows(found.entry)));
@@ -610,11 +656,15 @@ impl Scan {
                 }
                 let mut rows = state.rows_at(table.number, at, &range, direction)?;
                 while let Some(PastRow { key, row }) = rows.next()? {
+                    let before = part.len();
                     if let Some((posted_at, row)) = row
                         && !(has_hidden && self.hidden.contains(key))
                         && part.add_stored(table, row, Some(posted_at))?.is_full()
                     {
                         return Ok(Step::Full);
+                    }
+                    if limit.is_reached(before, part.len()) {
+                        return Ok(Step::Done);
                     }
                     if pace.is_over_after(row.map_or(0, |(_, row)| row.len())) {
                         return Ok(Step::Pause(Seen::Rows(key.into())));

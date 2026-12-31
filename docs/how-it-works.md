@@ -33,6 +33,9 @@ something, it asks the leader. And if somebody else has just deleted the row, th
 Before a later statement of the transaction could look at the row, the leader is asked after all, and the change is made again with what
 it says (`src/sql/session/guesses.rs`). So clients of different nodes that take turns don't disturb each other.
 
+If a transaction has rows on several shards, one of these shards coordinates it. That can be any of them, so a node takes one that it leads
+itself, if there is one (`Places::coordinator` in `src/actor.rs`). It saves a way to another node and back.
+
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
 don't have to agree for that, and `src/shard.rs` describes how it works.

@@ -575,6 +575,23 @@ impl Places {
         }
     }
 
+    /// The shard that should coordinate a transaction. One on this node saves the way to another one and back.
+    pub fn coordinator(&self, transaction: &Transaction) -> ShardId {
+        let places = self.read();
+        let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
+        let count = count.expect("that many shards");
+        let first = transaction.coordinator(count);
+        let is_here = |shard: &ShardId| {
+            let place = &places[usize::from(shard.0)];
+            place.is_running && matches!(place.at, At::Here(_))
+        };
+        if is_here(&first) {
+            return first;
+        }
+        let some = transaction.writes.iter().take(MAX_WRITES_HERE);
+        some.map(|w| w.shard(count)).find(is_here).unwrap_or(first)
+    }
+
     /// Commits a transaction on the shard that must coordinate it. If the shard has stopped,
     /// `reply_to` is dropped without an answer.
     ///
@@ -1921,6 +1938,30 @@ mod tests {
         fn truncate(&mut self, len: u64) -> io::Result<()> {
             self.0.truncate(len)
         }
+    }
+
+    #[test]
+    fn a_shard_on_this_node_coordinates_if_there_is_one() {
+        let count = ShardCount::new(3).unwrap();
+        let actors = ActorSystem::start::<File>(Vec::new(), count, Vec::new(), None).unwrap();
+        let places = actors.places();
+        let coordinator = |shards: &[usize]| {
+            let writes = shards.iter().map(|shard| insert(*shard, 1, 1));
+            places.coordinator(&all_of(Vec::from_iter(writes))).0
+        };
+        assert_eq!(coordinator(&[2, 0, 1]), 2);
+        for shard in [0, 1] {
+            let mut places = places.write();
+            (places[shard].at, places[shard].is_running) = (At::Here(channel().0), true);
+        }
+        assert_eq!(coordinator(&[2, 1, 0]), 1);
+        assert_eq!(coordinator(&[0, 1]), 0);
+        assert_eq!(coordinator(&[2]), 2);
+        // It could not answer.
+        places.write()[1].is_running = false;
+        assert_eq!(coordinator(&[2, 1, 0]), 0);
+        assert_eq!(coordinator(&[2, 1]), 2);
+        assert_eq!(coordinator(&[]), 0);
     }
 
     /// The news that it has stopped on the old node may come later, or never.

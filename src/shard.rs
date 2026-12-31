@@ -11,8 +11,8 @@
 //!
 //! # Transactions across shards
 //!
-//! Each row is on the shard that its key belongs to, which knows whether the key is taken. The shard of
-//! the first write coordinates.
+//! Each row is on the shard that its key belongs to, which knows whether the key is taken. One of
+//! these shards coordinates, best one on the client's node.
 //!
 //! 1. The coordinator checks its part, holds it in memory and sends every other shard its part.
 //! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.

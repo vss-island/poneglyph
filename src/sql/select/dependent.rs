@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::subquery::{Answer, answer_alone, answer_one, is_of_values, to_answer};
 use super::*;
 use crate::sql::catalog::encode_row;
-use crate::sql::plan::{Joined, Subquery, SubqueryKind};
+use crate::sql::plan::{FirstOfEach, Joined, Subquery, SubqueryKind};
 
 /// Up to this many lists of values, a subquery runs for each by itself. So it can use indexes for all of its
 /// conditions, and reads no more than it needs.
@@ -469,7 +469,8 @@ impl<'a> Run<'a> {
             && !dependent.is_random
             && let Some(mut batch) = Batch::of(select, *kind)
             && {
-                batch.is_slow_to_find = finds_faster_alone(self.db, select, args)?;
+                batch.is_slow_to_find =
+                    !batch.stops_early(args) && finds_faster_alone(self.db, select, args)?;
                 !batch.is_slow_to_find || args.len() > MAX_FINDING
             }
         {
@@ -658,23 +659,42 @@ struct Batch {
     kind: SubqueryKind,
 }
 
-/// What is enough to know the result, if a subquery has nothing left to do with the rows that it has read.
+/// What is enough to know the result, if a subquery has little left to do with the rows that it has read.
 enum Quick {
     /// Whether there is a row.
     Exists,
     /// The value of this in its only row.
     Value(Expr),
+    /// Some of the rows in an order.
+    Sorted {
+        /// The columns that decide about it, and then as in [`Order`] whether each is descending and has null first.
+        order: Vec<(usize, bool, bool)>,
+        output: Vec<Expr>,
+        offset: usize,
+        most: usize,
+        kind: SubqueryKind,
+    },
+}
+
+/// The number of rows in LIMIT or OFFSET.
+fn count_in(e: &Expr) -> Option<usize> {
+    match e.constant()? {
+        Ok(Value::Int(n)) => usize::try_from(n).ok(),
+        _ => None,
+    }
 }
 
 impl Quick {
     fn of(rest: &Select, kind: SubqueryKind) -> Option<Self> {
-        let is_done = rest.filter.is_none()
+        let is_plain = rest.filter.is_none()
             && rest.grouping.is_none()
             && rest.having.is_none()
-            && rest.order.is_empty()
-            && rest.limit.is_none()
-            && rest.offset.is_none()
             && rest.distinct_on == 0;
+        if is_plain && rest.limit.is_some() {
+            return Self::sorted(rest, kind);
+        }
+        let is_done =
+            is_plain && rest.order.is_empty() && rest.limit.is_none() && rest.offset.is_none();
         let depends = |e: &Expr| e.has(|e| matches!(e, Expr::Outer(_)));
         match (kind, &rest.output[..]) {
             _ if !is_done => None,
@@ -688,10 +708,61 @@ impl Quick {
         }
     }
 
+    fn sorted(rest: &Select, kind: SubqueryKind) -> Option<Self> {
+        // Those that can fail do that for all rows, also for those that are left out.
+        let is_simple = |e: &Expr| {
+            e.cannot_fail() && !e.has(|e| matches!(e, Expr::Outer(_))) && e.subqueries().is_empty()
+        };
+        if !rest.output.iter().all(is_simple) {
+            return None;
+        }
+        let order = rest.order.iter().map(|o| {
+            let by = match &o.by {
+                SortKey::Output(index) => &rest.output[*index],
+                SortKey::Expr(e) => e,
+            };
+            match by {
+                Expr::Column(column) => Some((*column, o.descending, o.nulls_first)),
+                _ => None,
+            }
+        });
+        let limit = count_in(rest.limit.as_ref()?)?;
+        Some(Self::Sorted {
+            order: order.collect::<Option<_>>()?,
+            output: rest.output.clone(),
+            offset: rest.offset.as_ref().map_or(Some(0), count_in)?,
+            most: kind.most().map_or(limit, |most| most.min(limit)),
+            kind,
+        })
+    }
+
     fn answer(&self, rows: &[Values]) -> Result<Answer, SqlError> {
         let e = match self {
             Self::Exists => return Ok(Answer::Value(Value::Bool(!rows.is_empty()))),
             Self::Value(e) => e,
+            Self::Sorted {
+                order,
+                output,
+                offset,
+                most,
+                kind,
+            } => {
+                let mut sorted: Vec<&Values> = rows.iter().collect();
+                sorted.sort_by(|a, b| {
+                    let mut compared = order.iter().map(|(column, descending, nulls_first)| {
+                        part::compare(&a[*column], &b[*column], *descending, *nulls_first)
+                    });
+                    let differ = compared.find(|compared| compared.is_ne());
+                    differ.unwrap_or(Ordering::Equal)
+                });
+                let result = sorted.into_iter().skip(*offset).take(*most).map(|row| {
+                    let values = output.iter().map(|e| e.eval(&&row[..]));
+                    let values = values.collect::<Result<Values, _>>()?;
+                    check_values(&values)?;
+                    Ok(values)
+                });
+                return to_answer(result.collect(), *kind);
+            }
         };
         let value = |row: &Values| {
             let row = vec![e.eval(&&row[..])?];
@@ -750,6 +821,36 @@ fn run_on(
         Ok(bounds.finish(&select, parts, None)?.0)
     };
     to_answer(run(), kind)
+}
+
+/// What a subquery needs of the rows with the same values of `compared`, if that is only the first ones of them.
+fn first_of_each(rows: &Select, rest: &Select, compared: &[Expr]) -> Option<FirstOfEach> {
+    let needs_all = rest.filter.is_some()
+        || rest.grouping.is_some()
+        || rest.distinct_on > 0
+        || compared.is_empty()
+        || !matches!(rows.tables[..], [Relation::Table(_)]);
+    if needs_all {
+        return None;
+    }
+    let offset = rest.offset.as_ref().map_or(Some(0), count_in)?;
+    let most = count_in(rest.limit.as_ref()?)?.checked_add(offset)?;
+    let columns = compared.iter().map(|e| match e {
+        Expr::Column(column) => Some(*column),
+        _ => None,
+    });
+    let order = rest.order.iter().map(|o| Order {
+        by: SortKey::Expr(match &o.by {
+            SortKey::Output(index) => rest.output[*index].clone(),
+            SortKey::Expr(e) => e.clone(),
+        }),
+        ..o.clone()
+    });
+    Some(FirstOfEach {
+        columns: columns.collect::<Option<_>>()?,
+        order: order.collect(),
+        most: most.max(1),
+    })
 }
 
 impl Batch {
@@ -845,6 +946,7 @@ impl Batch {
         }
 
         rest.filter = Expr::all(others);
+        rows.first_of_each = first_of_each(&rows, &rest, &compared).map(Arc::new);
         let is_cut = rest.limit.is_some() || rest.offset.is_some() || rest.distinct_on > 0;
         let is_set = matches!(
             kind,
@@ -903,6 +1005,45 @@ impl Batch {
         })
     }
 
+    /// The values to compare with those of the rows, for one row around the subquery.
+    fn key(&self, args: &[Value]) -> Result<Values, SqlError> {
+        let key = self.keys.iter().map(|e| {
+            if let Expr::Outer(index) = e {
+                return Ok(args[*index].clone());
+            }
+            let mut e = e.clone();
+            e.fill_outer(args);
+            e.eval(&no_columns)
+        });
+        key.collect()
+    }
+
+    /// Whether it reads only the first rows for each of these lists of values, see [`FirstOfEach`].
+    fn stops_early(&self, args: &[Values]) -> bool {
+        let [Relation::Table(table)] = &self.rows.tables[..] else {
+            return false;
+        };
+        if self.rows.first_of_each.is_none() {
+            return false;
+        }
+        // All of them lead to the same index. Whoever needs a value that can't be computed notices that later.
+        let mut keys = args.iter().filter_map(|args| self.key(args).ok());
+        let Some(key) = keys.find(|key| !key.iter().any(Value::is_null)) else {
+            return false;
+        };
+        let mut one = self.rows.clone();
+        for (e, value) in self.rows.output.iter().zip(key) {
+            let value = Expr::Const(value);
+            one.add_condition(Expr::Compare(
+                CompareOp::Equal,
+                e.clone().into(),
+                value.into(),
+            ));
+        }
+        let choice = choose_places(table, &one, None, None);
+        choice.first_of_each.is_some()
+    }
+
     /// Returns a result for each of these lists of values. `None` if it is faster to run for each.
     fn run(
         mut self,
@@ -913,15 +1054,7 @@ impl Batch {
         let mut memory = db.join_memory.reserve(0)?;
         let mut keys = Vec::with_capacity(args.len());
         for args in args {
-            let key = self.keys.iter().map(|e| {
-                if let Expr::Outer(index) = e {
-                    return Ok(args[*index].clone());
-                }
-                let mut e = e.clone();
-                e.fill_outer(args);
-                e.eval(&no_columns)
-            });
-            let key = key.collect::<Result<Values, _>>()?;
+            let key = self.key(args)?;
             // The shards may get a copy.
             memory.grow(2 * size_of_values(&key))?;
             keys.push(key);

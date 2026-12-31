@@ -3,7 +3,7 @@
 use super::explain::show_value;
 use super::*;
 use crate::looks::Look;
-use crate::sql::plan::Source;
+use crate::sql::plan::{FirstOfEach, Source};
 
 /// Where the rows that can match are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,6 +31,8 @@ pub(super) struct Choice {
     pub direction: Option<Direction>,
     /// The columns whose values the filter gives together, and how many such keys there are.
     together: Option<(Vec<usize>, usize)>,
+    /// See [`Scan::first_of_each`].
+    pub first_of_each: Option<(usize, Direction)>,
 }
 
 impl Access {
@@ -172,6 +174,12 @@ pub(super) fn choose_places(
     lookup: Option<&Lookup>,
 ) -> Choice {
     let known = KnownValues::new(table, select.filter.as_ref());
+    if let Some(first) = &select.first_of_each
+        && lookup.is_none()
+        && let Some(choice) = known.first_of_each(table, first)
+    {
+        return choice;
+    }
     let direction = |index: Option<&TableIndex>| known.direction(table, select, index);
     // Otherwise, reading the rows in their order is no better than sorting them.
     let has_order = |index: Option<&TableIndex>| needed.is_some() && direction(index).is_some();
@@ -184,6 +192,7 @@ pub(super) fn choose_places(
             accesses,
             direction: direction(index),
             together: None,
+            first_of_each: None,
         };
     }
     if own.iter().any(Access::is_large)
@@ -194,6 +203,7 @@ pub(super) fn choose_places(
             accesses,
             direction: direction(index),
             together: Some((lookup.columns, lookup.keys.len())),
+            first_of_each: None,
         };
     }
     if own == [Access::Everything]
@@ -213,6 +223,7 @@ pub(super) fn choose_places(
             accesses: accesses.unwrap_or_else(|| vec![everything()]),
             direction: direction(Some(index)),
             together: None,
+            first_of_each: None,
         };
     }
     let index = own_index.filter(|_| own != [Access::Everything]);
@@ -220,6 +231,7 @@ pub(super) fn choose_places(
         accesses: own,
         direction: direction(index),
         together: None,
+        first_of_each: None,
     }
 }
 
@@ -497,6 +509,8 @@ struct KnownValues {
     rows: Vec<RowBound>,
     /// The indexes with `WHERE` that don't have all rows that can match.
     lacking: Vec<TableNumber>,
+    /// Whether places next to each other must not become one.
+    stays_apart: bool,
 }
 
 /// A comparison such as `(a, b) > (1, 2)`.
@@ -517,6 +531,7 @@ impl KnownValues {
             not_null: Vec::new(),
             rows: Vec::new(),
             lacking: Vec::new(),
+            stays_apart: false,
         };
         let lacking = table.indexes.iter().filter(|i| !i.has_all(table, filter));
         known.lacking.extend(lacking.map(|index| index.number));
@@ -732,7 +747,7 @@ impl KnownValues {
                 accesses.push(access);
             }
         }
-        Some((in_order(accesses), chosen.flatten()))
+        Some((in_order(accesses, true), chosen.flatten()))
     }
 
     /// No row is in two of them. All of them are in the index if there is one, and otherwise in the primary
@@ -745,6 +760,50 @@ impl KnownValues {
         found
             .filter(|accesses| accesses.len() <= MAX_ACCESSES)
             .unwrap_or_else(|| vec![Access::Everything])
+    }
+
+    /// A place for each list of values that [`FirstOfEach::columns`] can have, in which its first rows are the first ones that
+    /// are read. `None` if there are no such places.
+    fn first_of_each(&self, table: &Table, first: &FirstOfEach) -> Option<Choice> {
+        // Within one of them, these columns always have the same values.
+        let mut one = self.clone();
+        for column in &first.columns {
+            one.choices[*column].as_mut()?.truncate(1);
+        }
+        let ordered = Select {
+            order: first.order.clone(),
+            ..Select::nothing()
+        };
+        let direction = |index: Option<&TableIndex>| match first.order.is_empty() {
+            true => Some(Direction::Ascending),
+            false => one.direction(table, &ordered, index),
+        };
+        let index = one.choose_index(table, |index| direction(index).is_some());
+        let direction = direction(index)?;
+        let key = index.map_or(&table.key, |index| &index.columns);
+        let (_, found) = self.combinations(table, key);
+        if !first.columns.iter().all(|i| key[..found].contains(i)) {
+            return None;
+        }
+        let apart = Self {
+            stays_apart: true,
+            ..self.clone()
+        };
+        let mut accesses = apart.accesses(table, index);
+        let is_range = |a: &Access| matches!(a, Access::Rows { .. } | Access::Index { .. });
+        if !accesses.iter().all(is_range) {
+            return None;
+        }
+        // What is next to each other is also read one after the other.
+        if direction == Direction::Descending {
+            accesses.reverse();
+        }
+        Some(Choice {
+            accesses,
+            direction: None,
+            together: None,
+            first_of_each: Some((first.most, direction)),
+        })
     }
 
     /// Every combination of values for the first of these columns, as rows that have no others. Also returns
@@ -820,7 +879,7 @@ impl KnownValues {
                 range: shortened(range),
             }
         });
-        Some(in_order(accesses.collect()))
+        Some(in_order(accesses.collect(), !self.stays_apart))
     }
 
     fn row_accesses(&self, table: &Table) -> Option<Vec<Access>> {
@@ -847,7 +906,7 @@ impl KnownValues {
             });
             ranges.collect()
         };
-        Some(in_order(accesses))
+        Some(in_order(accesses, !self.stays_apart))
     }
 
     /// The direction in which an index, or without one the primary key, has to be read so that the rows come
@@ -919,8 +978,8 @@ fn without_conversion(e: &Expr) -> &Expr {
 
 /// Each of these places once, without those that are empty. All are of the same kind. What is next to each other in the store
 /// also is here, so that a shard finds it quickly. Ranges without anything between them become one, such as those of the numbers
-/// 7 and 8.
-fn in_order(mut accesses: Vec<Access>) -> Vec<Access> {
+/// 7 and 8, if it `joins` them.
+fn in_order(mut accesses: Vec<Access>, joins: bool) -> Vec<Access> {
     let is_empty = |access: &Access| match access {
         Access::Rows { range, .. } | Access::Index { range, .. } => {
             range.end.as_ref().is_some_and(|e| *e <= range.start)
@@ -932,7 +991,9 @@ fn in_order(mut accesses: Vec<Access>) -> Vec<Access> {
     // This has to be done before, because a range that was joined to another isn't equal to its copy any more.
     accesses.dedup();
     // `dedup_by` gives the later one first.
-    accesses.dedup_by(|next, last| last.goes_on_with(next));
+    if joins {
+        accesses.dedup_by(|next, last| last.goes_on_with(next));
+    }
     accesses
 }
 

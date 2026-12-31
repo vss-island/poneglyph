@@ -32,9 +32,9 @@ impl Cluster {
         for inbox in &mut self.inboxes {
             inbox.push_back(Input::PeerStopped(stopped));
         }
-        let shard_count = self.shard_count();
+        let coordinators = &self.coordinators;
         self.unanswered
-            .retain(|_, t| t.coordinator(shard_count) != stopped);
+            .retain(|token, _| coordinators[*token] != stopped);
     }
 }
 
@@ -100,6 +100,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::new(seed, shards);
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         let failing = c.rng.below(shards as u64) as usize;
         let operations = 1 + c.rng.below(40);
         c.set_shard_fuse(failing, &Countdown::new(Fault::Crash, operations));
@@ -124,7 +125,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                         0 => c.random_transaction(),
                         _ => c.contended_transaction(),
                     };
-                    let coordinator = transaction.coordinator(c.shard_count());
+                    let coordinator = c.coordinator(&transaction);
                     if live(coordinator.0 as usize) {
                         c.submit(transaction);
                     }

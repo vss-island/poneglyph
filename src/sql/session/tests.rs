@@ -283,6 +283,55 @@ fn a_duplicate_is_found_as_soon_as_it_can_be() {
     assert_eq!(client.rows(), "1 10, 2 20, 3 30");
 }
 
+/// The newest rows for each of several rows are found by an index, or all of theirs are read and sorted.
+#[test]
+fn the_first_rows_for_each_row_are_the_same_with_and_without_an_index() {
+    let mut client = Client::new();
+    let row = |id: i32| format!("({id}, {}, {}, {})", id % 13, id * 7 % 40, id % 3);
+    let rows = |ids: std::ops::Range<i32>| ids.map(row).collect::<Vec<_>>().join(", ");
+    client.ok(&format!(
+        "CREATE TABLE a (id int PRIMARY KEY, k int); \
+         CREATE TABLE e (id int PRIMARY KEY, a int, at int, kind int); \
+         CREATE INDEX i ON e (a, at); \
+         INSERT INTO a SELECT n, nullif(n, 5) FROM generate_series(0, 30) n; \
+         INSERT INTO e VALUES {}; UPDATE e SET at = NULL WHERE id % 17 = 4",
+        rows(0..400)
+    ));
+    for own in [false, true] {
+        if own {
+            client.ok(&format!(
+                "BEGIN; INSERT INTO e VALUES {}; DELETE FROM e WHERE id % 11 = 2; \
+                 UPDATE e SET at = at + 9 WHERE id % 19 = 3",
+                rows(400..440)
+            ));
+        }
+        for (filter, rest) in [
+            ("", "DESC, e.id DESC LIMIT 3"),
+            ("", "DESC NULLS LAST, e.id DESC LIMIT 3"),
+            ("", ", e.id LIMIT 2 OFFSET 3"),
+            ("AND e.kind = 1", "DESC, e.id DESC LIMIT 4"),
+            ("AND e.at < 30", "DESC, e.id DESC LIMIT 4"),
+            ("AND e.at < a.id", "DESC, e.id DESC LIMIT 1"),
+            ("AND e.kind = a.id % 3", "DESC, e.id DESC LIMIT 1"),
+            ("", ", e.id LIMIT 0"),
+        ] {
+            for query in [
+                "SELECT a.id, e.id, e.at, e.kind FROM a CROSS JOIN LATERAL \
+                 (SELECT * FROM e WHERE e.a = a.k {} ORDER BY e.at) e ORDER BY 1, 2",
+                "SELECT a.id, array(SELECT e.id FROM e WHERE e.a = a.k {} ORDER BY e.at) \
+                 FROM a ORDER BY 1",
+                "SELECT a.id, (SELECT max(e.id) FROM (SELECT e.id FROM e WHERE e.a = a.k {} ORDER BY e.at) e) \
+                 FROM a ORDER BY 1",
+            ] {
+                let query = query.replace("{}", filter);
+                let by_index = query.replace("e.at)", &format!("e.at {rest})"));
+                let sorted = query.replace("e.at)", &format!("e.at + 0 {rest})"));
+                assert_eq!(client.ok(&by_index), client.ok(&sorted), "{by_index}");
+            }
+        }
+    }
+}
+
 #[test]
 fn rows_that_exist_are_skipped_only_if_asked() {
     let mut client = Client::new();
