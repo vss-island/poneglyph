@@ -3218,7 +3218,7 @@ async fn clients_of_different_nodes_can_take_turns() {
             let sql = format!("UPDATE stock SET n = n + {n} WHERE id = {id}");
             assert_eq!(client.execute(&sql, &[]).await.unwrap(), 1);
         };
-        let kind = i / 12 % 6;
+        let kind = i / 12 % 7;
         let begin = match kind {
             4 => "BEGIN ISOLATION LEVEL REPEATABLE READ",
             5 => "BEGIN ISOLATION LEVEL SERIALIZABLE",
@@ -3240,6 +3240,13 @@ async fn clients_of_different_nodes_can_take_turns() {
                 add(1).await;
                 add(-expected[id] - 1).await;
                 add(expected[id] + 1).await;
+            }
+            6 => {
+                let one = format!("UPDATE stock SET n = n + 1 WHERE id = {id}");
+                // Like Postgres, it changes the row once.
+                let twice = format!("WITH a AS ({one}) {one}");
+                client.batch_execute(&twice).await.unwrap();
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
             }
             3 => {
                 add(1).await;
@@ -3299,5 +3306,45 @@ async fn a_row_that_another_node_has_made_or_deleted_is_noticed() {
             tries += 1;
             assert_eq!(tries, 1, "the copy was asked again");
         }
+    }
+}
+
+/// A row whose `UNIQUE` value somebody else has just given to another row must not take it away from that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_row_that_was_behind_leaves_unique_values_alone() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE names (id int PRIMARY KEY, name int UNIQUE, n int NOT NULL);
+        INSERT INTO names SELECT i, NULL, 0 FROM generate_series(1, 400) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    // Until the copies are trusted after the start.
+    sleep(Duration::from_secs(1)).await;
+    for i in 0..200 {
+        let (first, second) = (2 * i + 1, 2 * i + 2);
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        let before = if i % 4 < 2 { i } else { 1_000 + i };
+        let sql = format!("UPDATE names SET name = {before} WHERE id = {first}");
+        one.batch_execute(&sql).await.unwrap();
+        // So that the other copies have this.
+        sleep(Duration::from_millis(10)).await;
+        let sql = format!(
+            "BEGIN; UPDATE names SET name = NULL WHERE id = {first};
+            UPDATE names SET name = {i} WHERE id = {second}; COMMIT"
+        );
+        one.batch_execute(&sql).await.unwrap();
+        two.batch_execute("BEGIN").await.unwrap();
+        let sql = format!("UPDATE names SET n = n + 1 WHERE id = {first}");
+        two.batch_execute(&sql).await.unwrap();
+        if i % 4 >= 2 {
+            // The value is free by now.
+            let sql = format!("INSERT INTO names VALUES (2000 + {i}, 1000 + {i}, 0)");
+            two.batch_execute(&sql).await.unwrap();
+        }
+        let sql = format!("SELECT name, n FROM names WHERE id = {first}");
+        assert_eq!(text(two, &sql).await.unwrap(), "null|1");
+        two.batch_execute("COMMIT").await.unwrap();
+        let sql = format!("INSERT INTO names VALUES (1000 + {i}, {i}, 0)");
+        let error = one.batch_execute(&sql).await.unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION), "{i}");
     }
 }

@@ -2436,7 +2436,8 @@ impl Session {
         let quick = change::find_quickly(&self.db, change, params, now, open.before());
         let mut guessed = Vec::new();
         let quick = quick.or_else(|| {
-            if alone || open.has_savepoints() {
+            // The parts of a statement with changes in its `WITH` don't know which rows the others have changed.
+            if alone || open.has_savepoints() || open.parts.is_some() {
                 return None;
             }
             let found = change::guess(&self.db, change, params, now, open.before())?;

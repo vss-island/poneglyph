@@ -95,9 +95,11 @@ impl Scan {
 }
 
 impl Scan {
-    /// Whether it ends with an error once its time is over. Otherwise it goes on until it has read everything.
+    /// Whether it ends with an error soon after its time is over. Otherwise it goes on until it has read everything, or one row can
+    /// take long.
     pub fn can_stop(&self) -> bool {
-        !self.is_whole
+        let mut exprs = self.select.of_result().chain(self.select.of_rows());
+        !self.is_whole && !exprs.any(Expr::can_take_long)
     }
 
     /// The same for a table that was altered so many times.

@@ -17,7 +17,9 @@ pub(super) fn can_look(plan: &Plan) -> bool {
         Plan::Commit | Plan::Rollback | Plan::Change(_) => false,
         Plan::Insert(insert) => {
             let query = &insert.query;
-            insert.values.is_none()
+            // Which row has a `UNIQUE` value can have changed too.
+            insert.table.uniques().next().is_some()
+                || insert.values.is_none()
                 || !matches!(insert.on_conflict, OnConflict::Fail)
                 || !(query.with.is_empty() && query.subqueries.is_empty())
         }
@@ -114,6 +116,7 @@ impl Open {
             Some(Value::Int(at)) => Time::new(at as u64),
             _ => return Err(gone()),
         };
+        let old: Arc<[Value]> = row.clone().into();
         for step in &guess.steps {
             row = step
                 .apply(&row, Some(posted_at))?
@@ -126,6 +129,11 @@ impl Open {
             open: Some(Version::PostedAt(posted_at)),
         };
         self.put_own(guess.key.clone(), own, &guess.source);
+        // The commit compares the values of `UNIQUE` constraints with these.
+        if let Source::Row(table, _) = &guess.source {
+            let source = Source::Row(table.clone(), old);
+            self.sources.set(guess.write, source);
+        }
         Ok(())
     }
 }
