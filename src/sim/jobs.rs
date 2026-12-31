@@ -74,12 +74,9 @@ fn a_read_that_waits_beside_a_job_sees_what_was_confirmed_before_it() {
     assert!(large == [true; 3] || large == [false; 3], "{large:?}");
 }
 
-/// Whoever adds a constraint to a table looks at its rows once all transactions have ended that knew only the old definition. A
-/// job that has only checked its rows of that table must not make them after that.
-#[test]
-fn a_job_notices_a_table_that_changes_between_its_steps() {
-    let mut c = Cluster::new(1, 1);
-    let now = Time::new(1_000_000);
+/// Makes two tables, `a` and `b`.
+fn with_tables(shards: usize) -> Cluster {
+    let mut c = Cluster::new(1, shards);
     let tables = ["a", "b"].map(|name| Write::CreateTable {
         number: None,
         name: name.into(),
@@ -88,20 +85,25 @@ fn a_job_notices_a_table_that_changes_between_its_steps() {
     });
     c.submit(all_of(tables));
     c.settle();
-    let row = |table, n: u8| Write::InsertRow {
+    c
+}
+
+/// A new row of one of them.
+fn row_of(table: u32, place: u16, n: u8) -> Write {
+    Write::InsertRow {
         key: RowKey {
             table: TableNumber::new(table),
-            place: RowPlace::new(0),
+            place: RowPlace::new(place),
             key: [n].into(),
         },
         value: numbers(&[0, i64::from(n), 1]),
-    };
-    let token = c.sent.len();
-    c.submit(all_of([row(0, 1), row(1, 1), row(1, 2)]));
-    c.begin_job(0, now);
-    c.go_on(0, now);
-    let (_, change) = c.send(all_of([Write::ChangeTables {
-        shard: ShardId(0),
+    }
+}
+
+/// Gives table `a` a new definition.
+fn alter_a(c: &Cluster) -> Transaction {
+    let changes = (0..c.shards.len() as u16).map(|shard| Write::ChangeTables {
+        shard: ShardId(shard),
         dropped: Vec::new(),
         redefined: vec![Redefined {
             number: TableNumber::new(0),
@@ -109,7 +111,22 @@ fn a_job_notices_a_table_that_changes_between_its_steps() {
             definition: [2].into(),
         }],
         changes: crate::state::changes(c.shards[0].state().tables()),
-    }]));
+    });
+    all_of(changes.collect::<Vec<_>>())
+}
+
+/// Whoever adds a constraint to a table looks at its rows once all transactions have ended that knew only the old definition. A
+/// job that has only checked its rows of that table must not make them after that.
+#[test]
+fn a_job_notices_a_table_that_changes_between_its_steps() {
+    let mut c = with_tables(1);
+    let now = Time::new(1_000_000);
+    let token = c.sent.len();
+    c.submit(all_of([row_of(0, 0, 1), row_of(1, 0, 1), row_of(1, 0, 2)]));
+    c.begin_job(0, now);
+    c.go_on(0, now);
+    let change = alter_a(&c);
+    let (_, change) = c.send(change);
     c.take(0, change, now);
     assert!(matches!(c.answers.get(&(token + 1)), Some(Ok(_))));
     while c.shards[0].has_job() {
@@ -158,4 +175,44 @@ fn a_look_at_many_rows_waits_for_a_job_that_holds_some_of_them() {
     c.settle();
     assert!(matches!(c.answers.get(&large), Some(Ok(_))));
     assert_eq!(c.answers.get(&small), Some(&Err(Reject::ReadChanged(1))));
+}
+
+/// The same for a transaction that only its coordinator holds something of, and only that has rows of the table. The other
+/// shard gets its part after the change, and finds nothing wrong with it.
+#[test]
+fn a_coordinator_notices_a_table_that_changes_before_the_votes() {
+    for is_large in [false, true] {
+        let mut c = with_tables(2);
+        let now = Time::new(1_000_000);
+        let token = c.sent.len();
+        c.submit(all_of([
+            row_of(0, 0, 1),
+            row_of(0, 0, 2),
+            row_of(0, 0, 3),
+            row_of(1, 1, 1),
+        ]));
+        c.step(0, 1).unwrap();
+        let part = c.inboxes[1].pop_front().unwrap();
+        let change = alter_a(&c);
+        c.submit(change);
+        c.drain();
+        assert!(matches!(c.answers.get(&(token + 1)), Some(Ok(_))));
+
+        c.take(1, part, now);
+        assert!(c.shards[1].state().has_holds(), "it has nothing against it");
+        let vote = c.inboxes[0].pop_front().unwrap();
+        match is_large {
+            false => c.take(0, vote, now),
+            true => {
+                let ready = Ready::new(vote, c.shard_count());
+                c.batch(0, |shard| shard.begin_unwritten(ready, now))
+                    .unwrap();
+                assert!(!c.shards[0].has_job());
+                c.end_step(0).unwrap();
+            }
+        }
+        c.settle();
+        assert_eq!(c.answers.get(&token), Some(&Err(Reject::Outdated(0))));
+        assert!(c.shards.iter().all(|shard| !shard.state().has_holds()));
+    }
 }

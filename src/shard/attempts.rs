@@ -282,7 +282,12 @@ impl<S: Storage, T> Shard<S, T> {
     /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
     fn decide(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
         let mut pending = self.pending.remove(&hold).expect("it was not decided yet");
-        let votes = std::mem::take(&mut pending.votes);
+        let mut votes = std::mem::take(&mut pending.votes);
+        if votes.are_good()
+            && let Some(index) = self.outdated(&pending)
+        {
+            votes.refuse(index, Reject::Outdated(index));
+        }
         if votes.start_again || !votes.duplicates.is_empty() {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold)?;
@@ -310,6 +315,29 @@ impl<S: Storage, T> Shard<S, T> {
             self.finish(pending, Ok(Some(at)));
         }
         Ok(())
+    }
+
+    /// The first write to a table that was redefined since this shard has checked its own part.
+    ///
+    /// Whoever adds a constraint waits for what the shards hold for each other, see [`HoldsHaveEnded`]. The others may
+    /// have had nothing of this transaction then. When they get their parts, they only look at the tables of those.
+    ///
+    /// [`HoldsHaveEnded`]: crate::question::HoldsHaveEnded
+    pub(super) fn outdated(&self, pending: &Pending<T>) -> Option<usize> {
+        let mut last = None;
+        let write = pending.writes.iter().find(|(_, write)| {
+            let table = match write {
+                // The primary key always stays the same.
+                Write::Exists { .. } => None,
+                write => write.row_key().map(|key| key.table),
+            };
+            // Most rows are of the same table as the one before.
+            table.is_some_and(|table| {
+                let known = || pending.versions.get(&table).copied().unwrap_or(0);
+                last.replace(table) != Some(table) && self.state.version(table) > known()
+            })
+        });
+        write.map(|(index, _)| *index)
     }
 
     /// How many calls of [`Self::remind`] a transaction waits for after its last attempt. The number
