@@ -269,6 +269,8 @@ fn remedy(e: &StorageError, has_others: bool) -> Option<Remedy> {
 
 /// A clock for [`Replica::time_is`]. That of the system may stand still while the machine sleeps, or while it is moved to
 /// another one. The time of day goes on then, or is put right afterwards. So this one goes on with whichever goes further.
+///
+/// If both stand still while a virtual machine is stopped, nothing here can notice that. `docs/run/cluster.md` says so.
 struct Watch {
     now: Duration,
     last: (Instant, SystemTime),
