@@ -1,0 +1,670 @@
+# What a role may do with things in a schema that it can't look into. Postgres 16 gave the same answers, except for casts to
+# regclass and to an enum, to_regclass and nextval, which it also refuses with "permission denied for schema".
+
+statement ok
+create role r_a
+
+statement ok
+create role r_b
+
+statement ok
+create schema s1
+
+statement ok
+create schema s2 authorization r_b
+
+statement ok
+create type s1.mood as enum ('sad', 'ok')
+
+statement ok
+create table s1.t (id serial primary key, a int unique, m s1.mood default 'ok')
+
+statement ok
+insert into s1.t (a) values (1), (2)
+
+statement ok
+create view s1.v as select * from s1.t
+
+statement ok
+create sequence s1.q
+
+statement ok
+create index ti on s1.t (m)
+
+statement ok
+create table s2.o (id int primary key)
+
+statement ok
+create table public.p (id int primary key)
+
+statement ok
+grant all on public.p to r_a
+
+statement ok
+grant select, insert, update, delete on s1.t, s1.v to r_a
+
+statement ok
+set role r_a
+
+statement error (42501)
+select count(*) from s1.t
+
+statement error (42501)
+select * from s1.v
+
+statement error (42501)
+select nope from s1.t
+
+statement error (42501)
+select * from s1.nothing
+
+statement error (42501)
+analyze s1.t
+
+statement error (42501)
+vacuum s1.t
+
+statement error (42501)
+analyze s1.nothing
+
+statement error (42501)
+insert into s1.t (a) values (3)
+
+statement error (42501)
+insert into s1.nothing values (3)
+
+statement error (42501)
+update s1.t set a = 5 where id = 1
+
+statement error (42501)
+delete from s1.t
+
+statement error (42501)
+drop table s1.t
+
+statement error (42501)
+drop table s1.nothing
+
+statement error (42501)
+drop table if exists s1.nothing
+
+statement error (42501)
+drop table if exists s1.t
+
+statement error (42501)
+drop view s1.v
+
+statement error (42501)
+drop sequence s1.q
+
+statement error (42501)
+drop index s1.ti
+
+statement error (42501)
+drop type s1.mood
+
+statement error (42501)
+drop schema s1
+
+statement error (42501)
+drop schema s1 cascade
+
+statement error (42501)
+alter table s1.t add column z int
+
+statement error (42501)
+alter table if exists s1.t add column z int
+
+statement error (42501)
+alter table if exists s1.nothing add column z int
+
+statement error (42501)
+alter table s1.t rename to u
+
+statement error (42501)
+alter table s1.t set schema public
+
+statement error (42501)
+alter sequence s1.q restart
+
+statement error (42501)
+alter type s1.mood add value 'x'
+
+statement error (42501)
+alter schema s1 rename to s3
+
+statement error (42501)
+alter schema s1 owner to r_a
+
+statement error (42501)
+truncate s1.t
+
+statement error (42501)
+comment on table s1.t is 'x'
+
+statement error (42501)
+comment on schema s1 is 'x'
+
+statement error (42501)
+comment on column s1.t.a is 'x'
+
+statement error (42501)
+create index on s1.t (id, a)
+
+statement error (42501)
+create table s1.n (a int)
+
+statement error (42501)
+create table s1.n (a s1.mood)
+
+statement error (42501)
+create table n (a s1.mood)
+
+statement error (42501)
+create table s2.n (a int)
+
+statement error (42501)
+create view s1.n as select 1
+
+statement error (42501)
+create view public.n as select * from s1.t
+
+statement error (42501)
+create sequence s1.n
+
+statement error (42501)
+create type s1.n as enum ('a')
+
+statement error (42501)
+create table public.n (id int references s1.t)
+
+statement error (42501)
+create table public.n as select * from s1.t
+
+statement error (42501)
+grant select on s1.t to r_b
+
+statement error (42501)
+grant select on all tables in schema s1 to r_b
+
+statement error (42501)
+revoke select on s1.t from r_b
+
+statement error (42501)
+grant usage on schema s1 to r_a
+
+statement error (42501)
+select nextval('s1.q')
+
+query ?
+select 's1.t'::regclass
+----
+s1.t
+
+query ?
+select 'ok'::s1.mood
+----
+ok
+
+statement error (42501)
+lock table s1.t in access share mode
+
+statement ok
+set search_path = s1, public
+
+statement error (42P01)
+select count(*) from t
+
+query ?
+select current_schema
+----
+public
+
+query ?
+select current_schemas(true)
+----
+{pg_catalog,public}
+
+statement error (42P01)
+drop table t
+
+statement error (42P01)
+alter table t rename to u
+
+statement error (42501)
+create table zz (a int)
+
+query ?
+select to_regclass('t'), to_regclass('s1.t')
+----
+NULL s1.t
+
+statement ok
+reset search_path
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema s1 to r_a
+
+statement ok
+set role r_a
+
+query ?
+select count(*) from s1.t
+----
+2
+
+statement error (42703)
+select nope from s1.t
+
+statement error (42P01)
+select * from s1.nothing
+
+statement error (42501)
+insert into s1.t (a) values (3)
+
+statement error (23505)
+insert into s1.t (id, a) values (30, 1)
+
+statement error (42501)
+drop table s1.t
+
+statement error (42P01)
+drop table s1.nothing
+
+statement ok
+drop table if exists s1.nothing
+
+statement error (42501)
+alter table s1.t add column z int
+
+statement error (42501)
+truncate s1.t
+
+statement error (42501)
+comment on table s1.t is 'x'
+
+statement error (42501)
+create index on s1.t (id, a)
+
+statement error (42501)
+create table s1.n (a int)
+
+statement error (42501)
+create view s1.n as select 1
+
+statement error (42501)
+create type s1.n as enum ('a')
+
+statement error (42501)
+create sequence s1.n
+
+statement error (42501)
+create table pg_catalog.n (a int)
+
+statement ok
+grant select on s1.t to r_b
+
+statement ok
+set search_path = s1, public
+
+query ?
+select count(*) from t
+----
+2
+
+query ?
+select current_schema
+----
+s1
+
+statement error (42501)
+create table zz (a int)
+
+statement ok
+reset search_path
+
+statement ok
+reset role
+
+statement ok
+grant create on schema s1 to r_a
+
+statement ok
+grant usage on sequence s1.t_id_seq to r_a
+
+statement ok
+set role r_a
+
+statement ok
+insert into s1.t (a) values (3)
+
+statement ok
+create table s1.n (a s1.mood, id int primary key)
+
+statement error (42501)
+create table s1.n2 (id int references s1.t)
+
+statement ok
+create view s1.w as select a from s1.n
+
+statement error (2BP01)
+drop table s1.n
+
+statement ok
+drop table s1.n cascade
+
+statement error (42501)
+create schema mine
+
+statement error (42501)
+create schema authorization r_a
+
+statement ok
+reset role
+
+statement ok
+set role r_a
+
+statement error (42501)
+create schema mine
+
+statement error (42501)
+create schema other authorization r_b
+
+statement error (3F000)
+create table mine.t (a int)
+
+statement ok
+set role r_b
+
+statement error (42P01)
+select * from mine.t
+
+statement ok
+create table s2.m (a int)
+
+statement error (2BP01)
+drop schema s2
+
+statement ok
+drop schema s2 cascade
+
+statement ok
+reset role
+
+statement ok
+revoke usage on schema s1 from r_a
+
+statement ok
+begin
+
+statement ok
+create table bb (a int)
+
+statement ok
+set role r_a
+
+statement error (42501)
+select count(*) from s1.t
+
+statement ok
+rollback
+
+statement ok
+reset role
+
+statement ok
+revoke usage on schema public from public
+
+statement ok
+set role r_a
+
+statement error (42P01)
+select * from p
+
+statement error (42501)
+select * from public.p
+
+query ?
+select current_schemas(false)
+----
+{}
+
+statement error (3F000)
+create table x (a int)
+
+statement error (42P01)
+drop table p
+
+statement error (42501)
+drop table public.p
+
+statement error (42P01)
+truncate p
+
+statement error (42P01)
+alter table nothing add column a int
+
+statement error (42501)
+alter table public.nothing add column a int
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema public to public
+
+statement ok
+drop schema s1 cascade
+
+statement error (3F000)
+drop schema mine cascade
+
+statement ok
+drop table p
+
+statement ok
+create schema s4
+
+statement ok
+create table s4.t (a int)
+
+statement ok
+create role r_z
+
+statement ok
+begin
+
+statement ok
+set role r_z
+
+statement error (42501)
+select nope from s4.t
+
+statement ok
+rollback
+
+statement ok
+prepare x as select a from s4.t
+
+query ?
+execute x
+----
+
+statement ok
+set role r_z
+
+statement error (42501)
+execute x
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema s4 to r_z
+
+statement ok
+grant select on s4.t to r_z
+
+statement ok
+set role r_z
+
+query ?
+execute x
+----
+
+statement ok
+set search_path = s4
+
+query ?
+select a from t
+----
+
+statement ok
+reset role
+
+statement ok
+revoke usage on schema s4 from r_z
+
+statement ok
+set role r_z
+
+statement error (42P01)
+select a from t
+
+statement error (42501)
+execute x
+
+statement error (42501)
+select a from s4.t
+
+statement ok
+reset role
+
+statement ok
+alter role r_z rename to r_y
+
+statement ok
+set role r_y
+
+statement error (42P01)
+select a from t
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema s4 to r_y
+
+statement ok
+set role r_y
+
+query ?
+select a from t
+----
+
+statement ok
+reset role
+
+statement ok
+set search_path = "$user", public
+
+statement ok
+create schema r_y
+
+statement ok
+create table r_y.mine (a int)
+
+statement ok
+grant usage on schema r_y to r_y
+
+statement ok
+grant select on r_y.mine to r_y
+
+statement ok
+set role r_y
+
+query ?
+select * from mine
+----
+
+statement ok
+reset role
+
+statement ok
+alter role r_y rename to r_x
+
+statement ok
+set role r_x
+
+statement error (42P01)
+select * from mine
+
+query ?
+select current_schemas(false)
+----
+{public}
+
+statement ok
+reset role
+
+statement error (42P01)
+select * from mine
+
+statement ok
+drop schema s4, r_y cascade
+
+statement ok
+drop role r_a, r_b, r_x
+
+# Neither can they make a view of what is in there, which would show its columns.
+statement ok
+create schema hidden
+
+statement ok
+create table hidden.t (id int primary key, secret text)
+
+statement ok
+create role looker
+
+statement ok
+create schema looker authorization looker
+
+statement ok
+set role looker
+
+statement error (42501)
+create view v as select * from hidden.t
+
+statement error (42501)
+create view v as select * from hidden.nothing
+
+statement ok
+create view v as select 1 as id
+
+statement error (42501)
+create or replace view v as select id from hidden.t
+
+statement ok
+reset role
+
+statement ok
+grant usage on schema hidden to looker
+
+statement ok
+set role looker
+
+statement ok
+create or replace view v as select id from hidden.t
+
+statement error (42501)
+select * from v
+
+statement ok
+reset role
+
+statement ok
+drop schema hidden, looker cascade

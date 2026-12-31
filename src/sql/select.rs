@@ -1134,13 +1134,7 @@ pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>
         block_in_place(|| db.reload_catalog()).map_err(read_error)?;
     }
     let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
-    let numbers = own.and_then(|own| own.numbers.as_ref());
-    Ok(
-        match numbers.is_some_and(|numbers| numbers.hides_public()) {
-            true => catalog.system_with_schemas().clone(),
-            false => catalog.system().clone(),
-        },
-    )
+    Ok(catalog.system().clone())
 }
 
 #[cfg(test)]

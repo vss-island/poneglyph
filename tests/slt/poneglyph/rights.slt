@@ -756,7 +756,7 @@ CREATE TABLE c_own (id int PRIMARY KEY)
 statement ok
 ALTER SEQUENCE c_mine OWNED BY c_own.id
 
-# Without USAGE on the schema, not even the owner gets at a table.
+# Without USAGE on the schema, not even the owner gets at a table. Without the name of the schema, it isn't found at all.
 
 statement ok
 RESET ROLE
@@ -768,16 +768,19 @@ statement ok
 SET ROLE c_3
 
 statement error (42501)
+TRUNCATE public.c_own
+
+statement error (42P01)
 TRUNCATE c_own
 
 statement error (42501)
-ALTER TABLE c_own ADD COLUMN a int
+ALTER TABLE public.c_own ADD COLUMN a int
 
 statement error (42501)
-COMMENT ON TABLE c_own IS 'mine'
+COMMENT ON TABLE public.c_own IS 'mine'
 
 statement error (42501)
-DROP TABLE c_own
+DROP TABLE public.c_own
 
 statement ok
 RESET ROLE

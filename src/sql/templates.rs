@@ -113,9 +113,11 @@ impl Templates {
 
     /// Looks for the plans of a script that differs at most in its values.
     pub fn find(&self, sql: &str, catalog: &Catalog) -> Search {
-        let Some(split) = Split::of(sql) else {
+        let Some(mut split) = Split::of(sql) else {
             return Search::Unusual;
         };
+        // The same text means other tables there.
+        split.template += &catalog.edition.path_key();
         match self.get(&split.template) {
             None if !self.has_seen(&split.template) => Search::New,
             None => Search::Again(split),
@@ -185,7 +187,7 @@ impl Templates {
             return StatementSearch::New;
         }
         // No template begins like this.
-        let key = format!("\0{types:?}{sql}");
+        let key = format!("\0{}{types:?}{sql}", catalog.edition.path_key());
         match self.get(&key) {
             Some(State::Known(known)) => match known.downcast::<Prepared>() {
                 Ok(prepared) if prepared.is_for(catalog) => StatementSearch::Found(prepared),

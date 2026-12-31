@@ -117,7 +117,13 @@ async fn a_revoke_counts_for_statements_that_are_prepared() {
         ann.query_one(&read, &[]).await.expect(give);
         run(&first, take).await;
         let error = ann.query(&read, &[]).await.expect_err(take);
-        assert_eq!(state(&error), "42501", "{take}");
+        // Who may not look into a schema doesn't find it on the search path, like in Postgres.
+        let expected = if take.contains("SCHEMA") {
+            "42P01"
+        } else {
+            "42501"
+        };
+        assert_eq!(state(&error), expected, "{take}");
         run(&ann, "ROLLBACK").await;
     }
 }

@@ -11,13 +11,15 @@ use super::check::plan_checks;
 use super::index::MAX_INDEX_COLUMNS;
 use super::parse::{NAMED, parse, parse_expression};
 use super::reference::plan_references;
-use super::{NewUnique, Plan, unsupported_clause};
+use super::schema::with_schemas_of_types;
+use super::{NewUnique, Plan, new_name, unsupported_clause};
 use crate::numbers::TableNumber;
-use crate::sql::bind::{Binder, Scope, name_of, split_name, stored_type};
-use crate::sql::catalog::{Column, Default, Limit, Numbered, Table};
+use crate::sql::bind::{Binder, Scope, name_of, stored_type};
+use crate::sql::catalog::{Catalog, Column, Default, Limit, Numbered, Table};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
+use crate::sql::name::Name;
 use crate::sql::sequence::{NewSequence, Options};
 use crate::sql::system::{CatalogFunction, split_names};
 use crate::sql::value::{Type, Value};
@@ -27,7 +29,7 @@ pub(super) const MAX_COLUMNS: usize = 1_600;
 
 pub(super) fn plan_create_table(
     create: &ast::CreateTable,
-    types: &Types,
+    catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let mut understood = match parse("CREATE TABLE t (a int)").map(|mut s| s.pop()) {
         Ok(Some(Sql::CreateTable(create))) => create,
@@ -41,11 +43,8 @@ pub(super) fn plan_create_table(
     if understood != *create {
         return Err(unsupported_clause(create));
     }
-    let (schema, name) = split_name(&create.name)?;
-    if schema.as_deref().is_some_and(|s| s != "public") {
-        return Err(SqlError::unsupported("a schema other than public"));
-    }
-    check_name(&name)?;
+    let types = &catalog.types;
+    let name = new_name(&create.name, catalog)?;
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
     check_column_count(create.columns.len())?;
@@ -69,7 +68,7 @@ pub(super) fn plan_create_table(
             checks: of_column,
             references: referring,
             numbers,
-        } = plan_column(def, types)?;
+        } = plan_column(def, catalog)?;
         sequences.extend(
             numbers.map(|options| NewSequence::of_column(name.clone(), columns.len(), options)),
         );
@@ -181,8 +180,8 @@ pub(super) fn plan_create_table(
         let message = format!("constraint \"{name}\" for relation \"{table}\" already exists");
         return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
     }
-    others.extend(table.key_name());
-    let references = plan_references(&table, &others, &references)?;
+    others.extend(table.key_name().map(|key| key.plain().into()));
+    let references = plan_references(&table, &others, &references, catalog)?;
     Ok(Plan::CreateTable {
         table,
         sequences,
@@ -301,14 +300,14 @@ pub(super) struct NewColumn<'a> {
 
 pub(super) fn plan_column<'a>(
     def: &'a ast::ColumnDef,
-    types: &Types,
+    catalog: &Catalog,
 ) -> Result<NewColumn<'a>, SqlError> {
     let name = name_of(&def.name);
     check_name(&name)?;
     let serial = serial_type(&def.data_type);
     let (ty, limit) = match serial {
         Some(ty) => (ty, Limit::None),
-        None => stored_type(&def.data_type, types)?,
+        None => stored_type(&def.data_type, &catalog.types)?,
     };
     let mut new = NewColumn {
         column: Column {
@@ -362,7 +361,7 @@ pub(super) fn plan_column<'a>(
         match &option.option {
             ColumnOption::Null => {}
             ColumnOption::NotNull => new.column.not_null = true,
-            ColumnOption::Default(e) => new.column.default = plan_default(e, &new.column, types)?,
+            ColumnOption::Default(e) => new.column.default = plan_default(e, &new.column, catalog)?,
             ColumnOption::PrimaryKey(key) => {
                 check_key(key)?;
                 new.is_key = true;
@@ -666,7 +665,17 @@ pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> Sql
 pub(super) fn plan_default(
     e: &Ast,
     column: &Column,
+    catalog: &Catalog,
+) -> Result<Option<Default>, SqlError> {
+    default_of(e, column, &catalog.types, Some(catalog))
+}
+
+/// Only a new one can name a sequence, which is in the catalog.
+fn default_of(
+    e: &Ast,
+    column: &Column,
     types: &Types,
+    catalog: Option<&Catalog>,
 ) -> Result<Option<Default>, SqlError> {
     let mut params = Vec::new();
     let mut around = Vec::new();
@@ -676,7 +685,9 @@ pub(super) fn plan_default(
         code::NO_COLUMN => SqlError::unsupported("a column in a DEFAULT"),
         _ => error,
     })?;
-    if let Some(name) = numbered_by(&bound.expr) {
+    if let Some(catalog) = catalog
+        && let Some(name) = numbered_by(&bound.expr, catalog)
+    {
         // This is only about the type.
         binder.convert(bound, column.ty, true)?;
         return Ok(Some(Default::Sequence(name?, None)));
@@ -696,20 +707,24 @@ pub(super) fn plan_default(
         expr => match expr.constant() {
             Some(value) => match column.check(value?)? {
                 // It is another one once the type has more labels.
-                _ if binder.lists_labels => computed_default(e, expr, column)?,
+                _ if binder.lists_labels => {
+                    computed_default(&with_schemas_of_types(e, types), expr, column)?
+                }
                 Value::Null => return Ok(None),
                 value => Default::Constant(value),
             },
             None => {
-                use CatalogFunction::{CurrentUser, SessionUser, SetSetting, Setting};
-                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentUser | SessionUser | Setting | SetSetting));
+                use CatalogFunction::{
+                    CurrentSchema, CurrentUser, SessionUser, SetSetting, Setting,
+                };
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentSchema | CurrentUser | SessionUser | Setting | SetSetting));
                 if expr.has(looks_up)
                     || !around.is_empty()
                     || expr.has(|e| matches!(e, Expr::Param(_)))
                 {
                     return Err(SqlError::unsupported(format!("the default {e}")));
                 }
-                computed_default(e, expr, column)?
+                computed_default(&with_schemas_of_types(e, types), expr, column)?
             }
         },
     }))
@@ -732,7 +747,7 @@ fn computed_default(e: &Ast, expr: Expr, column: &Column) -> Result<Default, Sql
 }
 
 /// The name of the sequence, if this is only `nextval('name')`.
-fn numbered_by(e: &Expr) -> Option<Result<String, SqlError>> {
+fn numbered_by(e: &Expr, catalog: &Catalog) -> Option<Result<Name, SqlError>> {
     let Expr::Catalog(CatalogFunction::NextNumber, args, _) = e else {
         return None;
     };
@@ -745,13 +760,13 @@ fn numbered_by(e: &Expr) -> Option<Result<String, SqlError>> {
     };
     let parts = split_names(name)?;
     Some(match &parts[..] {
-        [name] => Ok(name.clone()),
-        [schema, name] if schema == "public" => Ok(name.clone()),
-        _ => Err(SqlError::no_table(name)),
+        [name] => Ok(catalog.resolve(None, name)),
+        [schema, name] => Ok(catalog.resolve(Some(schema), name)),
+        _ => Err(SqlError::unsupported(format!("the name {name}"))),
     })
 }
 
 /// Reads a [`Default::Computed`] that is stored.
 pub(crate) fn stored_default(sql: &str, column: &Column) -> Result<Option<Default>, SqlError> {
-    plan_default(&parse_expression(sql)?, column, &Types::of([column]))
+    default_of(&parse_expression(sql)?, column, &Types::of([column]), None)
 }

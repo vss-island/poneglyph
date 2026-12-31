@@ -5,17 +5,21 @@ use sqlparser::ast::{self, Expr as Ast, IndexType};
 use super::alter::{AlterPlan, TableChange};
 use super::check::constraint_name;
 use super::create_table::check_name;
-use super::{NewUnique, Plan};
+use super::{NewUnique, Plan, relation_named};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::{NewIndex, Table, UniqueKind};
+use crate::sql::catalog::{Catalog, NewIndex, Table, UniqueKind};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::sequence::NewSequence;
 use crate::sql::value::Type;
 
 /// The most columns of an index, as in Postgres.
 pub(super) const MAX_INDEX_COLUMNS: usize = 32;
 
-pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlError> {
+pub(super) fn plan_create_index(
+    create: &ast::CreateIndex,
+    catalog: &Catalog,
+) -> Result<Plan, SqlError> {
     let no = |what: &str| Err(SqlError::unsupported(what));
     // Every field is here, so that none can be ignored.
     let ast::CreateIndex {
@@ -49,10 +53,6 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
     if has_more {
         return Err(super::unsupported_clause(create));
     }
-    let public = |schema: Option<String>| match schema.as_deref() {
-        None | Some("public") => Ok(()),
-        _ => Err(SqlError::unsupported("a schema other than public")),
-    };
     let name = match name {
         Some(name) => {
             let (schema, name) = split_name(name)?;
@@ -69,8 +69,7 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         }
         None => None,
     };
-    let (schema, table) = split_name(table_name)?;
-    public(schema)?;
+    let table = relation_named(table_name, catalog)?;
     let mut names = Vec::new();
     let mut texts = Vec::new();
     for column in columns {
@@ -119,10 +118,11 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
 
 impl NewUnique {
     /// Its name, which is also that of its index. Without one, it gets the same as in Postgres.
-    pub fn name(&self, table: &Table, is_taken: impl Fn(&str) -> bool) -> Result<String, SqlError> {
+    pub fn name(&self, table: &Table, is_taken: impl Fn(&Name) -> bool) -> Result<Name, SqlError> {
+        let is_taken = |name: &str| is_taken(&table.name.beside(name));
         if let Some(name) = &self.name {
             return match is_taken(name) {
-                false => Ok(name.clone()),
+                false => Ok(table.name.beside(name)),
                 true => {
                     let message = format!("relation \"{name}\" already exists");
                     Err(SqlError::new(code::DUPLICATE_TABLE, message))
@@ -135,21 +135,20 @@ impl NewUnique {
             .map(|index| &*table.columns[*index].name)
             .collect();
         let columns = columns.join("_");
-        Ok(constraint_name(
-            &table.name,
-            Some(&columns),
-            "key",
-            is_taken,
-        ))
+        let table = &table.name;
+        let name = constraint_name(table.plain(), Some(&columns), "key", is_taken);
+        Ok(table.beside(&name))
     }
 }
 
 impl NewSequence {
     /// The name that Postgres gives to the sequence of a column.
-    pub fn name(&self, table: &Table, is_taken: impl Fn(&str) -> bool) -> String {
+    pub fn name(&self, table: &Table, is_taken: impl Fn(&Name) -> bool) -> Name {
         let column = self.owner.as_ref().map(|owner| owner.column);
         let column = column.map(|column| &*table.columns[column].name);
-        constraint_name(&table.name, column, "seq", is_taken)
+        let table = &table.name;
+        let is_taken = |name: &str| is_taken(&table.beside(name));
+        table.beside(&constraint_name(table.plain(), column, "seq", is_taken))
     }
 }
 
@@ -157,7 +156,7 @@ impl NewSequence {
 #[derive(Clone, Debug)]
 pub(crate) struct IndexPlan {
     pub name: Option<String>,
-    pub table: String,
+    pub table: Name,
     pub columns: Vec<String>,
     /// Those that have to be texts, each with the operator class that says so.
     texts: Vec<(String, String)>,
@@ -182,8 +181,8 @@ impl IndexPlan {
     pub fn resolve(
         &self,
         table: &Table,
-        is_taken: impl Fn(&str) -> bool,
-    ) -> Result<(String, NewIndex), SqlError> {
+        is_taken: impl Fn(&Name) -> bool,
+    ) -> Result<(Name, NewIndex), SqlError> {
         let columns = self.columns.iter().map(|name| {
             table.column(name).ok_or_else(|| {
                 let message = format!("column \"{name}\" does not exist");
@@ -214,9 +213,10 @@ impl IndexPlan {
             Some(name) => name.clone(),
             None => {
                 let columns = self.columns.join("_");
-                constraint_name(&table.name, Some(&columns), "idx", is_taken)
+                let is_taken = |name: &str| is_taken(&table.name.beside(name));
+                constraint_name(table.name.plain(), Some(&columns), "idx", is_taken)
             }
         };
-        Ok((name, index))
+        Ok((table.name.beside(&name), index))
     }
 }

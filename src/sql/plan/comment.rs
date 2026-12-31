@@ -2,10 +2,13 @@
 
 use sqlparser::ast::{CommentObject, Ident, ObjectName};
 
-use super::Plan;
 use super::parse::OF_CONSTRAINT;
-use crate::sql::bind::{name_of, split_name};
+use super::schema::schema_named;
+use super::{Plan, relation_named, type_named};
+use crate::sql::bind::name_of;
+use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 
 /// What to say about something. It is only looked up when the statement runs.
 #[derive(Clone, Debug)]
@@ -17,18 +20,19 @@ pub(crate) struct CommentPlan {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Commented {
-    Table(String),
-    View(String),
-    Sequence(String),
-    Index(String),
-    Type(String),
+    Table(Name),
+    View(Name),
+    Sequence(Name),
+    Index(Name),
+    Type(Name),
+    Schema(String),
     /// Of a table or a view.
     Column {
-        table: String,
+        table: Name,
         name: String,
     },
     Constraint {
-        table: String,
+        table: Name,
         name: String,
     },
 }
@@ -37,18 +41,20 @@ pub(super) fn plan_comment(
     what: CommentObject,
     name: &ObjectName,
     text: Option<&String>,
+    catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let part = |i: usize| name.0.get(i).and_then(|part| part.as_ident());
     let on = match what {
-        CommentObject::Table => Commented::Table(public_name(name)?),
-        CommentObject::View => Commented::View(public_name(name)?),
-        CommentObject::Sequence => Commented::Sequence(public_name(name)?),
-        CommentObject::Index => Commented::Index(public_name(name)?),
-        CommentObject::Type => Commented::Type(public_name(name)?),
+        CommentObject::Table => Commented::Table(relation_named(name, catalog)?),
+        CommentObject::View => Commented::View(relation_named(name, catalog)?),
+        CommentObject::Sequence => Commented::Sequence(relation_named(name, catalog)?),
+        CommentObject::Index => Commented::Index(relation_named(name, catalog)?),
+        CommentObject::Schema => Commented::Schema(schema_named(name)?),
+        CommentObject::Type => Commented::Type(type_named(name, catalog)?),
         CommentObject::Column if part(0).is_some_and(|first| first.value == OF_CONSTRAINT) => {
             Commented::Constraint {
                 name: part(1).map(name_of).unwrap_or_default(),
-                table: public_name(&ObjectName(name.0[2..].to_vec()))?,
+                table: relation_named(&ObjectName(name.0[2..].to_vec()), catalog)?,
             }
         }
         CommentObject::Column => {
@@ -59,7 +65,7 @@ pub(super) fn plan_comment(
                 return Err(SqlError::new(code::SYNTAX, message));
             };
             Commented::Column {
-                table: public_name(&ObjectName(table))?,
+                table: relation_named(&ObjectName(table), catalog)?,
                 name: name_of(&column),
             }
         }
@@ -70,13 +76,4 @@ pub(super) fn plan_comment(
         // As in Postgres, an empty one is none.
         text: text.filter(|text| !text.is_empty()).cloned(),
     }))
-}
-
-fn public_name(name: &ObjectName) -> Result<String, SqlError> {
-    match split_name(name)? {
-        (Some(schema), _) if schema != "public" => {
-            Err(SqlError::unsupported("a schema other than public"))
-        }
-        (_, name) => Ok(name),
-    }
 }

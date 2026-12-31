@@ -1,6 +1,7 @@
 //! Whom a statement runs for, and whether that role may do something.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use super::USER;
 use super::error::{SqlError, code};
@@ -68,7 +69,12 @@ impl Actor {
     }
 
     /// Fails unless it is the owner. `what` is how messages call something with this name.
-    pub fn check_owner(&self, access: &Access, what: &str, name: &str) -> Result<(), SqlError> {
+    pub fn check_owner(
+        &self,
+        access: &Access,
+        what: &str,
+        name: impl fmt::Display,
+    ) -> Result<(), SqlError> {
         match self.owns(access) {
             true => Ok(()),
             false => Err(not_owner(what, name)),
@@ -82,7 +88,7 @@ impl Actor {
         kind: Kind,
         any: Rights,
         title: &str,
-        name: &str,
+        name: impl fmt::Display,
     ) -> Result<(), SqlError> {
         let has = self.is_superuser() || !access.rights_of(kind, &self.roles).common(any).is_none();
         match has {

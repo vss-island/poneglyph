@@ -12,6 +12,7 @@ use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, 
 use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
+use crate::sql::name::PUBLIC;
 use crate::sql::value::{Type, Value};
 
 /// More tables than this can't be joined, because handling a join takes stack space for each.
@@ -21,7 +22,8 @@ pub(super) const MAX_TABLES: usize = 100;
 #[derive(Default)]
 struct From {
     tables: Vec<Relation>,
-    names: Vec<String>,
+    /// With the schemas of those without another name.
+    names: Vec<(String, Option<String>)>,
     /// Of all tables together.
     columns: usize,
 }
@@ -53,15 +55,28 @@ impl From {
             }
             _ => plan_table(relation, known)?,
         };
-        let (joined, named) = self.add_table(named)?;
+        let schema = match relation {
+            TableFactor::Table {
+                name, alias: None, ..
+            } if !named.0.schema().is_empty() => Some(match known.is_in_view() {
+                // It can be in another one now.
+                true => split_name(name)?.0.unwrap_or_else(|| PUBLIC.into()),
+                false => named.0.schema().into(),
+            }),
+            _ => None,
+        };
+        let (joined, named) = self.add_table(named, schema)?;
         Ok((joined, named, lateral))
     }
 
     fn add_table(
         &mut self,
         (table, name): (Relation, String),
+        schema: Option<String>,
     ) -> Result<(Joined, NamedTable), SqlError> {
-        if self.names.contains(&name) {
+        // Two tables with the same name can be from different schemas.
+        let mut others = self.names.iter().filter(|(other, _)| *other == name);
+        if others.any(|(_, other)| schema.is_none() || other.is_none() || *other == schema) {
             let message = format!("table name \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
         }
@@ -69,9 +84,10 @@ impl From {
             let message = format!("a query can use at most {MAX_TABLES} tables");
             return Err(SqlError::new(code::TOO_COMPLEX, message));
         }
-        self.names.push(name.clone());
+        self.names.push((name.clone(), schema.clone()));
         let named = NamedTable {
             name,
+            schema,
             table: table.clone(),
             first: self.columns,
         };
@@ -103,7 +119,13 @@ pub(super) fn plan_from_and(
     let mut from = From::default();
     let others = plan_items(list, &mut from, known, binder)?;
     let first = from.columns;
-    let (changed, named) = from.add_table(changed)?;
+    let (changed, named) = {
+        let schema = match &changed.0 {
+            Relation::Table(t) if t.name.plain() == changed.1 => Some(t.name.schema().into()),
+            _ => None,
+        };
+        from.add_table(changed, schema)?
+    };
     let mut items = std::mem::take(&mut binder.scope).items;
     items.insert(
         0,
@@ -403,7 +425,7 @@ fn plan_join(
         let mut found = names.find(&name);
         let (left, size, mut hidden) = match found.next().ok_or_else(|| missing("left"))? {
             Found::Merged(m) => (m.value.clone(), m.size, Vec::new()),
-            Found::Column(t, index) => (qualified(&t.name, &name), 1, vec![t.first + index]),
+            Found::Column(t, index) => (qualified(t, &name), 1, vec![t.first + index]),
         };
         if found.next().is_some() {
             let message =
@@ -431,7 +453,7 @@ fn plan_join(
                 .filter(|m| m.name == name)
                 .flat_map(|m| m.hidden.clone()),
         );
-        let right = qualified(&table.name, &name);
+        let right = qualified(table, &name);
 
         let mut both = names.clone();
         both.tables.extend(tables.iter().cloned());
@@ -493,9 +515,15 @@ fn common_columns(left: &Item, right: &[NamedTable]) -> Vec<String> {
     names
 }
 
-pub(super) fn qualified(table: &str, column: &str) -> Ast {
-    let names = [table, column].map(|name| Ident::with_quote('"', name));
-    Ast::CompoundIdentifier(names.into())
+pub(super) fn qualified(table: &NamedTable, column: &str) -> Ast {
+    // Another table can have the same name in another schema.
+    let names = table
+        .schema
+        .as_deref()
+        .into_iter()
+        .chain([&*table.name, column]);
+    let names = names.map(|name| Ident::with_quote('"', name));
+    Ast::CompoundIdentifier(names.collect())
 }
 
 /// Different types only fit together if they are numbers, or a date and a time. An oid is a number too.

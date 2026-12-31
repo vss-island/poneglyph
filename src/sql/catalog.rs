@@ -1,7 +1,8 @@
 //! What tables exist, their columns, and how their rows are stored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,11 @@ use super::enums::{self, Definition, ENUM_VERSION, Enum, Made, Types};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::interval::Interval;
+use super::name::Name;
+use super::needs::{self, Need};
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
-use super::rights::{Access, Common, Role};
+use super::rights::{Access, Common, Rights, Role};
+use super::schema::{SCHEMA_VERSION, Schema, SearchPath};
 use super::sequence::{FREE_SEQUENCE_VERSION, NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
 use super::user::{self, USER_VERSIONS, User, Users};
@@ -59,7 +63,7 @@ pub(crate) struct Table {
     pub is_new: bool,
     /// Whether the last column is the posting time, see [`Self::with_time`].
     pub shows_time: bool,
-    pub name: String,
+    pub name: Name,
     /// Also those that were dropped, because the rows still have them.
     pub columns: Vec<Column>,
     /// The columns of the primary key.
@@ -99,7 +103,7 @@ pub(crate) struct TableIndex {
 /// changes that table, in the same transaction. Nobody can read it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Unique {
-    pub name: String,
+    pub name: Name,
     /// Has the number of the index. The columns of the constraint are its primary key, and then come those of the
     /// table's primary key.
     pub entries: Arc<Table>,
@@ -122,7 +126,7 @@ pub(crate) enum UniqueKind {
 impl TableIndex {
     /// `None` if it can't be an index of this table.
     fn of(
-        name: &str,
+        name: &Name,
         number: (TableNumber, Version),
         table: &Table,
         index: &NewIndex,
@@ -165,7 +169,7 @@ impl TableIndex {
 
 impl Unique {
     fn new(
-        name: &str,
+        name: &Name,
         (number, version): (TableNumber, Version),
         table: &Table,
         index: &NewIndex,
@@ -195,7 +199,7 @@ impl Unique {
             about: Arc::default(),
         };
         Self {
-            name: name.into(),
+            name: name.clone(),
             entries: Arc::new(entries),
             is_filled: index.is_filled,
             kind,
@@ -207,7 +211,7 @@ impl Unique {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NewIndex {
     /// The name of the table.
-    pub table: String,
+    pub table: Name,
     pub columns: Vec<usize>,
     /// Set if it keeps values apart.
     pub unique: Option<UniqueKind>,
@@ -218,12 +222,13 @@ pub(crate) struct NewIndex {
 /// An entry in the list of tables.
 pub(crate) enum Listing {
     Table(Table),
-    Index((TableNumber, Version), String, NewIndex),
-    Sequence((TableNumber, Version), String, NewSequence),
+    Index((TableNumber, Version), Name, NewIndex),
+    Sequence((TableNumber, Version), Name, NewSequence),
     User(String, User),
     Common(TableNumber, Common),
     View(Arc<View>),
     Type(Made),
+    Schema(String, Schema),
 }
 
 impl Listing {
@@ -254,6 +259,10 @@ impl Listing {
         if version == Value::Int(Common::VERSION) {
             let common = Common::decode(definition).filter(|_| name == Common::ENTRY)?;
             return Some(Self::Common(number, common));
+        }
+        if version == Value::Int(SCHEMA_VERSION) {
+            let (name, schema) = Schema::decode((number, redefined), name, definition)?;
+            return Some(Self::Schema(name, schema));
         }
         if version == Value::Int(ENUM_VERSION) {
             let ty = Definition::decode(About::decode(definition)?.1)?;
@@ -311,7 +320,7 @@ impl NewIndex {
         };
         let start = [
             Value::Int(version),
-            Value::Text(self.table.clone()),
+            Value::Text(self.table.key().into()),
             Value::Int(self.columns.len() as i64),
         ];
         let columns = self.columns.iter().map(|index| Value::Int(*index as i64));
@@ -337,7 +346,7 @@ impl NewIndex {
         let mut versions = UNIQUE_VERSIONS.iter();
         let unique = versions.find(|v| v.0 == *version);
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
-            table: table.clone(),
+            table: table.as_str().into(),
             columns,
             unique: unique.map(|v| v.1),
             is_filled: unique.is_none_or(|v| v.2),
@@ -353,7 +362,7 @@ pub(crate) struct Reference {
     /// One for each column of the other table's primary key or `UNIQUE` constraint, in the same order.
     pub columns: Vec<usize>,
     /// The name of the other table.
-    pub table: String,
+    pub table: Name,
     /// The columns of the `UNIQUE` constraint there. Without them, it is about the primary key.
     pub to: Option<Vec<usize>>,
     /// See [`Check::is_valid`].
@@ -522,7 +531,7 @@ pub(crate) enum Default {
     Number(Numbered),
     /// The next number of the sequence with this name. Its number is only filled in when all sequences are known. It is
     /// `None` if there is none with the name.
-    Sequence(String, Option<TableNumber>),
+    Sequence(Name, Option<TableNumber>),
     /// Anything else, with its SQL, which is what is stored.
     Computed(String, Expr),
 }
@@ -776,11 +785,16 @@ impl Check {
 }
 
 impl Relation {
-    pub fn schema(&self) -> &'static str {
+    pub fn schema(&self) -> &str {
         match self {
-            Self::Table(_) => "public",
-            Self::Query(query) if query.is_view => "public",
+            Self::Table(table) => table.name.schema(),
+            Self::Query(query) if query.view.is_some() => {
+                query.view.as_ref().map_or("", Name::schema)
+            }
             Self::Schema(table) => table.schema,
+            Self::Computed(computed) if computed.sequence.is_some() => {
+                computed.sequence.as_ref().map_or("", Name::schema)
+            }
             Self::Query(_)
             | Self::With(_)
             | Self::Operation(_)
@@ -791,7 +805,7 @@ impl Relation {
 
     pub fn name(&self) -> &str {
         match self {
-            Self::Table(table) => &table.name,
+            Self::Table(table) => table.name.plain(),
             Self::Schema(table) => table.name,
             Self::Query(query) => &query.name,
             Self::With(reader) => &reader.of.name,
@@ -877,10 +891,10 @@ impl Table {
     }
 
     /// The name of the primary key, or `None` if it has none that anybody can see.
-    pub fn key_name(&self) -> Option<String> {
+    pub fn key_name(&self) -> Option<Name> {
         match self.has_hidden_key() {
             true => self.later_key().map(|(_, unique)| unique.name.clone()),
-            false => Some(format!("{}_pkey", self.name)),
+            false => Some(self.name.beside(&format!("{}_pkey", self.name))),
         }
     }
 
@@ -1162,7 +1176,7 @@ impl Table {
                 Some(Default::UuidV4) => (4, Value::Null),
                 Some(Default::Number(kind)) => (5, Value::Int(*kind as i64)),
                 Some(Default::Computed(sql, _)) => (6, Value::Text(sql.clone())),
-                Some(Default::Sequence(name, _)) => (7, Value::Text(name.clone())),
+                Some(Default::Sequence(name, _)) => (7, Value::Text(name.key().into())),
             };
             put(Value::Int(kind));
             put(constant);
@@ -1185,7 +1199,7 @@ impl Table {
             put(Value::Int(self.references.len() as i64));
             for reference in &self.references {
                 put(Value::Text(reference.name.clone()));
-                put(Value::Text(reference.table.clone()));
+                put(Value::Text(reference.table.key().into()));
                 put(Value::Int(reference.columns.len() as i64));
                 for index in &reference.columns {
                     put(Value::Int(*index as i64));
@@ -1280,7 +1294,7 @@ impl Table {
                 }
                 6 => None,
                 7 => match constant {
-                    Value::Text(name) => Some(Default::Sequence(name, None)),
+                    Value::Text(name) => Some(Default::Sequence(name.into(), None)),
                     _ => return None,
                 },
                 _ => return None,
@@ -1337,7 +1351,7 @@ impl Table {
                 references.push(Reference {
                     name,
                     columns,
-                    table,
+                    table: table.into(),
                     to: None,
                     is_valid: true,
                     deferral: Deferral::Never,
@@ -1465,22 +1479,28 @@ pub(crate) struct Catalog {
     list: Arc<[state::Table]>,
     /// Tables and indexes from this number on are new, see [`Table::is_new`]. `None` if there are none.
     first_new: Option<TableNumber>,
-    tables: HashMap<String, Arc<Table>>,
+    tables: HashMap<Name, Arc<Table>>,
     /// The names of all indexes, with those of their tables.
-    indexes: HashMap<String, (String, TableNumber)>,
+    indexes: HashMap<Name, (Name, TableNumber)>,
     sequences: Sequences,
-    views: BTreeMap<String, Arc<View>>,
+    views: BTreeMap<Name, Arc<View>>,
     pub users: Users,
     pub common: Common,
     /// Its entry in the list, if there is one.
     pub common_entry: Option<TableNumber>,
     pub types: Types,
+    /// Without `public`.
+    pub schemas: BTreeMap<String, Schema>,
+    /// Where names without a schema are looked up.
+    pub path: SearchPath,
+    /// For the names in the queries of views, once somebody has asked.
+    types_in_views: Lazy<Types>,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
-    /// The same for those who don't look into the schema `public`.
-    system_with_schemas: OnceLock<Arc<System>>,
+    /// The same with other search paths.
+    others: Others,
     /// The tables that refer to the one with this name, and which of their references do.
-    referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
+    referrers: HashMap<Name, Vec<(Arc<Table>, usize)>>,
     /// How often the list of tables had changed, see [`changes`](crate::state::changes).
     pub changes: u64,
     /// The same for the rights. Those of a transaction can be newer than its tables, see [`Self::with_rights_of`].
@@ -1490,10 +1510,39 @@ pub(crate) struct Catalog {
     pub as_of: Time,
 }
 
+/// See [`Catalog::for_path`]. A changed copy of a catalog must not have those of the old one.
+#[derive(Debug, std::default::Default)]
+struct Others(Mutex<Vec<Arc<Catalog>>>);
+
+impl Clone for Others {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Worked out from the rest of a catalog. A changed copy has to do that again.
+#[derive(Debug)]
+struct Lazy<T>(OnceLock<T>);
+
+impl<T> std::default::Default for Lazy<T> {
+    fn default() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl<T> Clone for Lazy<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// How many of [`Others`] are kept.
+const MAX_OTHERS: usize = 16;
+
 /// The sequences of all tables.
 #[derive(Clone, Debug, std::default::Default)]
 struct Sequences {
-    names: HashMap<String, TableNumber>,
+    names: HashMap<Name, TableNumber>,
     by_number: HashMap<TableNumber, Arc<Sequence>>,
 }
 
@@ -1503,7 +1552,7 @@ impl Sequences {
         &mut self,
         table: Option<&mut Table>,
         number: (TableNumber, Version),
-        name: String,
+        name: Name,
         new: NewSequence,
         is_new: bool,
     ) -> Option<()> {
@@ -1530,7 +1579,7 @@ impl Sequences {
     }
 
     /// Fills in the numbers of the sequences that are defaults.
-    fn fill_in(&self, tables: &mut HashMap<String, Arc<Table>>) {
+    fn fill_in(&self, tables: &mut HashMap<Name, Arc<Table>>) {
         for table in tables.values_mut() {
             let number_of = |column: &Column| match &column.default {
                 Some(Default::Sequence(name, number)) => {
@@ -1568,12 +1617,22 @@ pub(crate) struct Edition {
     changes: u64,
     /// Not 0 if a transaction makes tables or is about to change more.
     view: u64,
+    /// Not 0 if names without a schema can mean something else than usual.
+    path: u64,
 }
 
 impl Edition {
-    /// Whether it is the same for everybody, and not only for one transaction.
+    /// Whether it is the same for everybody with this search path, and not only for one transaction.
     pub fn is_shared(self) -> bool {
         self.view == 0
+    }
+
+    /// What tells search paths apart. Empty for the usual one.
+    pub fn path_key(self) -> String {
+        match self.path {
+            0 => String::new(),
+            path => format!("{path:x}"),
+        }
     }
 }
 
@@ -1590,6 +1649,7 @@ impl Catalog {
         let edition = Edition {
             changes: changes - listings.len() as u64,
             view: 0,
+            path: 0,
         };
         let mut tables = HashMap::new();
         let mut indexes = HashMap::new();
@@ -1597,7 +1657,9 @@ impl Catalog {
         let mut users = Users::default();
         let (mut common, mut common_entry) = (Common::default(), None);
         let mut types = Types::default();
+        types.set_path(&SearchPath::default());
         let mut views = BTreeMap::new();
+        let mut schemas = BTreeMap::new();
         // After TRUNCATE, a sequence can come before its table.
         let is_part =
             |listing: &Listing| matches!(listing, Listing::Index(..) | Listing::Sequence(..));
@@ -1622,6 +1684,9 @@ impl Catalog {
                 Listing::User(name, user) => users.insert(name, user),
                 Listing::Common(number, new) => (common, common_entry) = (new, Some(number)),
                 Listing::Type(made) => types.insert(made),
+                Listing::Schema(name, schema) => {
+                    schemas.insert(name, schema);
+                }
                 Listing::View(view) => {
                     views.insert(view.name.clone(), view);
                 }
@@ -1642,6 +1707,10 @@ impl Catalog {
             common,
             common_entry,
             types,
+            types_in_views: Lazy::default(),
+            schemas,
+            path: SearchPath::default(),
+            others: Others::default(),
             changes,
             rights_as_of: changes,
             edition,
@@ -1649,7 +1718,6 @@ impl Catalog {
             first_new: None,
             as_of,
             system: OnceLock::new(),
-            system_with_schemas: OnceLock::new(),
         })
     }
 
@@ -1731,6 +1799,9 @@ impl Catalog {
                 (new.common, new.common_entry) = (common, Some(number));
             }
             Listing::Type(made) => new.types.insert(made),
+            Listing::Schema(name, schema) => {
+                new.schemas.insert(name, schema);
+            }
             Listing::View(view) => {
                 new.views.insert(view.name.clone(), view);
             }
@@ -1746,13 +1817,13 @@ impl Catalog {
         new.first_new = self.first_new.or(Some(number));
         new.edition.view = view;
         new.system = OnceLock::new();
-        new.system_with_schemas = OnceLock::new();
         Ok(new)
     }
 
     fn with_list(&self, list: Vec<state::Table>, view: u64) -> Result<Self, Error> {
         let mut new = Self::load(list, self.as_of)?;
         new.changes = self.changes;
+        new.set_path(&self.path);
         // Those in the list are the ones from then.
         new.rights_as_of = self.changes;
         new.edition.view = view;
@@ -1798,7 +1869,6 @@ impl Catalog {
         let mut new = self.clone();
         new.rights_as_of = newest.changes;
         new.system = OnceLock::new();
-        new.system_with_schemas = OnceLock::new();
         let later = newest.users.all().filter(|(_, user)| !is_same(user.number));
         let later: BTreeSet<_> = later.map(|(_, user)| Role::of(user.number)).collect();
         new.users = Users::default();
@@ -1820,6 +1890,8 @@ impl Catalog {
         rights.extend(views.map(|v| (v.number, &v.new.about.access)));
         let sequences = newest.sequences.by_number.values();
         rights.extend(sequences.map(|s| (s.number, &s.about.access)));
+        let schemas = newest.schemas.values();
+        rights.extend(schemas.map(|s| (s.entry.0, &s.about.access)));
         let newer = |number, access: &Access| {
             let newer = rights.get(&number).filter(|_| is_same(number))?;
             if **newer == *access {
@@ -1829,6 +1901,11 @@ impl Catalog {
             newer.forget(&later);
             Some(newer)
         };
+        for schema in new.schemas.values_mut() {
+            if let Some(access) = newer(schema.entry.0, &schema.about.access) {
+                Arc::make_mut(&mut schema.about).access = access;
+            }
+        }
         for sequence in new.sequences.by_number.values_mut() {
             if let Some(access) = newer(sequence.number, &sequence.about.access) {
                 Arc::make_mut(&mut Arc::make_mut(sequence).about).access = access;
@@ -1888,25 +1965,30 @@ impl Catalog {
     }
 
     /// Whether there is a table, an index, a sequence or a view with this name.
-    pub fn has(&self, name: &str) -> bool {
+    pub fn has(&self, name: &Name) -> bool {
         self.tables.contains_key(name)
             || self.indexes.contains_key(name)
             || self.has_sequence(name)
             || self.views.contains_key(name)
     }
 
-    /// Finds a view by its name with an optional schema.
-    pub fn view(&self, schema: Option<&str>, name: &str) -> Option<&Arc<View>> {
-        let is_public = schema.is_none_or(|s| s == "public");
-        let is_other = SchemaTable::find(schema, name).is_some();
-        self.views.get(name).filter(|_| is_public && !is_other)
+    /// Finds a view by its name.
+    pub fn view(&self, name: &Name) -> Option<&Arc<View>> {
+        self.views.get(name)
     }
 
     pub fn all_views(&self) -> impl Iterator<Item = &Arc<View>> {
         self.views.values()
     }
 
-    pub fn has_sequence(&self, name: &str) -> bool {
+    /// Those of tables, indexes, sequences and views.
+    pub fn names_of_relations(&self) -> impl Iterator<Item = &Name> {
+        let sequences = self.sequences.names.keys();
+        let others = self.indexes.keys().chain(self.views.keys());
+        self.tables.keys().chain(sequences).chain(others)
+    }
+
+    pub fn has_sequence(&self, name: &Name) -> bool {
         self.sequences.names.contains_key(name)
     }
 
@@ -1914,8 +1996,8 @@ impl Catalog {
         self.sequences.by_number.get(&number)
     }
 
-    pub fn sequence_named(&self, name: &str) -> Option<&Arc<Sequence>> {
-        self.all_sequences().find(|sequence| sequence.name == name)
+    pub fn sequence_named(&self, name: &Name) -> Option<&Arc<Sequence>> {
+        self.sequence(*self.sequences.names.get(name)?)
     }
 
     pub fn all_sequences(&self) -> impl Iterator<Item = &Arc<Sequence>> {
@@ -1926,21 +2008,30 @@ impl Catalog {
     pub fn owned(&self) -> impl Iterator<Item = (String, &Access)> {
         let title = |what: &str, name: &str| format!("{what} {name}");
         let tables = self.tables.values();
-        let tables = tables.map(move |t| (title("table", &t.name), &t.about.access));
+        let tables = tables.map(move |t| (title("table", t.name.plain()), &t.about.access));
         let views = self.views.values();
-        let views = views.map(move |v| (title("view", &v.name), &v.new.about.access));
+        let views = views.map(move |v| (title("view", v.name.plain()), &v.new.about.access));
         let sequences = self.sequences.by_number.values();
-        let sequences = sequences.map(move |s| (title("sequence", &s.name), &s.about.access));
+        let sequences =
+            sequences.map(move |s| (title("sequence", s.name.plain()), &s.about.access));
         let types = self.types.all();
-        let types = types.map(move |t| (title("type", &t.ty.definition().name), &t.about.access));
-        let common = [
-            ("schema public".into(), &self.common.schema),
-            ("database".into(), &self.common.database),
-        ];
+        let types = types.map(move |t| {
+            (
+                title("type", t.ty.definition().name.plain()),
+                &t.about.access,
+            )
+        });
+        let schemas = self.schemas.iter();
+        let schemas = schemas.map(move |(name, s)| (title("schema", name), &s.about.access));
+        let common = [("database".into(), &self.common.database)];
+        let public = self.common.schema.iter();
+        let public = public.map(|access| ("schema public".into(), access));
         tables
+            .chain(public)
             .chain(views)
             .chain(sequences)
             .chain(types)
+            .chain(schemas)
             .chain(common)
     }
 
@@ -1965,11 +2056,11 @@ impl Catalog {
         found
     }
 
-    pub fn table(&self, name: &str) -> Option<&Arc<Table>> {
+    pub fn table(&self, name: &Name) -> Option<&Arc<Table>> {
         self.tables.get(name)
     }
 
-    pub fn index(&self, name: &str) -> Option<(&Arc<Table>, &TableIndex)> {
+    pub fn index(&self, name: &Name) -> Option<(&Arc<Table>, &TableIndex)> {
         let (table, number) = self.indexes.get(name)?;
         let table = self.table(table)?;
         let index = table.indexes.iter().find(|i| i.number == *number)?;
@@ -1977,14 +2068,14 @@ impl Catalog {
     }
 
     /// The names of the indexes of all tables.
-    pub fn names_of_indexes(&self) -> HashMap<TableNumber, &str> {
+    pub fn names_of_indexes(&self) -> HashMap<TableNumber, &Name> {
         let indexes = self.indexes.iter();
-        let names = indexes.map(|(name, (_, number))| (*number, name.as_str()));
+        let names = indexes.map(|(name, (_, number))| (*number, name));
         names.collect()
     }
 
     /// The indexes of a table, with their names.
-    pub fn indexes_of(&self, table: &Table) -> Vec<(String, TableIndex)> {
+    pub fn indexes_of(&self, table: &Table) -> Vec<(Name, TableIndex)> {
         let indexes = table.indexes.iter().filter_map(|index| {
             let mut names = self.indexes.iter();
             let (name, _) = names.find(|(_, (_, number))| *number == index.number)?;
@@ -1994,7 +2085,7 @@ impl Catalog {
     }
 
     /// The tables that refer to this one, with their references to it.
-    pub fn referrers(&self, name: &str) -> impl Iterator<Item = (&Arc<Table>, &Reference)> {
+    pub fn referrers(&self, name: &Name) -> impl Iterator<Item = (&Arc<Table>, &Reference)> {
         let referrers = self.referrers.get(name).into_iter().flatten();
         referrers.map(|(table, index)| (table, &table.references[*index]))
     }
@@ -2010,37 +2101,54 @@ impl Catalog {
 
     /// Finds a table by its name with an optional schema.
     pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
-        if let Some(table) = SchemaTable::find(schema, name) {
+        if let Some(table) = self.system_table(schema, name) {
             return Ok(Relation::Schema(table.clone()));
         }
-        let found = match schema {
-            None | Some("public") => self.table(name).cloned().map(Relation::Table),
-            _ => None,
+        let resolved = self.resolve(schema, name);
+        self.table_named(&resolved)
+            .map(Relation::Table)
+            .map_err(|error| {
+                let is_missing = error.code == code::NO_TABLE;
+                if is_missing {
+                    // Those who may not look into the schema don't learn what is there.
+                    needs::note(Need::of(&resolved, Rights::NONE));
+                }
+                if is_missing && (schema == Some("pg_catalog") || name.starts_with("pg_")) {
+                    return error.hint("Poneglyph has only some of the system tables of Postgres.");
+                }
+                error
+            })
+    }
+
+    /// The error says what else has this name.
+    pub fn table_named(&self, name: &Name) -> Result<Arc<Table>, SqlError> {
+        let is = |what: &str| {
+            let message = format!("\"{name}\" is {what}, not a table");
+            SqlError::new(code::WRONG_OBJECT, message)
         };
-        let schema_prefix = schema.map(|s| format!("{s}.")).unwrap_or_default();
-        found.ok_or_else(|| {
-            if schema.is_none_or(|s| s == "public") && self.indexes.contains_key(name) {
-                let message = format!("\"{name}\" is an index, not a table");
-                return SqlError::new(code::WRONG_OBJECT, message);
-            }
-            if schema.is_none_or(|s| s == "public") && self.has_sequence(name) {
-                let message = format!("\"{name}\" is a sequence, not a table");
-                return SqlError::new(code::WRONG_OBJECT, message);
-            }
-            if self.view(schema, name).is_some() {
-                let message = format!("\"{name}\" is a view, not a table");
-                return SqlError::new(code::WRONG_OBJECT, message);
-            }
-            let error = SqlError::no_table(&format!("{schema_prefix}{name}"));
-            if schema == Some("pg_catalog") || name.starts_with("pg_") {
-                return error.hint("Poneglyph has only some of the system tables of Postgres.");
-            }
-            error
-        })
+        match self.table(name) {
+            Some(table) => Ok(table.clone()),
+            None if self.indexes.contains_key(name) => Err(is("an index")),
+            None if self.has_sequence(name) => Err(is("a sequence")),
+            None if self.view(name).is_some() => Err(is("a view")),
+            None => Err(SqlError::no_table(name)),
+        }
     }
 
     pub fn all_tables(&self) -> impl Iterator<Item = &Arc<Table>> {
         self.tables.values()
+    }
+
+    /// The types as the queries of views name them, whatever the client's search path is.
+    pub fn types_in_views(&self) -> &Types {
+        if self.path.is_usual() {
+            return &self.types;
+        }
+        self.types_in_views.0.get_or_init(|| {
+            let mut types = self.types.clone();
+            types.set_path(&SearchPath::default());
+            types
+        })
     }
 
     /// Whether a table was made after this time. Then the shards don't have its rows as of that time, not even if they were
@@ -2052,19 +2160,45 @@ impl Catalog {
 
     /// What the system tables show.
     pub fn system(&self) -> &Arc<System> {
-        self.system
-            .get_or_init(|| Arc::new(System::new(self, false)))
+        self.system.get_or_init(|| Arc::new(System::new(self)))
     }
 
-    /// The same, where each name of a table, a sequence or a type is shown with its schema.
-    pub fn system_with_schemas(&self) -> &Arc<System> {
-        self.system_with_schemas
-            .get_or_init(|| Arc::new(System::new(self, true)))
+    /// The same for a client who looks for names in these schemas.
+    pub fn for_path(self: &Arc<Self>, path: &SearchPath) -> Arc<Self> {
+        if self.path == *path {
+            return self.clone();
+        }
+        let mut others = self.others.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(other) = others.iter().find(|other| other.path == *path) {
+            return other.clone();
+        }
+        let mut new = Self::clone(self);
+        new.set_path(path);
+        new.system = OnceLock::new();
+        let new = Arc::new(new);
+        if others.len() == MAX_OTHERS {
+            others.remove(0);
+        }
+        others.push(new.clone());
+        new
+    }
+
+    fn set_path(&mut self, path: &SearchPath) {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        // Something new can come before what a name has meant until now.
+        self.changes.hash(&mut hasher);
+        self.edition.path = match path.is_usual() {
+            true => 0,
+            false => hasher.finish().max(1),
+        };
+        self.path = path.clone();
+        self.types.set_path(path);
     }
 }
 
 /// See [`Catalog::referrers`].
-fn referrers(tables: &HashMap<String, Arc<Table>>) -> HashMap<String, Vec<(Arc<Table>, usize)>> {
+fn referrers(tables: &HashMap<Name, Arc<Table>>) -> HashMap<Name, Vec<(Arc<Table>, usize)>> {
     let mut referrers = HashMap::<_, Vec<_>>::new();
     for table in tables.values() {
         for (index, reference) in table.references.iter().enumerate() {
@@ -2127,7 +2261,7 @@ mod tests {
             let bytes = index.encode();
             let listing = Listing::decode(number, 4, "i", &bytes);
             assert!(matches!(&listing, Some(Listing::Index(n, name, found))
-            if *n == (number, 4) && name == "i" && *found == index));
+            if *n == (number, 4) && *name == "i".into() && *found == index));
             for len in 0..bytes.len() {
                 assert!(Listing::decode(number, 0, "i", &bytes[..len]).is_none());
             }
@@ -2143,9 +2277,14 @@ mod tests {
                 Catalog::of(listings, 2, Time::ZERO)
             };
             let found = catalog(&[4, 1]).unwrap();
-            let (table, index) = found.index("i").unwrap();
-            assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
-            assert!(found.has("i") && found.table("i").is_none() && found.changes == 2);
+            let (table, index) = found.index(&"i".into()).unwrap();
+            assert_eq!(
+                (table.name.plain(), &*index.columns),
+                ("orders", &[4, 1][..])
+            );
+            assert!(
+                found.has(&"i".into()) && found.table(&"i".into()).is_none() && found.changes == 2
+            );
             assert!(catalog(&[5]).is_none());
             let unique = index.unique.as_ref().map(|unique| unique.is_filled);
             assert_eq!(unique, kind.map(|_| is_filled));
@@ -2286,10 +2425,10 @@ mod tests {
             // One that lacks a column which every row has is damaged.
             assert_eq!(table.decode_row(&encode_row(&old[1..])), None);
             let bytes = table.encode();
-            let read = Table::decode(table.number, &table.name, &bytes);
+            let read = Table::decode(table.number, table.name.key(), &bytes);
             assert_eq!(read.as_ref(), Some(&table));
             for len in 0..bytes.len() {
-                let part = Table::decode(table.number, &table.name, &bytes[..len]);
+                let part = Table::decode(table.number, table.name.key(), &bytes[..len]);
                 assert_eq!(part, None);
             }
             table.columns[last - 1].drop();

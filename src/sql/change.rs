@@ -22,6 +22,7 @@ use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::memory::Reserved;
+use super::name::Name;
 use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
 use super::sequence::Numbers;
@@ -559,10 +560,28 @@ impl OwnRows {
 
     /// All tables as the transaction sees them.
     pub fn catalog(&self, db: &Database) -> Arc<Catalog> {
-        match &self.changed {
+        let catalog = match &self.changed {
             Some((_, catalog)) => catalog.clone(),
             None => db.catalog(),
+        };
+        match &self.numbers {
+            Some(numbers) => catalog.for_path(&numbers.path()),
+            None => catalog,
         }
+    }
+
+    /// From now on, [`Self::catalog`] is the same until the transaction changes it. Returns `false` if it was already.
+    pub fn hold_catalog(&mut self, db: &Database) -> bool {
+        let is_first = self.changed.is_none();
+        if is_first {
+            self.changed = Some((Pending::default(), self.catalog(db)));
+        }
+        is_first
+    }
+
+    /// Undoes [`Self::hold_catalog`] after a statement that has changed nothing.
+    pub fn let_go_of_catalog(&mut self) {
+        self.changed = None;
     }
 
     /// Takes over the rights that others have changed since the transaction changed a table. Each statement begins with this.
@@ -598,7 +617,7 @@ impl OwnRows {
 
     /// The names that a table and its foreign key have after what the transaction has done to them, or `None` if it has
     /// dropped one of them. The table must be as it was before.
-    pub fn still_refers(&self, table: &Table, reference: &Reference) -> Option<(String, String)> {
+    pub fn still_refers(&self, table: &Table, reference: &Reference) -> Option<(Name, String)> {
         let changed = self.changed.as_ref().filter(|(pending, catalog)| {
             let number = &table.number;
             // A new table of the transaction can have the same number as this one.

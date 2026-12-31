@@ -18,7 +18,7 @@ statement ok
 CREATE VIEW names AS SELECT shops.*, (SELECT count(*) FROM open) FROM shops
 
 query T
-SELECT pg_get_viewdef('names'::regclass)
+SELECT pg_get_viewdef('public.names'::regclass)
 ----
 " SELECT\n  shops.*,\n  (SELECT count(*) FROM open)\nFROM\n  shops;"
 
@@ -44,7 +44,7 @@ SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'orders'::r
 "FOREIGN KEY (shop) REFERENCES \"The shops\"(id)"
 
 query B
-SELECT pg_table_is_visible('orders'::regclass)
+SELECT pg_table_is_visible('public.orders'::regclass)
 ----
 t
 
@@ -64,12 +64,12 @@ SELECT current_schemas(true)
 {pg_catalog}
 
 query T
-SELECT pg_get_viewdef('open'::regclass)
+SELECT pg_get_viewdef('public.open'::regclass)
 ----
 " WITH shops AS (\n  SELECT\n    *\n  FROM\n    (\n      SELECT\n        id,\n        title AS \"Name\"\n      FROM\n        public.\"The shops\"\n    ) AS shops\n)\nSELECT\n  o.id,\n  shops.\"Name\",\n  o.state\nFROM\n  public.orders o\n  JOIN shops ON shops.id = o.shop\nWHERE\n  state = 'new'::public.state;"
 
 query T
-SELECT pg_get_viewdef('names'::regclass)
+SELECT pg_get_viewdef('public.names'::regclass)
 ----
 " SELECT\n  shops.*,\n  (SELECT count(*) FROM public.open)\nFROM\n  (\n    SELECT\n      id,\n      title AS \"Name\"\n    FROM\n      public.\"The shops\"\n  ) AS shops;"
 
@@ -88,7 +88,7 @@ nextval('public.numbers'::regclass)
 'new'::public.state
 
 query TT
-SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'orders'::regclass AND attnum > 0 ORDER BY attnum
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.orders'::regclass AND attnum > 0 ORDER BY attnum
 ----
 id bigint
 shop integer
@@ -96,7 +96,7 @@ state public.state
 states public.state[]
 
 query BT
-SELECT pg_table_is_visible('orders'::regclass), 'orders'::regclass
+SELECT pg_table_is_visible('public.orders'::regclass), 'public.orders'::regclass
 ----
 f public.orders
 

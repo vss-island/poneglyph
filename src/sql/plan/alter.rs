@@ -24,11 +24,11 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
-use super::parse::{ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
+use super::parse::{IN_SCHEMA, ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
 use super::user::RoleName;
 use super::write::default_value;
-use super::{IndexPlan, NewUnique, Plan};
+use super::{IndexPlan, NewUnique, Plan, relation_named, type_named};
 use crate::numbers::TableNumber;
 use crate::sql::about::Part;
 use crate::sql::bind::{name_of, split_name, stored_type};
@@ -36,8 +36,8 @@ use crate::sql::catalog::{
     Catalog, Check, Column, Default, Limit, NewIndex, Numbered, Pending, Reference, Table,
     TableIndex, Unique, UniqueKind,
 };
-use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::sequence::{NewSequence, Sequence};
 use crate::sql::system::{CatalogFunction, Known};
 use crate::sql::value::{Type, Value};
@@ -47,7 +47,7 @@ use crate::sql::view::View;
 #[derive(Clone, Debug)]
 pub(crate) enum AlterPlan {
     Table {
-        name: String,
+        name: Name,
         /// `ALTER VIEW` and the like only change that. `ALTER TABLE` can rename a view too, or give it another owner.
         only: Option<Only>,
         if_exists: bool,
@@ -55,7 +55,7 @@ pub(crate) enum AlterPlan {
         changes: Vec<TableChange>,
     },
     RenameIndex {
-        name: String,
+        name: Name,
         to: String,
     },
 }
@@ -137,20 +137,11 @@ pub(crate) enum TableChange {
         to: String,
     },
     SetOwner(RoleName),
-}
-
-/// The name of something in the only schema.
-fn public_name(name: &ObjectName) -> Result<String, SqlError> {
-    match split_name(name)? {
-        (Some(schema), _) if schema != "public" => {
-            Err(SqlError::unsupported("a schema other than public"))
-        }
-        (_, name) => Ok(name),
-    }
+    SetSchema(String),
 }
 
 /// The new name of a table or an index, which stays in its schema.
-fn new_name(name: &ObjectName) -> Result<String, SqlError> {
+fn name_beside(name: &ObjectName) -> Result<String, SqlError> {
     let (None, name) = split_name(name)? else {
         let message = "the new name can't have a schema";
         return Err(SqlError::new(code::SYNTAX, message));
@@ -209,7 +200,7 @@ pub(super) fn plan_alter_table(
             "ALTER VIEW with anything but RENAME TO",
         ));
     }
-    let changes = operations.iter().map(|o| plan_change(o, &catalog.types));
+    let changes = operations.iter().map(|o| plan_change(o, catalog));
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
     let is_name = |change: &TableChange| {
         use TableChange::{Rename, RenameColumn, RenameConstraint};
@@ -235,7 +226,10 @@ pub(super) fn plan_alter_table(
         _ => 5,
     });
     Ok(Plan::Alter(AlterPlan::Table {
-        name: public_name(&name)?,
+        name: match only {
+            Some(Only::Type) => type_named(&name, catalog)?,
+            _ => relation_named(&name, catalog)?,
+        },
         only: if is_view { Some(Only::View) } else { only },
         if_exists: *if_exists,
         changes,
@@ -245,15 +239,16 @@ pub(super) fn plan_alter_table(
 pub(super) fn plan_alter_index(
     name: &ObjectName,
     operation: &AlterIndexOperation,
+    catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let AlterIndexOperation::RenameIndex { index_name } = operation;
     Ok(Plan::Alter(AlterPlan::RenameIndex {
-        name: public_name(name)?,
-        to: new_name(index_name)?,
+        name: relation_named(name, catalog)?,
+        to: name_beside(index_name)?,
     }))
 }
 
-fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlError> {
+fn plan_change(operation: &Operation, catalog: &Catalog) -> Result<TableChange, SqlError> {
     let other = || {
         let text: String = operation.to_string().chars().take(200).collect();
         SqlError::unsupported(format!("ALTER TABLE … {text}"))
@@ -265,7 +260,7 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
             column_def,
             column_position: None,
         } => {
-            plan_column(column_def, types)?;
+            plan_column(column_def, catalog)?;
             TableChange::AddColumn {
                 column: Box::new(column_def.clone()),
                 if_not_exists: *if_not_exists,
@@ -298,8 +293,11 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
         }
         Operation::RenameTable {
             table_name: RenameTableNameKind::To(name),
-        } => TableChange::Rename {
-            to: new_name(name)?,
+        } => match split_name(name) {
+            Ok((Some(mark), schema)) if mark == IN_SCHEMA => TableChange::SetSchema(schema),
+            _ => TableChange::Rename {
+                to: name_beside(name)?,
+            },
         },
         Operation::OwnerTo { new_owner } => TableChange::SetOwner(match new_owner {
             ast::Owner::Ident(name) => RoleName::Named(name_of(name)),
@@ -362,7 +360,7 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
                     .as_ref()
                     .is_none_or(|e| is_the_column(e, &column, data_type)) =>
                 {
-                    let (ty, limit) = stored_type(data_type, types)?;
+                    let (ty, limit) = stored_type(data_type, &catalog.types)?;
                     TableChange::SetType { column, ty, limit }
                 }
                 _ => return Err(other()),
@@ -381,16 +379,16 @@ struct Draft<'a> {
     /// What its columns and constraints are now. The indexes are below.
     table: Arc<Table>,
     /// Its indexes, with their names.
-    indexes: Vec<(String, TableIndex)>,
+    indexes: Vec<(Name, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
     know: Know<'a>,
     /// How many columns the table had before.
     old_columns: usize,
     /// The new indexes that keep values apart, with their names.
-    uniques: Vec<(String, NewIndex)>,
+    uniques: Vec<(Name, NewIndex)>,
     /// Those of columns that didn't number their rows before, with their names.
-    sequences: Vec<(String, NewSequence)>,
+    sequences: Vec<(Name, NewSequence)>,
     /// The constraints that the old rows have to be checked for, and whether they are new.
     unchecked: Vec<(Constraint, bool)>,
     /// Tables that a new foreign key refers to.
@@ -402,7 +400,7 @@ struct Draft<'a> {
 pub(crate) struct Unchecked {
     pub table: TableNumber,
     /// The name of the table after the statement.
-    pub name: String,
+    pub name: Name,
     /// Those that the same statement has added have a `true`.
     pub constraints: Vec<(Constraint, bool)>,
 }
@@ -427,9 +425,9 @@ pub(crate) enum Constraint {
 pub(crate) struct Altered {
     pub change: Pending,
     /// The indexes to make, with their names.
-    pub indexes: Vec<(String, NewIndex)>,
+    pub indexes: Vec<(Name, NewIndex)>,
     /// The same for sequences.
-    pub sequences: Vec<(String, NewSequence)>,
+    pub sequences: Vec<(Name, NewSequence)>,
     /// What is left to do after the commit.
     pub unchecked: Unchecked,
 }
@@ -499,7 +497,7 @@ impl Constraint {
         };
         table.uniques().find(|(found, unique)| match index {
             Some(number) => found.number == *number,
-            None => unique.name == *name,
+            None => unique.name.plain() == name,
         })
     }
 
@@ -551,7 +549,7 @@ impl Constraint {
                         is_filled: true,
                         ..NewIndex::of(table, index)
                     };
-                    let new = (unique.name.as_str().into(), filled.encode());
+                    let new = ((&unique.name).into(), filled.encode());
                     change.redefined.insert(index.number, new);
                 } else {
                     change.dropped.insert(index.number);
@@ -563,7 +561,7 @@ impl Constraint {
     /// A query that finds a row if one breaks the constraint. `None` if it isn't there any more, or is `UNIQUE`.
     pub fn search(&self, table: &Table, catalog: &Catalog) -> Option<String> {
         let quoted = |name: &str| Ident::with_quote('"', name).to_string();
-        let name = quoted(&table.name);
+        let name = table.name.sql();
         Some(match self {
             Self::Unique { .. } => return None,
             Self::Check(check) => {
@@ -590,7 +588,7 @@ impl Constraint {
                 let set = pairs.iter().map(|(a, _)| format!("x.{a} IS NOT NULL"));
                 format!(
                     "SELECT 1 FROM {name} AS x LEFT JOIN {} AS y ON {} WHERE {} AND y.{} IS NULL LIMIT 1",
-                    quoted(&other.name),
+                    other.name.sql(),
                     same.collect::<Vec<_>>().join(" AND "),
                     set.collect::<Vec<_>>().join(" AND "),
                     pairs[0].1
@@ -633,11 +631,17 @@ impl Constraint {
 
 impl TableChange {
     /// The tables that it lets the table refer to, with the columns there that it names.
-    pub fn referred(&self) -> Result<Vec<(String, Vec<String>)>, SqlError> {
+    pub fn referred(
+        &self,
+        catalog: &Catalog,
+        table: &Name,
+    ) -> Result<Vec<(Name, Vec<String>)>, SqlError> {
         let mut found = Vec::new();
         let mut add = |key: &ast::ForeignKeyConstraint| {
             let columns = key.referred_columns.iter().map(name_of).collect();
-            found.push((split_name(&key.foreign_table)?.1, columns));
+            let (schema, name) = split_name(&key.foreign_table)?;
+            let name = catalog.resolve_beside(schema.as_deref(), &name, table);
+            found.push((name, columns));
             Ok::<_, SqlError>(())
         };
         match self {
@@ -717,7 +721,7 @@ impl AlterPlan {
                 name,
                 only: Some(Only::View),
                 ..
-            } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
+            } if catalog.has(name) && catalog.view(name).is_none() => {
                 let message = format!("\"{name}\" is not a view");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             }
@@ -737,21 +741,21 @@ impl AlterPlan {
             } => match catalog.table(name) {
                 Some(table) => (table, changes),
                 None if let (Some(view), [TableChange::Rename { to }]) =
-                    (catalog.view(Some("public"), name), &changes[..]) =>
+                    (catalog.view(name), &changes[..]) =>
                 {
-                    return rename_view(view, to, catalog).map(Some);
+                    return rename_view(view, &name.beside(to), catalog).map(Some);
                 }
                 None if let (Some(sequence), [TableChange::Rename { to }]) =
                     (catalog.sequence_named(name), &changes[..]) =>
                 {
-                    return rename_sequence(sequence, to, catalog).map(Some);
+                    return rename_sequence(sequence, &name.beside(to), catalog).map(Some);
                 }
                 None if catalog.has(name) => {
                     let message = format!("\"{name}\" is not a table");
                     return Err(SqlError::new(code::WRONG_OBJECT, message));
                 }
                 None if *if_exists => return Ok(None),
-                None => return Err(SqlError::no_table(name)),
+                None => return Err(catalog.no_table(name)),
             },
             Self::RenameIndex { name, to } => {
                 let Some((table, _)) = catalog.index(name) else {
@@ -759,10 +763,10 @@ impl AlterPlan {
                         let message = format!("\"{name}\" is not an index");
                         return Err(SqlError::new(code::WRONG_OBJECT, message));
                     }
-                    return Err(SqlError::no_table(name));
+                    return Err(catalog.no_table(name));
                 };
                 let mut draft = Draft::new(catalog, table, now, know);
-                draft.rename_index(name, to)?;
+                draft.rename_index(name.plain(), to)?;
                 return draft.finish(table).map(Some);
             }
         };
@@ -793,7 +797,7 @@ impl AlterPlan {
     }
 }
 
-fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlError> {
+fn rename_view(view: &View, to: &Name, catalog: &Catalog) -> Result<Altered, SqlError> {
     if catalog.has(to) {
         let message = format!("relation \"{to}\" already exists");
         return Err(SqlError::new(code::DUPLICATE_TABLE, message));
@@ -808,13 +812,13 @@ fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlE
         sequences: Vec::new(),
         unchecked: Unchecked {
             table: view.number,
-            name: to.into(),
+            name: to.clone(),
             constraints: Vec::new(),
         },
     })
 }
 
-fn rename_sequence(sequence: &Sequence, to: &str, catalog: &Catalog) -> Result<Altered, SqlError> {
+fn rename_sequence(sequence: &Sequence, to: &Name, catalog: &Catalog) -> Result<Altered, SqlError> {
     if catalog.has(to) {
         let message = format!("relation \"{to}\" already exists");
         return Err(SqlError::new(code::DUPLICATE_TABLE, message));
@@ -827,9 +831,9 @@ fn rename_sequence(sequence: &Sequence, to: &str, catalog: &Catalog) -> Result<A
         if table.columns.iter().any(is_it) {
             let mut table = Table::clone(table);
             for column in table.columns.iter_mut().filter(|column| is_it(column)) {
-                column.default = Some(Default::Sequence(to.into(), None));
+                column.default = Some(Default::Sequence(to.clone(), None));
             }
-            let new = (table.name.as_str().into(), table.encode());
+            let new = ((&table.name).into(), table.encode());
             change.redefined.insert(table.number, new);
         }
     }
@@ -839,7 +843,7 @@ fn rename_sequence(sequence: &Sequence, to: &str, catalog: &Catalog) -> Result<A
         sequences: Vec::new(),
         unchecked: Unchecked {
             table: sequence.number,
-            name: to.into(),
+            name: to.clone(),
             constraints: Vec::new(),
         },
     })
@@ -847,13 +851,13 @@ fn rename_sequence(sequence: &Sequence, to: &str, catalog: &Catalog) -> Result<A
 
 /// Tells all views that something has got a new name.
 fn rename_in_views(
-    (old, new): (&str, &str),
+    (old, new): (&Name, &Name),
     catalog: &Catalog,
     change: &mut Pending,
 ) -> Result<(), SqlError> {
     for view in catalog.all_views() {
         if let Some(renamed) = view.new.renamed(old, new) {
-            let new = (view.name.as_str().into(), renamed.encode()?);
+            let new = ((&view.name).into(), renamed.encode()?);
             change.redefined.insert(view.number, new);
         }
     }
@@ -907,7 +911,7 @@ impl<'a> Draft<'a> {
                 if *if_not_exists && self.table.column(&name_of(&column.name)).is_some() {
                     return Ok(());
                 }
-                self.add_column(plan_column(column, &self.catalog.types)?)
+                self.add_column(plan_column(column, self.catalog)?)
             }
             TableChange::DropColumn {
                 name, if_exists, ..
@@ -933,7 +937,7 @@ impl<'a> Draft<'a> {
                 }
                 let value = value.as_deref();
                 let value =
-                    value.map(|e| plan_default(e, &self.table.columns[index], &self.catalog.types));
+                    value.map(|e| plan_default(e, &self.table.columns[index], self.catalog));
                 self.table().columns[index].default = value.transpose()?.flatten();
                 Ok(())
             }
@@ -947,11 +951,13 @@ impl<'a> Draft<'a> {
                 is_unchecked,
             } => self.add_constraint(constraint, *is_unchecked),
             TableChange::AddUniqueIndex(plan) => {
-                let (name, index) = plan.resolve(&self.table, |name| self.is_taken(name))?;
-                if !self.is_taken(&name) {
-                    self.add_unique_index(name, index.columns, UniqueKind::Index);
+                let is_taken = |name: &Name| self.is_taken(name.plain());
+                let (name, index) = plan.resolve(&self.table, is_taken)?;
+                let name = name.plain();
+                if !self.is_taken(name) {
+                    self.add_unique_index(name.into(), index.columns, UniqueKind::Index);
                 } else if !plan.if_not_exists {
-                    self.check_new_name(&name)?;
+                    self.check_new_name(name)?;
                 }
                 Ok(())
             }
@@ -987,7 +993,7 @@ impl<'a> Draft<'a> {
             }
             TableChange::DropNotNull { column } => {
                 let index = self.column(column)?;
-                let later = |(_, index): &(String, TableIndex)| {
+                let later = |(_, index): &(Name, TableIndex)| {
                     let unique = index.unique.as_ref();
                     unique.is_some_and(|unique| unique.kind == UniqueKind::PrimaryKey)
                 };
@@ -1034,12 +1040,13 @@ impl<'a> Draft<'a> {
                 if table.checks.len() + table.references.len() < before {
                     return Ok(());
                 }
-                let is_it = |(index, i): &(String, TableIndex)| i.is_constraint() && index == name;
+                let is_it =
+                    |(index, i): &(Name, TableIndex)| i.is_constraint() && index.plain() == name;
                 if let Some(position) = self.indexes.iter().position(is_it) {
                     self.indexes.remove(position);
                     return Ok(());
                 }
-                if Some(name) == self.table.key_name().as_ref() {
+                if self.is_key(name) {
                     return Err(SqlError::unsupported("dropping a primary key"));
                 }
                 if *if_exists {
@@ -1047,7 +1054,10 @@ impl<'a> Draft<'a> {
                 }
                 Err(self.no_constraint(name))
             }
-            // Alone, it has been done somewhere else.
+            // Alone, they have been done somewhere else.
+            TableChange::SetSchema(_) => Err(SqlError::unsupported(
+                "SET SCHEMA together with other changes",
+            )),
             TableChange::SetOwner(_) => Err(SqlError::unsupported(
                 "OWNER TO together with other changes",
             )),
@@ -1055,17 +1065,18 @@ impl<'a> Draft<'a> {
             TableChange::Rename { to } => {
                 self.check_new_name(to)?;
                 let old_key = self.table.key_name();
-                let old = std::mem::replace(&mut self.table().name, to.clone());
+                let new = self.table.name.beside(to);
+                let old = std::mem::replace(&mut self.table().name, new.clone());
                 if let (Some(old), Some(new)) = (old_key, self.table.key_name()) {
-                    self.rename_comments(&old, &new);
+                    self.rename_comments(old.plain(), new.plain());
                 }
                 for reference in &mut self.table().references {
                     if reference.table == old {
-                        reference.table.clone_from(to);
+                        reference.table.clone_from(&new);
                     }
                 }
                 for check in &mut self.table().checks {
-                    check.sql = renamed_condition(&check.sql, None, Some(to))?;
+                    check.sql = renamed_condition(&check.sql, None, Some(&new))?;
                 }
                 Ok(())
             }
@@ -1100,13 +1111,14 @@ impl<'a> Draft<'a> {
                     self.check_new_name(&name)?;
                     name
                 }
-                None => constraint_name(&self.table.name, Some(name), "seq", |name| {
+                None => constraint_name(self.table.name.plain(), Some(name), "seq", |name| {
                     self.is_taken(name)
                 }),
             };
             let options = plan_numbers(options, column.ty, None)?;
             let new = NewSequence::of_column(self.table.name.clone(), index, options);
-            self.sequences.push((sequence, new));
+            self.sequences
+                .push((self.table.name.beside(&sequence), new));
             self.table().columns[index].default = Some(Default::Number(kind));
             return Ok(());
         };
@@ -1124,7 +1136,8 @@ impl<'a> Draft<'a> {
     fn is_taken(&self, name: &str) -> bool {
         let uniques = self.uniques.iter().map(|(new, ..)| new);
         let mut new = uniques.chain(self.sequences.iter().map(|(new, _)| new));
-        self.catalog.has(name) || new.any(|new| new == name)
+        let name = self.table.name.beside(name);
+        self.catalog.has(&name) || new.any(|new| *new == name)
     }
 
     /// Checks the new name of a table or an index.
@@ -1206,7 +1219,9 @@ impl<'a> Draft<'a> {
             }
         }
         self.table().checks = checks;
-        for reference in plan_references(&self.table, &self.index_names(), &references)? {
+        for reference in
+            plan_references(&self.table, &self.index_names(), &references, self.catalog)?
+        {
             let other = self.referred(&reference.table)?;
             let reference = reference.resolve(&self.table, &other, &[])?;
             self.table().references.push(reference);
@@ -1257,7 +1272,7 @@ impl<'a> Draft<'a> {
                 self.check_new_name(&name)?;
                 name
             }
-            None => constraint_name(&self.table.name, None, "pkey", |name| {
+            None => constraint_name(self.table.name.plain(), None, "pkey", |name| {
                 self.is_taken(name) || self.has_constraint(name)
             }),
         };
@@ -1281,10 +1296,11 @@ impl<'a> Draft<'a> {
         }
         let has_name = new.name.is_some();
         let name = new.name(&self.table, |name| {
+            let name = name.plain();
             self.is_taken(name) || (!has_name && self.has_constraint(name))
         })?;
-        self.check_new_constraint(&name)?;
-        self.add_unique_index(name, new.columns, UniqueKind::Constraint);
+        self.check_new_constraint(name.plain())?;
+        self.add_unique_index(name.plain().into(), new.columns, UniqueKind::Constraint);
         Ok(())
     }
 
@@ -1309,22 +1325,27 @@ impl<'a> Draft<'a> {
             unique: Some(kind),
             is_filled,
         };
-        self.uniques.push((name, index));
+        self.uniques.push((self.table.name.beside(&name), index));
     }
 
     /// The table that a new foreign key refers to.
-    fn referred(&self, name: &str) -> Result<Arc<Table>, SqlError> {
-        if name == self.table.name {
+    fn referred(&self, name: &Name) -> Result<Arc<Table>, SqlError> {
+        if *name == self.table.name {
             return Ok(self.table.clone());
         }
         let other = self.catalog.table(name);
-        other.cloned().ok_or_else(|| SqlError::no_table(name))
+        other.cloned().ok_or_else(|| self.catalog.no_table(name))
     }
 
     fn has_constraint(&self, name: &str) -> bool {
         self.table.checks.iter().any(|check| check.name == name)
             || self.table.references.iter().any(|r| r.name == name)
             || self.index_names().iter().any(|index| index == name)
+    }
+
+    /// Whether the primary key is called this.
+    fn is_key(&self, name: &str) -> bool {
+        self.table.key_name().is_some_and(|key| key.plain() == name)
     }
 
     /// The names of the constraints that have an index.
@@ -1335,7 +1356,8 @@ impl<'a> Draft<'a> {
         let names = indexes
             .map(|(name, _)| name)
             .chain(new.map(|(name, _)| name));
-        names.cloned().chain(self.table.key_name()).collect()
+        let names = names.cloned().chain(self.table.key_name());
+        names.map(|name| name.plain().into()).collect()
     }
 
     fn check_new_constraint(&self, name: &str) -> Result<(), SqlError> {
@@ -1391,7 +1413,7 @@ impl<'a> Draft<'a> {
             TableConstraint::ForeignKey(key) => {
                 let references = [(name, key.columns.clone(), key)];
                 let mut references =
-                    plan_references(&self.table, &self.index_names(), &references)?;
+                    plan_references(&self.table, &self.index_names(), &references, self.catalog)?;
                 let new = references.pop().expect("there is one");
                 let other = self.referred(&new.table)?;
                 let mut new = new.resolve(&self.table, &other, &[])?;
@@ -1453,7 +1475,7 @@ impl<'a> Draft<'a> {
     fn rename_constraint(&mut self, name: &str, to: &str) -> Result<(), SqlError> {
         let of_index = |name: &str| {
             let mut indexes = self.indexes.iter();
-            indexes.any(|(index, i)| i.is_constraint() && index == name)
+            indexes.any(|(index, i)| i.is_constraint() && index.plain() == name)
         };
         let has = |name: &str| {
             self.table.checks.iter().any(|check| check.name == name)
@@ -1461,7 +1483,7 @@ impl<'a> Draft<'a> {
                 || of_index(name)
         };
         if !has(name) {
-            if self.table.key_name().is_some_and(|key| name == key) {
+            if self.is_key(name) {
                 return Err(SqlError::unsupported("renaming a primary key"));
             }
             let table = &self.table.name;
@@ -1486,12 +1508,13 @@ impl<'a> Draft<'a> {
     fn rename_index(&mut self, name: &str, to: &str) -> Result<(), SqlError> {
         self.check_new_name(to)?;
         let mut indexes = self.indexes.iter();
-        if indexes.any(|(index, i)| i.is_constraint() && index == name) {
+        if indexes.any(|(index, i)| i.is_constraint() && index.plain() == name) {
             self.check_new_constraint(to)?;
         }
         let mut indexes = self.indexes.iter_mut();
-        let found = indexes.find(|(index, _)| index == name);
-        found.expect("it is there").0 = to.into();
+        let found = indexes.find(|(index, _)| index.plain() == name);
+        let found = &mut found.expect("it is there").0;
+        *found = found.beside(to);
         self.rename_comments(name, to);
         Ok(())
     }
@@ -1501,8 +1524,7 @@ impl<'a> Draft<'a> {
         let is_gone = |(part, name): &(Part, String)| match part {
             Part::Constraint => !self.has_constraint(name),
             Part::Index => {
-                self.indexes.iter().all(|(index, _)| index != name)
-                    && self.table.key_name().as_ref() != Some(name)
+                self.indexes.iter().all(|(index, _)| index.plain() != name) && !self.is_key(name)
             }
         };
         let of_parts = self.table.about.parts.keys();
@@ -1555,7 +1577,7 @@ impl<'a> Draft<'a> {
             };
             if is_renamed || *new_name != name {
                 let definition = NewIndex::of(table, &index);
-                let new = (new_name.as_str().into(), definition.encode());
+                let new = ((new_name).into(), definition.encode());
                 pending.redefined.insert(index.number, new);
             }
         }
@@ -1565,7 +1587,7 @@ impl<'a> Draft<'a> {
             } else if is_renamed {
                 let mut definition = NewSequence::of(sequence);
                 definition.rename_table(&table.name);
-                let new = (sequence.name.as_str().into(), definition.encode());
+                let new = ((&sequence.name).into(), definition.encode());
                 pending.redefined.insert(sequence.number, new);
             }
         }
@@ -1579,7 +1601,7 @@ impl<'a> Draft<'a> {
                             reference.table.clone_from(&table.name);
                         }
                     }
-                    let new = (other.name.as_str().into(), other.encode());
+                    let new = ((&other.name).into(), other.encode());
                     pending.redefined.insert(other.number, new);
                 }
             }
@@ -1589,16 +1611,16 @@ impl<'a> Draft<'a> {
         let definition = table.encode();
         if definition != old.encode() || is_renamed || has_other_indexes {
             // The conditions of its CHECKs have to mean something with the new names and types.
-            if Table::decode(table.number, &table.name, &definition).is_none() {
+            if Table::decode(table.number, table.name.key(), &definition).is_none() {
                 let message = "a CHECK of the table doesn't fit the change";
                 return Err(SqlError::unsupported(message));
             }
-            let new = (table.name.as_str().into(), definition);
+            let new = ((&table.name).into(), definition);
             pending.redefined.insert(table.number, new);
         }
         // Whoever deletes rows there has to know of the new foreign key, so nobody may use the table as it was.
         for other in self.referred {
-            let new = (other.name.as_str().into(), other.encode());
+            let new = ((&other.name).into(), other.encode());
             pending.redefined.insert(other.number, new);
         }
         let unchecked = Unchecked {

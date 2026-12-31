@@ -507,3 +507,8 @@ query ?
 SELECT quote_literal('a''b'), quote_literal('a\b'), quote_literal(5), quote_literal(NULL), quote_nullable(NULL), quote_nullable('x'), quote_literal(true)
 ----
 'a''b' E'a\\b' '5' NULL NULL 'x' 'true'
+
+query ?
+SELECT current_schema = current_schema(), current_catalog = current_database()
+----
+t t

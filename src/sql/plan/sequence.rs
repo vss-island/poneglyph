@@ -2,19 +2,20 @@
 
 use sqlparser::ast::{ObjectName, SequenceOptions};
 
-use super::Plan;
-use super::create_table::{check_name, plan_numbers};
+use super::create_table::plan_numbers;
 use super::parse::ALTERED;
-use crate::sql::bind::{name_of, split_name, stored_type};
-use crate::sql::enums::Types;
+use super::{Plan, new_name, relation_named};
+use crate::sql::bind::{name_of, stored_type};
+use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::sequence::Options;
 use crate::sql::value::Type;
 
 /// A sequence to make or to change. The rest is only looked up when the statement runs.
 #[derive(Clone, Debug)]
 pub(crate) struct SequencePlan {
-    pub name: String,
+    pub name: Name,
     /// `None` for `CREATE SEQUENCE`.
     pub alter: Option<Restart>,
     /// `IF NOT EXISTS` or `IF EXISTS`
@@ -23,7 +24,7 @@ pub(crate) struct SequencePlan {
     pub ty: Option<Type>,
     options: Vec<SequenceOptions>,
     /// The table and the column in `OWNED BY`, or nothing for `NONE`.
-    pub owner: Option<Option<(String, String)>>,
+    pub owner: Option<Option<(Name, String)>>,
 }
 
 /// Whether an `ALTER SEQUENCE` starts again, and with which number.
@@ -38,7 +39,7 @@ pub(super) fn plan_sequence(
     name: &ObjectName,
     is_lenient: bool,
     options: &[SequenceOptions],
-    types: &Types,
+    catalog: &Catalog,
 ) -> Result<Plan, SqlError> {
     let mut name = name.clone();
     let first = name.0.first().and_then(|part| part.as_ident());
@@ -55,19 +56,16 @@ pub(super) fn plan_sequence(
     if alter.is_some() {
         name.0.remove(0);
     }
-    let name = match split_name(&name)? {
-        (Some(schema), _) if schema != "public" => {
-            return Err(SqlError::unsupported("a schema other than public"));
-        }
-        (_, name) => name,
+    let name = match alter {
+        Some(_) => relation_named(&name, catalog)?,
+        None => new_name(&name, catalog)?,
     };
-    check_name(&name)?;
     let (mut ty, mut owner) = (None, None);
     let mut others = Vec::new();
     for option in options {
         match option {
             SequenceOptions::DataType(new) => {
-                let (new, _) = stored_type(new, types)?;
+                let (new, _) = stored_type(new, &catalog.types)?;
                 if !matches!(new, Type::Int2 | Type::Int4 | Type::Int8) {
                     let message = "sequence type must be smallint, integer, or bigint";
                     return Err(SqlError::new(code::INVALID_PARAMETER, message));
@@ -75,7 +73,7 @@ pub(super) fn plan_sequence(
                 ty = Some(new);
             }
             SequenceOptions::OwnedBy(of) => {
-                owner = Some(of.as_ref().map(plan_owner).transpose()?);
+                owner = Some(of.as_ref().map(|of| plan_owner(of, catalog)).transpose()?);
             }
             other => others.push(other.clone()),
         }
@@ -93,11 +91,11 @@ pub(super) fn plan_sequence(
     }))
 }
 
-fn plan_owner(name: &ObjectName) -> Result<(String, String), SqlError> {
+fn plan_owner(name: &ObjectName, catalog: &Catalog) -> Result<(Name, String), SqlError> {
     let parts: Option<Vec<_>> = name.0.iter().map(|p| p.as_ident().map(name_of)).collect();
     match parts.as_deref() {
-        Some([table, column]) => Ok((table.clone(), column.clone())),
-        Some([schema, table, column]) if schema == "public" => Ok((table.clone(), column.clone())),
+        Some([table, column]) => Ok((catalog.resolve(None, table), column.clone())),
+        Some([schema, table, column]) => Ok((catalog.resolve(Some(schema), table), column.clone())),
         Some([_]) => Err(SqlError::new(code::SYNTAX, "invalid OWNED BY option")
             .hint("Specify OWNED BY table.column or OWNED BY NONE.")),
         _ => Err(SqlError::unsupported(format!("the name {name}"))),

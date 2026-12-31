@@ -19,11 +19,11 @@ into the box to search this page.
 | Triggers, functions, procedures, `DO` | No | |
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
 | `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT last_value FROM numbers` and `pg_sequences` show it. See [Sequences](types.md#sequences) |
-| `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences and types |
-| `… OWNER TO` | Yes | For tables, views, sequences, types and the schema. See [Roles and rights](roles.md) |
+| `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences, types and schemas |
+| `… OWNER TO` | Yes | For tables, views, sequences, types and schemas. See [Roles and rights](roles.md) |
 | Dumps of `pg_dump` | Mostly | See [Move from Postgres](../guides/from-postgres.md) |
 | Generated columns | No | |
-| Schemas other than `public` | No | |
+| `CREATE SCHEMA`, `ALTER SCHEMA`, `DROP SCHEMA`, `SET SCHEMA`, `search_path` | Yes | See [Schemas](schemas.md) |
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
 | `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |

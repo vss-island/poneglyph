@@ -757,7 +757,7 @@ mod tests {
             "CREATE TABLE t ({columns}, CHECK (balance - held >= 0), CHECK (is_free OR balance >= lowest))"
         );
         let catalog = testing::catalog(&[&sql]);
-        let table = catalog.table("t").unwrap();
+        let table = catalog.table(&"t".into()).unwrap();
         let limits = |set: &[(usize, &str)], is_free, lowest| {
             let set = set.iter().map(|(column, sql)| {
                 // A condition is the only thing that can be read without a statement.
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn a_check_that_is_not_valid_is_always_computed() {
         let sql = "CREATE TABLE t (id int PRIMARY KEY, n bigint, state text)";
-        let mut table = testing::catalog(&[sql]).table("t").unwrap().clone();
+        let mut table = testing::catalog(&[sql]).table(&"t".into()).unwrap().clone();
         for is_valid in [true, false] {
             let sql = "state <> 'bad'";
             let check = Check::new("c".into(), sql.into(), condition(&table, sql));
@@ -844,7 +844,7 @@ mod tests {
             let columns = "id int PRIMARY KEY, n bigint, is_free bool";
             let catalog =
                 testing::catalog(&[&format!("CREATE TABLE t ({columns}, CHECK ({check}))")]);
-            let table = catalog.table("t").unwrap();
+            let table = catalog.table(&"t".into()).unwrap();
             let one = Expr::Const(Value::Int(1)).into();
             let sum = Expr::Arith(ArithOp::Add, Expr::Column(1).into(), one, Type::Int8);
             let step = Step::of(table.clone(), None, Some(vec![(1, sum)]));

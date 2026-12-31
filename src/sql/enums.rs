@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::about::About;
 use super::catalog::{Column, encode_row};
 use super::error::{SqlError, code};
+use super::name::{Name, PUBLIC};
+use super::schema::{SearchPath, nowhere};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 use crate::types::Version;
@@ -46,7 +48,7 @@ pub(crate) struct Definition {
     /// A random one, which stays the same when the type changes. The number of the entry in the list of tables wouldn't do,
     /// because it can still change until the transaction that makes the type has committed.
     pub id: Id,
-    pub name: String,
+    pub name: Name,
     /// In their order.
     pub labels: Vec<Label>,
     /// The name in SQL, and that of its arrays.
@@ -127,7 +129,7 @@ pub(crate) enum Place<'a> {
 }
 
 impl Definition {
-    pub fn new(id: Id, name: &str, labels: &[String]) -> Result<Self, SqlError> {
+    pub fn new(id: Id, name: &Name, labels: &[String]) -> Result<Self, SqlError> {
         if labels.len() > MAX_LABELS {
             return Err(too_many_labels());
         }
@@ -146,18 +148,21 @@ impl Definition {
         Ok(Self::of(id, name, labels.collect()))
     }
 
-    fn of(id: Id, name: &str, labels: Vec<Label>) -> Self {
-        let title = super::system::quoted(name);
+    fn of(id: Id, name: &Name, labels: Vec<Label>) -> Self {
+        let mut title = super::system::quoted(name.plain());
+        if name.schema() != PUBLIC {
+            title = format!("{}.{title}", super::system::quoted(name.schema()));
+        }
         let titles = [title.clone(), title + "[]"];
         Self {
             id,
-            name: name.into(),
+            name: name.clone(),
             labels,
             titles,
         }
     }
 
-    pub fn renamed(&self, name: &str) -> Self {
+    pub fn renamed(&self, name: &Name) -> Self {
         Self::of(self.id, name, self.labels.clone())
     }
 
@@ -229,7 +234,10 @@ impl Definition {
 
     /// The values in one entry of a row, see [`Self::load`].
     fn store(&self) -> Vec<Value> {
-        let start = [Value::Int(self.id.0.into()), Value::Text(self.name.clone())];
+        let start = [
+            Value::Int(self.id.0.into()),
+            Value::Text(self.name.key().into()),
+        ];
         let labels = self.labels.iter().cloned().map(Value::Enum);
         start.into_iter().chain(labels).collect()
     }
@@ -246,7 +254,7 @@ impl Definition {
         let labels = labels.collect::<Option<Vec<_>>>()?;
         let is_sorted = labels.is_sorted_by(|a, b| a.order < b.order);
         let id = Id::of(*id)?;
-        is_sorted.then(|| Self::of(id, name, labels))
+        is_sorted.then(|| Self::of(id, &name.as_str().into(), labels))
     }
 
     /// What the list of tables has about the type.
@@ -297,19 +305,19 @@ pub(super) fn label_exists(label: &str) -> SqlError {
     SqlError::new(code::DUPLICATE_OBJECT, message)
 }
 
-pub(super) fn type_exists(name: &str) -> SqlError {
+pub(super) fn type_exists(name: &Name) -> SqlError {
     let message = format!("type \"{name}\" already exists");
     SqlError::new(code::DUPLICATE_OBJECT, message)
 }
 
-pub(super) fn no_type(name: &str) -> SqlError {
+pub(super) fn no_type(name: &Name) -> SqlError {
     let message = format!("type \"{name}\" does not exist");
     SqlError::new(code::NO_SETTING, message)
 }
 
 /// The name of the type's entry in the list of tables.
-pub(super) fn entry_name(name: &str) -> Arc<str> {
-    format!("{PREFIX}{name}").into()
+pub(super) fn entry_name(name: &Name) -> Arc<str> {
+    format!("{PREFIX}{}", name.key()).into()
 }
 
 /// The type that an entry with this name is about.
@@ -403,7 +411,11 @@ impl<'de> Deserialize<'de> for Enum {
 
 /// The types that somebody has made, by their names.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Types(BTreeMap<String, Made>);
+pub(crate) struct Types {
+    made: BTreeMap<Name, Made>,
+    /// Where names without a schema are looked up. `None` for those of some columns, which are found by that alone.
+    path: Option<SearchPath>,
+}
 
 /// A type with the number and version of its entry in the list of tables.
 #[derive(Clone, Debug)]
@@ -416,7 +428,10 @@ pub(crate) struct Made {
 impl Types {
     /// None at all.
     pub fn none() -> &'static Self {
-        static NONE: Types = Types(BTreeMap::new());
+        static NONE: Types = Types {
+            made: BTreeMap::new(),
+            path: None,
+        };
         &NONE
     }
 
@@ -437,15 +452,60 @@ impl Types {
     }
 
     pub fn insert(&mut self, made: Made) {
-        self.0.insert(made.ty.0.name.clone(), made);
+        self.made.insert(made.ty.0.name.clone(), made);
     }
 
-    pub fn get(&self, name: &str) -> Option<&Made> {
-        self.0.get(name)
+    pub fn set_path(&mut self, path: &SearchPath) {
+        self.path = Some(path.clone());
+    }
+
+    /// Finds the type that a statement calls this.
+    pub fn find(&self, schema: Option<&str>, name: &str) -> Option<&Made> {
+        match (schema, &self.path) {
+            (Some(schema), _) => self.get(&Name::new(schema, name)),
+            (None, Some(path)) => {
+                let mut names = path.iter().map(|schema| Name::new(schema, name));
+                names.find_map(|name| self.get(&name))
+            }
+            (None, None) => {
+                // Stored SQL means the one in `public` if there is no schema.
+                if let Some(made) = self.get(&Name::new(PUBLIC, name)) {
+                    return Some(made);
+                }
+                let mut found = self.all().filter(|m| m.ty.0.name.plain() == name);
+                found.next().filter(|_| found.next().is_none())
+            }
+        }
+    }
+
+    /// The same for a name in `pg_type`, where the array of `e` is called `_e`. Returns whether it is that array.
+    pub fn find_listed(&self, schema: Option<&str>, name: &str) -> Option<(&Made, bool)> {
+        let find = |schema: Option<&str>| {
+            let own = self.find(schema, name).map(|made| (made, false));
+            own.or_else(|| Some((self.find(schema, name.strip_prefix('_')?)?, true)))
+        };
+        match (schema, &self.path) {
+            // An array in one schema comes before what has its own name in a later one.
+            (None, Some(path)) => path.iter().find_map(|schema| find(Some(schema))),
+            _ => find(schema),
+        }
+    }
+
+    /// The name of the type that a statement calls this. If there is none, there won't be one with the result either.
+    pub fn resolve(&self, schema: Option<&str>, name: &str) -> Name {
+        match (self.find(schema, name), schema) {
+            (Some(made), _) => made.ty.0.name.clone(),
+            (None, Some(schema)) => Name::new(schema, name),
+            (None, None) => nowhere(name),
+        }
+    }
+
+    pub fn get(&self, name: &Name) -> Option<&Made> {
+        self.made.get(name)
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Made> {
-        self.0.values()
+        self.made.values()
     }
 
     /// As it is now, or `None` if it is gone.

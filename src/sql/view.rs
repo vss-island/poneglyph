@@ -15,6 +15,7 @@ use super::catalog::{
     Catalog, Column, DROPPED, Relation, Table, encode_row, from_stored, to_stored,
 };
 use super::error::{SqlError, code};
+use super::name::{Name, PUBLIC};
 use super::plan::parse_view;
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
@@ -41,10 +42,10 @@ pub(crate) struct NewView {
 /// A table or another view that a view reads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Read {
-    /// What the query calls it.
+    /// What the query calls it, see [`Self::written`].
     pub name: String,
     /// What it is called now.
-    pub table: String,
+    pub table: Name,
     /// The names that its columns had when the view was made. There can be more columns now.
     pub columns: Vec<String>,
 }
@@ -53,7 +54,7 @@ pub(crate) struct Read {
 pub(crate) struct View {
     pub number: TableNumber,
     pub version: Version,
-    pub name: String,
+    pub name: Name,
     pub new: NewView,
     parsed: OnceLock<Result<ParsedView, SqlError>>,
 }
@@ -98,7 +99,7 @@ impl NewView {
         values.push(Value::Int(self.reads.len() as i64));
         for read in &self.reads {
             values.push(Value::Text(read.name.clone()));
-            values.push(Value::Text(read.table.clone()));
+            values.push(Value::Text(read.table.key().into()));
             values.push(Value::Int(read.columns.len() as i64));
             values.extend(read.columns.iter().cloned().map(Value::Text));
         }
@@ -134,7 +135,7 @@ impl NewView {
             let columns = (0..count).map(|_| text(next())).collect::<Option<_>>()?;
             reads.push(Read {
                 name,
-                table,
+                table: table.into(),
                 columns,
             });
         }
@@ -146,27 +147,30 @@ impl NewView {
         })
     }
 
-    pub fn reads(&self, table: &str) -> bool {
-        self.reads.iter().any(|read| read.table == table)
+    pub fn reads(&self, table: &Name) -> bool {
+        self.reads.iter().any(|read| read.table == *table)
     }
 
     /// Where the query names this table or view.
-    pub fn read(&self, name: &str) -> Option<&Read> {
-        self.reads.iter().find(|read| read.name == name)
+    pub fn read(&self, schema: Option<&str>, name: &str) -> Option<&Read> {
+        let find = |name: &str| self.reads.iter().find(|read| read.name == name);
+        let found = find(&Read::written(schema, name));
+        // Older views don't say that it was there.
+        found.or_else(|| find(name).filter(|_| schema == Some(PUBLIC)))
     }
 
     /// The same after something that it may read has got another name. `None` if it doesn't read that.
-    pub fn renamed(&self, old: &str, new: &str) -> Option<Self> {
+    pub fn renamed(&self, old: &Name, new: &Name) -> Option<Self> {
         let mut view = self.clone();
-        for read in view.reads.iter_mut().filter(|read| read.table == old) {
-            read.table = new.into();
+        for read in view.reads.iter_mut().filter(|read| read.table == *old) {
+            read.table = new.clone();
         }
         (view != *self).then_some(view)
     }
 }
 
 impl View {
-    pub fn new(number: TableNumber, version: Version, name: String, new: NewView) -> Self {
+    pub fn new(number: TableNumber, version: Version, name: Name, new: NewView) -> Self {
         Self {
             number,
             version,
@@ -183,6 +187,14 @@ impl View {
 }
 
 impl Read {
+    /// How [`Self::name`] stores what the query says.
+    pub fn written(schema: Option<&str>, name: &str) -> String {
+        match schema {
+            Some(schema) => format!("{schema}\0{name}"),
+            None => name.into(),
+        }
+    }
+
     /// The table as the view knows it. Other columns can't be seen.
     pub fn fit(&self, relation: Relation, forbidden: Option<&Forbidden>) -> Relation {
         let fit = |columns: &[Column], forbidden: &[usize]| {
@@ -240,7 +252,7 @@ impl Catalog {
         while let Some(name) = names.get(index) {
             index += 1;
             tables.extend(self.table(name));
-            let others = self.view(Some("public"), name).into_iter();
+            let others = self.view(name).into_iter();
             let others = others.flat_map(|view| &view.new.reads);
             let others: Vec<_> = others.map(|read| &read.table).collect();
             for other in others {
@@ -253,12 +265,12 @@ impl Catalog {
     }
 
     /// The views that read something with one of these names, also through others. In the order of their names.
-    pub fn views_of(&self, names: &[&str]) -> Vec<&Arc<View>> {
+    pub fn views_of(&self, names: &[&Name]) -> Vec<&Arc<View>> {
         let mut found: Vec<&Arc<View>> = Vec::new();
         loop {
             let is_known = |view: &View| found.iter().any(|f| f.number == view.number);
             let reads = |view: &View| {
-                let mut others = found.iter().map(|view| view.name.as_str());
+                let mut others = found.iter().map(|view| &view.name);
                 names.iter().any(|name| view.new.reads(name))
                     || others.any(|name| view.new.reads(name))
             };
@@ -276,7 +288,8 @@ impl Catalog {
 
 pub(super) fn view_needed(what: &str, view: &View) -> SqlError {
     let message = format!("cannot drop {what} because other objects depend on it");
-    SqlError::new(code::NEEDED, message).hint(format!("The view {} depends on it.", view.name))
+    SqlError::new(code::NEEDED, message)
+        .hint(format!("The view {} depends on it.", view.name.full()))
 }
 
 #[cfg(test)]
@@ -301,7 +314,8 @@ mod tests {
         let bytes = view.encode().unwrap();
         assert_eq!(NewView::decode(&bytes).as_ref(), Some(&view));
         assert_eq!(NewView::decode(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(view.renamed("t", "v"), None);
-        assert!(view.renamed("u", "v").unwrap().reads("v"));
+        let [t, u, v] = ["t", "u", "v"].map(Name::from);
+        assert_eq!(view.renamed(&t, &v), None);
+        assert!(view.renamed(&u, &v).unwrap().reads(&v));
     }
 }

@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of, quoted,
-};
+use super::{Constraint, Listed, OWNER, System, TYPES, names_of, quoted, with_schema};
 use crate::sql::USER;
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Id;
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
 use crate::sql::rights::Role;
+use crate::sql::schema::no_schema;
 use crate::sql::sequence::{Numbers, Sequence};
 use crate::sql::user::no_user;
 use crate::sql::value::Value;
@@ -27,6 +27,8 @@ pub(crate) enum CatalogFunction {
     Relation,
     /// The same, but null if there is none. `to_regclass`
     RelationOrNull,
+    /// `current_schema`: the first one on the search path that is there.
+    CurrentSchema,
     TypeName,
     TypeNamed,
     /// `to_regtype`
@@ -37,6 +39,8 @@ pub(crate) enum CatalogFunction {
     RoleNamed,
     /// Whether a table or an index is found without its schema. `pg_table_is_visible`
     IsVisible,
+    /// The same for a type. `pg_type_is_visible`
+    TypeIsVisible,
     /// `pg_get_indexdef`, also with the number of a column.
     IndexDefinition,
     /// `pg_get_constraintdef`
@@ -271,7 +275,7 @@ impl CatalogFunction {
                 match system()?.find(name) {
                     Ok(Some(oid)) => Ok(Value::Int(oid)),
                     _ if self == Self::RelationOrNull => Ok(Value::Null),
-                    Ok(None) => Err(SqlError::no_table(name)),
+                    Ok(None) => Err(no_table(name)),
                     Err(e) => Err(e),
                 }
             }
@@ -296,8 +300,9 @@ impl CatalogFunction {
                 Ok(Value::Int(found?))
             }
             (Self::SchemaName, [Value::Int(oid)]) => {
-                match SCHEMAS.iter().find(|(known, _)| known == oid) {
-                    Some((_, name)) => text((*name).into()),
+                let all = system()?.schemas_by_oid();
+                match all.into_iter().find(|(_, schema)| schema.oid == *oid) {
+                    Some((name, _)) => text(quoted(name)),
                     None => number(oid),
                 }
             }
@@ -306,10 +311,11 @@ impl CatalogFunction {
                     return Ok(Value::Int(oid));
                 }
                 let parts = split_names(name).unwrap_or_default();
-                let found = SCHEMAS.iter().find(|(_, known)| parts == [*known]);
-                let message = || format!("schema \"{name}\" does not exist");
-                let (oid, _) = found.ok_or_else(|| SqlError::new("3F000", message()))?;
-                Ok(Value::Int(*oid))
+                let [name] = &parts[..] else {
+                    return Err(SqlError::new(code::INVALID_NAME, "invalid name syntax"));
+                };
+                let found = system()?.schemas.get(name);
+                Ok(Value::Int(found.ok_or_else(|| no_schema(name))?.oid))
             }
             (Self::RoleTitle, [Value::Int(oid)]) => {
                 let users = &system()?.users;
@@ -338,6 +344,23 @@ impl CatalogFunction {
                     None => Value::Null,
                 })
             }
+            (Self::TypeIsVisible, [Value::Int(oid)]) => {
+                if TYPES.iter().any(|ty| [ty.oid, ty.array].contains(oid)) {
+                    return Ok(Value::Bool(true));
+                }
+                let system = system()?;
+                let ty = u32::try_from(*oid)
+                    .ok()
+                    .and_then(|oid| system.types.with_oid(oid));
+                let name = ty.and_then(|ty| {
+                    let of = ty.element().unwrap_or(ty).enumeration()?;
+                    let array = if ty.element().is_some() { "_" } else { "" };
+                    Some(format!("{array}{}", of.definition().name.plain()))
+                });
+                Ok(name.map_or(Value::Null, |name| {
+                    Value::Bool(system.type_oid(&quoted(&name)) == Some(*oid))
+                }))
+            }
             (Self::IndexDefinition, [Value::Int(oid), rest @ ..]) => {
                 let Some(index) = system()?.index(*oid) else {
                     return Ok(Value::Null);
@@ -348,7 +371,11 @@ impl CatalogFunction {
                 };
                 if column == 0 {
                     let is_pretty = matches!(rest, [_, Value::Bool(true)]);
-                    return text(index.definition(!is_pretty || system()?.with_schemas));
+                    let table = &index.table.name;
+                    return text(index.definition(&match is_pretty {
+                        true => system()?.shown(table),
+                        false => with_schema(table),
+                    }));
                 }
                 let column = index.columns.get(column - 1);
                 text(column.map_or(String::new(), |c| names_of(&index.table, &[*c])))
@@ -423,11 +450,15 @@ impl CatalogFunction {
                 let name = system()?.users.known_name(Role::with_oid(*oid));
                 text(name.map_or_else(|| format!("unknown (OID={oid})"), Into::into))
             }
+            (Self::CurrentSchema, []) => match system()?.path.iter().next() {
+                Some(schema) => text(schema.into()),
+                None => Ok(Value::Null),
+            },
             (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
             (Self::EncodingName, [Value::Int(_)]) => text(String::new()),
             (Self::SequenceOf, [Value::Text(table), Value::Text(column)]) => {
                 match system()?.sequence_of(table, column)? {
-                    Some(sequence) => text(format!("public.{}", quoted(&sequence.name))),
+                    Some(sequence) => text(with_schema(&sequence.name)),
                     None => Ok(Value::Null),
                 }
             }
@@ -447,26 +478,21 @@ impl CatalogFunction {
 impl System {
     /// Whether it is found without its schema.
     fn is_visible(&self, listed: &Listed) -> bool {
-        match listed.schema() {
-            PUBLIC => !self.with_schemas,
-            schema => schema == PG_CATALOG,
-        }
+        let name = Name::new(listed.schema(), listed.name());
+        self.find_visible(listed.name()) == self.names.get(&name).copied()
     }
 
     /// The name as Postgres shows it, with the schema if it is needed.
     fn shown_name(&self, listed: &Listed) -> String {
-        let name = quoted(listed.name());
-        match self.is_visible(listed) {
-            true => name,
-            false => format!("{}.{name}", super::schema_name(listed.schema())),
-        }
+        self.shown(&Name::new(listed.schema(), listed.name()))
     }
 
     /// How a type is written in SQL.
     fn type_title(&self, oid: i64) -> Option<String> {
         let made = || {
             let ty = self.types.with_oid(u32::try_from(oid).ok()?)?;
-            Some(format!("{}{}", self.prefix(), ty.name()))
+            let is_array = if ty.element().is_some() { "[]" } else { "" };
+            Some(self.shown_type(ty.enumeration()?) + is_array)
         };
         type_title(oid).or_else(made)
     }
@@ -480,15 +506,16 @@ impl System {
             };
             let parts = split_names(own)?;
             let (own, schemas) = parts.split_last()?;
-            if !schemas.is_empty() && schemas != ["public"] {
+            let schema = match schemas {
+                [] => None,
+                [schema] => Some(schema.as_str()),
+                _ => return None,
+            };
+            let (made, is_listed_array) = self.types.find_listed(schema, own)?;
+            if is_array && is_listed_array {
                 return None;
             }
-            let array = || self.types.get(own.strip_prefix('_')?);
-            let (made, is_array) = match self.types.get(own) {
-                Some(made) => (made, is_array),
-                None => (array().filter(|_| !is_array)?, true),
-            };
-            Some(i64::from(made.ty.id().oid()) + i64::from(is_array))
+            Some(i64::from(made.ty.id().oid()) + i64::from(is_array || is_listed_array))
         };
         type_oid(name).or_else(made)
     }
@@ -498,23 +525,17 @@ impl System {
         let invalid = || SqlError::new("42602", "invalid name syntax");
         let mut parts = split_names(name).ok_or_else(invalid)?;
         let table = parts.pop().ok_or_else(invalid)?;
-        let schemas = match &parts[..] {
-            // Those of Postgres come first there too.
-            [] => vec![PG_CATALOG, PUBLIC],
-            [schema] => {
-                let known = SCHEMAS.iter().filter(|(_, name)| name == schema);
-                known.map(|(oid, _)| *oid).collect()
-            }
-            _ => return Err(SqlError::unsupported(format!("the name {name}"))),
-        };
-        let mut found = schemas.into_iter();
-        Ok(found.find_map(|schema| self.names.get(&(schema, table.clone())).copied()))
+        match &parts[..] {
+            [] => Ok(self.find_visible(&table)),
+            [schema] => Ok(self.names.get(&Name::new(schema, &table)).copied()),
+            _ => Err(SqlError::unsupported(format!("the name {name}"))),
+        }
     }
 
     /// The sequence of a column. The table is named as in SQL.
     fn sequence_of(&self, table: &str, column: &str) -> Result<Option<&Arc<Sequence>>, SqlError> {
         let oid = self.find(table)?;
-        let oid = oid.ok_or_else(|| SqlError::no_table(table))?;
+        let oid = oid.ok_or_else(|| no_table(table))?;
         let columns = match self.relations.get(&oid) {
             Some(Listed::Table(table)) => &table.columns,
             Some(Listed::Schema(table)) => table.shown_columns(),
@@ -574,10 +595,9 @@ impl System {
                     .filter_map(|(event, action)| Some(format!(" ON {event} {}", action.sql()?)));
                 let actions: String = actions.collect();
                 format!(
-                    "FOREIGN KEY ({}) REFERENCES {}{}({}){actions}{}{}",
+                    "FOREIGN KEY ({}) REFERENCES {}({}){actions}{}{}",
                     names_of(table, &reference.columns),
-                    self.prefix(),
-                    quoted(&reference.table),
+                    self.shown(&reference.table),
                     key.unwrap_or_default(),
                     reference.deferral.sql(),
                     end(reference.is_valid)
@@ -585,6 +605,12 @@ impl System {
             }
         }
     }
+}
+
+/// The name is as somebody wrote it.
+fn no_table(name: &str) -> SqlError {
+    let message = format!("relation \"{name}\" does not exist");
+    SqlError::new(code::NO_TABLE, message)
 }
 
 /// Who may do what with a new object of this kind, as in `pg_class.relacl`. Each letter is a privilege.

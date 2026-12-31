@@ -8,6 +8,7 @@ use crate::numbers::Time;
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 use crate::sql::settings::{ROLE, SESSION_USER, checked};
+use crate::sql::system::quoted;
 
 /// What a `SET` or `RESET` changes.
 #[derive(Clone, Debug)]
@@ -125,6 +126,10 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     let values: Vec<String> = values
         .iter()
         .map(|v| match v {
+            Ast::Identifier(schema) if name == "search_path" => quoted(&name_of(schema)),
+            Ast::Value(v) if name == "search_path" => {
+                quoted(&v.value.clone().into_string().unwrap_or(v.to_string()))
+            }
             Ast::Value(v) => v.value.clone().into_string().unwrap_or(v.to_string()),
             v => v.to_string(),
         })
@@ -199,10 +204,10 @@ fn plan_constraints(values: &[Ast]) -> Result<Plan, SqlError> {
         return Err(wrong());
     };
     let names = names.iter().map(|name| match name {
-        Ast::Identifier(name) => Ok(name_of(name)),
+        Ast::Identifier(name) => Ok((None, name_of(name))),
         Ast::CompoundIdentifier(parts) => match &parts[..] {
-            [schema, name] if name_of(schema) == "public" => Ok(name_of(name)),
-            _ => Err(SqlError::unsupported("a schema other than public")),
+            [schema, name] => Ok((Some(name_of(schema)), name_of(name))),
+            _ => Err(wrong()),
         },
         _ => Err(wrong()),
     });

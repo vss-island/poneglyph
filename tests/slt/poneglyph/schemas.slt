@@ -1,0 +1,1476 @@
+# Several schemas. Postgres 16 gave the same answers, except for how it writes definitions.
+
+query ?
+show search_path
+----
+"\"$user\", public"
+
+statement ok
+create schema s1
+
+statement error (42P06)
+create schema s1
+
+statement ok
+create schema if not exists s1
+
+statement error (42939)
+create schema pg_x
+
+statement error (42P06)
+create schema public
+
+statement error (42P06)
+create schema information_schema
+
+statement ok
+create table s1.t (id int primary key, a text unique, b int check (b > 0))
+
+statement ok
+create table t (id int primary key, x int)
+
+statement ok
+insert into s1.t values (1, 'one', 1), (2, 'two', 2)
+
+statement ok
+insert into t values (7, 70)
+
+query ?
+select * from t
+----
+7 70
+
+query ?
+select * from s1.t order by id
+----
+1 one 1
+2 two 2
+
+query ?
+select * from public.t
+----
+7 70
+
+statement error (42P01)
+select * from nowhere.t
+
+statement error (42P01)
+select * from s1.nothing
+
+statement error (42P01)
+insert into nowhere.t values (1)
+
+statement error (42P01)
+insert into s1.nothing values (1)
+
+statement error (3F000)
+create table nowhere.t (a int)
+
+statement error (3F000)
+drop table nowhere.t
+
+statement ok
+drop table if exists nowhere.t
+
+statement error (42P01)
+drop table s1.nothing
+
+statement error (3F000)
+alter table nowhere.t add a int
+
+statement error (42P01)
+alter table s1.nothing add a int
+
+statement error (23505)
+insert into s1.t values (1, 'x', 1)
+
+statement error (23505)
+insert into s1.t values (3, 'one', 1)
+
+statement error (23514)
+insert into s1.t values (3, 'x', -1)
+
+query ?
+update s1.t set b = 5 where id = 1 returning *
+----
+1 one 5
+
+query ?
+delete from s1.t where id = 2 returning t.*
+----
+2 two 2
+
+query ?
+select s1.t.a, t.b from s1.t
+----
+one 5
+
+query ?
+select t.a from s1.t t
+----
+one
+
+query ?
+select public.t.x from t
+----
+70
+
+query ?
+select a.x, b.a from t a join s1.t b on a.id = 7 and b.id = 1
+----
+70 one
+
+query ?
+select t.x from public.t, s1.t t2
+----
+70
+
+query ?
+select * from public.t, s1.t
+----
+7 70 1 one 5
+
+statement ok
+set search_path = s1, public
+
+query ?
+show search_path
+----
+"s1, public"
+
+query ?
+select current_schema(), current_schemas(true), current_schemas(false)
+----
+s1 {pg_catalog,s1,public} {s1,public}
+
+query ?
+select * from t
+----
+1 one 5
+
+statement ok
+create table u (id int primary key, t int references t)
+
+query ?
+select 'u'::regclass, 's1.u'::regclass, 'public.t'::regclass, 't'::regclass
+----
+u u public.t t
+
+statement ok
+insert into u values (1, 1)
+
+statement error (23503)
+insert into u values (2, 9)
+
+statement error (23503)
+delete from t where id = 1
+
+query ?
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'u'::regclass order by 1
+----
+u_pkey "PRIMARY KEY (id)"
+u_t_fkey "FOREIGN KEY (t) REFERENCES t(id)"
+
+statement ok
+set search_path = public
+
+query ?
+select 's1.u'::regclass, 't'::regclass, to_regclass('u')
+----
+s1.u t NULL
+
+statement error (42P01)
+select * from u
+
+query ?
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 's1.u'::regclass order by 1
+----
+u_pkey "PRIMARY KEY (id)"
+u_t_fkey "FOREIGN KEY (t) REFERENCES s1.t(id)"
+
+statement ok
+create view s1.v as select t.id, a, u.id as uid from s1.t join s1.u on u.t = t.id
+
+query ?
+select * from s1.v
+----
+1 one 1
+
+query ?
+select pg_get_viewdef('s1.v'::regclass)
+----
+" SELECT\n  t.id,\n  a,\n  u.id AS uid\nFROM\n  s1.t\n  JOIN s1.u ON u.t = t.id;"
+
+statement ok
+create view v2 as select * from t
+
+statement ok
+set search_path = s1
+
+statement error (42P01)
+select * from v2
+
+query ?
+select * from public.v2
+----
+7 70
+
+query ?
+select pg_get_viewdef('public.v2'::regclass)
+----
+" SELECT\n  *\nFROM\n  public.t;"
+
+statement ok
+create view v3 as select * from t
+
+statement ok
+set search_path = public
+
+query ?
+select * from s1.v3
+----
+1 one 5
+
+query ?
+select pg_get_viewdef('s1.v3'::regclass)
+----
+" SELECT\n  *\nFROM\n  s1.t;"
+
+statement error (2BP01)
+drop schema s1
+
+statement error (2BP01)
+drop table s1.t
+
+statement ok
+alter schema s1 rename to s2
+
+query ?
+select * from s2.v order by 1
+----
+1 one 1
+
+statement error (42P01)
+select * from s1.v
+
+query ?
+select pg_get_viewdef('s2.v'::regclass)
+----
+" SELECT\n  t.id,\n  a,\n  u.id AS uid\nFROM\n  s2.t\n  JOIN s2.u ON u.t = t.id;"
+
+statement ok
+insert into s2.u values (3, 1)
+
+statement error (23503)
+insert into s2.u values (4, 44)
+
+statement ok
+create type s2.mood as enum ('sad', 'happy')
+
+statement ok
+create table s2.p (id serial primary key, m s2.mood default 'sad', n s2.mood check (n <> 'sad'::s2.mood))
+
+statement ok
+insert into s2.p (n) values ('happy')
+
+query ?
+select * from s2.p
+----
+1 sad happy
+
+query ?
+select column_default, udt_schema, udt_name from information_schema.columns where table_name = 'p' order by ordinal_position
+----
+nextval('s2.p_id_seq'::regclass) pg_catalog int4
+'sad'::s2.mood s2 mood
+NULL s2 mood
+
+query ?
+select pg_get_constraintdef(oid) from pg_constraint where conrelid = 's2.p'::regclass order by conname
+----
+"CHECK (n <> 'sad'::s2.mood)"
+"PRIMARY KEY (id)"
+
+statement error (42704)
+select 'happy'::mood
+
+query ?
+select 'happy'::s2.mood
+----
+happy
+
+statement ok
+create view s2.w as select 'happy'::s2.mood as m, count(*) from s2.p where m = 'sad'::s2.mood
+
+query ?
+select * from s2.w
+----
+happy 1
+
+statement ok
+alter schema s2 rename to s3
+
+statement ok
+insert into s3.p (n) values ('happy')
+
+statement error (23514)
+insert into s3.p (n) values ('sad')
+
+query ?
+select * from s3.p order by id
+----
+1 sad happy
+2 sad happy
+
+query ?
+select * from s3.w
+----
+happy 2
+
+query ?
+select pg_get_viewdef('s3.w'::regclass)
+----
+" SELECT\n  'happy'::s3.mood AS m,\n  count(*)\nFROM\n  s3.p\nWHERE\n  m = 'sad'::s3.mood;"
+
+query ?
+select nextval('s3.p_id_seq')
+----
+4
+
+query ?
+select pg_get_serial_sequence('s3.p', 'id')
+----
+s3.p_id_seq
+
+query ?
+select pg_get_constraintdef(oid) from pg_constraint where conrelid = 's3.p'::regclass order by conname
+----
+"CHECK (n <> 'sad'::s3.mood)"
+"PRIMARY KEY (id)"
+
+statement ok
+create schema s1
+
+statement ok
+alter table s3.p set schema s1
+
+query ?
+insert into s1.p (n) values ('happy') returning *
+----
+5 sad happy
+
+query ?
+select * from s3.w
+----
+happy 3
+
+statement error (42P01)
+select * from s3.p
+
+query ?
+select n.nspname, c.relname, c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('s1', 's3') order by 1, 2
+----
+s1 p r
+s1 p_id_seq S
+s1 p_pkey i
+s3 t r
+s3 t_a_key i
+s3 t_pkey i
+s3 u r
+s3 u_pkey i
+s3 v v
+s3 v3 v
+s3 w v
+
+statement error (0A000)
+alter sequence s1.p_id_seq set schema s3
+
+statement error (42809)
+alter table s1.p_pkey set schema s3
+
+statement ok
+alter type s3.mood set schema s1
+
+query ?
+insert into s1.p (n) values ('happy') returning *
+----
+6 sad happy
+
+query ?
+select * from s3.w
+----
+happy 4
+
+statement error (42704)
+select 'sad'::s3.mood
+
+statement ok
+create table s3.p (a int)
+
+statement error (42P07)
+alter table s1.p set schema s3
+
+statement error (3F000)
+alter table s1.p set schema nowhere
+
+statement ok
+alter table s1.p set schema s1
+
+statement error (42P01)
+alter table s1.nothing set schema s3
+
+statement ok
+alter table if exists s1.nothing set schema s3
+
+statement ok
+alter view s3.w set schema s1
+
+query ?
+select * from s1.w
+----
+happy 4
+
+statement error (42809)
+alter view s1.p set schema s3
+
+statement error (0A000)
+alter table s1.p set schema pg_catalog
+
+statement error (2BP01)
+drop schema s1
+
+statement ok
+drop schema s1 cascade
+
+statement error (3F000)
+drop schema s1
+
+statement ok
+drop schema if exists s1
+
+query ?
+select * from s3.p
+----
+
+statement error (3F000)
+drop schema s3, s1
+
+statement error (2BP01)
+drop schema s3 restrict
+
+statement ok
+drop schema s3 cascade
+
+query ?
+select nspname from pg_namespace where nspname like 's_' order by 1
+----
+
+statement ok
+drop view v2
+
+statement ok
+drop table t
+
+statement ok
+comment on schema public is 'hello'
+
+query ?
+select obj_description('public'::regnamespace, 'pg_namespace')
+----
+hello
+
+statement ok
+comment on schema public is 'standard public schema'
+
+statement error (3F000)
+comment on schema nowhere is 'x'
+
+statement ok
+create schema d1
+
+statement ok
+create schema d2
+
+statement ok
+create table d1.t (id int primary key, a int)
+
+statement ok
+create table d2.t (id int primary key, b int)
+
+statement ok
+insert into d1.t values (1, 10), (2, 20)
+
+statement ok
+insert into d2.t values (1, 100), (3, 300)
+
+query ?
+select * from d1.t, d2.t order by 1, 3
+----
+1 10 1 100
+1 10 3 300
+2 20 1 100
+2 20 3 300
+
+statement error (42P09)
+select t.a from d1.t, d2.t
+
+query ?
+select d1.t.a, d2.t.b from d1.t, d2.t where d1.t.id = d2.t.id
+----
+10 100
+
+query ?
+select a, b from d1.t, d2.t where d1.t.id = d2.t.id
+----
+10 100
+
+query ?
+select a, b from d1.t join d2.t using (id)
+----
+10 100
+
+query ?
+select a, b from d1.t natural join d2.t
+----
+10 100
+
+statement error (42702)
+select id from d1.t, d2.t
+
+query ?
+select d1.t.* from d1.t, d2.t order by 1, 2
+----
+1 10
+1 10
+2 20
+2 20
+
+statement error (42P09)
+select t.* from d1.t, d2.t
+
+statement error (42712)
+select * from d1.t t, d2.t
+
+statement error (42712)
+select * from d1.t as t, d2.t as t
+
+statement error (42712)
+select * from d1.t, d1.t
+
+query ?
+select * from d1.t, d2.t x where t.id = x.id
+----
+1 10 1 100
+
+query ?
+update d1.t set a = b from d2.t where d1.t.id = d2.t.id returning d1.t.id, a, b
+----
+1 100 100
+
+statement error (42P09)
+update d1.t set a = t.b from d2.t where t.id = 1
+
+query ?
+delete from d1.t using d2.t where d1.t.id = d2.t.id returning a, b
+----
+100 100
+
+query ?
+select * from d1.t where exists (select 1 from d2.t where d2.t.id = d1.t.id + 1)
+----
+2 20
+
+query ?
+select * from d1.t where exists (select 1 from d2.t where t.id = d1.t.id + 1)
+----
+2 20
+
+statement ok
+create index on d1.t (a)
+
+statement ok
+create index i on d1.t (a)
+
+statement ok
+create index i on d2.t (b)
+
+statement error (42704)
+drop index i
+
+statement ok
+drop index d1.i, d2.i
+
+statement ok
+alter index d1.t_a_idx rename to k
+
+query ?
+select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'd1.t'::regclass order by 1
+----
+d1.t_pkey "CREATE UNIQUE INDEX t_pkey ON d1.t USING btree (id)"
+d1.k "CREATE INDEX k ON d1.t USING btree (a)"
+
+statement error (42809)
+alter index d1.k set schema d2
+
+statement ok
+comment on table d1.t is 'one'
+
+statement ok
+comment on column d2.t.b is 'two'
+
+statement ok
+comment on schema d1 is 'three'
+
+statement ok
+comment on index d1.k is 'four'
+
+query ?
+select obj_description('d1.t'::regclass), col_description('d2.t'::regclass, 2), obj_description('d1'::regnamespace), obj_description('d1.k'::regclass)
+----
+one two three four
+
+statement ok
+alter schema d1 rename to d4
+
+query ?
+select obj_description('d4'::regnamespace), obj_description('d4.k'::regclass)
+----
+three four
+
+statement ok
+alter table d2.t add constraint f foreign key (id) references d4.t (id) not valid
+
+statement error (42P01)
+alter table d2.t add foreign key (b) references t (id)
+
+statement ok
+alter table d2.t rename to t2
+
+statement ok
+alter table d2.t2 rename column b to c
+
+statement ok
+alter table d2.t2 add column m int check (m > 0)
+
+query ?
+select conname, conrelid::regclass, confrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where conrelid in ('d2.t2'::regclass, 'd4.t'::regclass) order by 1
+----
+f d2.t2 d4.t "FOREIGN KEY (id) REFERENCES d4.t(id) NOT VALID"
+t2_m_check d2.t2 - "CHECK (m > 0)"
+t2_pkey d2.t2 - "PRIMARY KEY (id)"
+t_pkey d4.t - "PRIMARY KEY (id)"
+
+statement ok
+alter table d2.t2 set schema d4
+
+statement error (42P07)
+alter table d4.t2 rename to t
+
+statement error (0A000)
+truncate d4.t
+
+statement ok
+truncate d4.t, d4.t2
+
+statement ok
+truncate d4.t cascade
+
+statement ok
+create table d4.s (id bigint generated always as identity primary key, x text default 'a')
+
+query ?
+insert into d4.s (x) values ('q') returning *
+----
+1 q
+
+query ?
+insert into d4.s default values returning *
+----
+2 a
+
+query ?
+insert into d4.s default values returning *
+----
+3 a
+
+statement ok
+truncate d4.s restart identity
+
+query ?
+insert into d4.s default values returning *
+----
+1 a
+
+statement ok
+create sequence d4.q owned by d4.s.id
+
+statement error (42P01)
+create sequence d4.q2 owned by d2.nothing.id
+
+statement error (55000)
+create sequence d2.q2 owned by d4.s.id
+
+statement error (42P01)
+create table d4.w (a int default nextval('d4.q2'))
+
+statement ok
+create sequence d4.q2
+
+statement ok
+create table d4.w (a int default nextval('d4.q2'))
+
+query ?
+insert into d4.w default values returning *
+----
+1
+
+statement ok
+alter sequence d4.q2 set schema d2
+
+query ?
+insert into d4.w default values returning *
+----
+2
+
+query ?
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'd4.w'::regclass
+----
+nextval('d2.q2'::regclass)
+
+statement error (2BP01)
+drop schema d2
+
+statement ok
+drop schema d2 cascade
+
+query ?
+insert into d4.w default values returning *
+----
+NULL
+
+statement ok
+prepare p as select count(*) from d4.s
+
+query ?
+execute p
+----
+1
+
+statement ok
+alter schema d4 rename to d5
+
+statement error (42P01)
+execute p
+
+statement ok
+create table d5.as1 as select * from d5.s
+
+statement ok
+create type d5.c as enum ('a', 'b')
+
+statement ok
+create table d5.g (c d5.c default 'b', cs d5.c[] default array['a'::d5.c], check (c in ('a', 'b')))
+
+query ?
+insert into d5.g default values returning *
+----
+b {a}
+
+query ?
+select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'd5.g'::regclass and attnum > 0 order by attnum
+----
+d5.c
+d5.c[]
+-
+
+statement error (0A000)
+alter type d5.c rename value 'a' to 'z'
+
+statement ok
+alter type d5.c add value 'n' before 'b'
+
+query ?
+select * from d5.g
+----
+b {a}
+
+statement ok
+alter type d5.c rename to c2
+
+query ?
+select enum_range(null::d5.c2)
+----
+{a,n,b}
+
+query ?
+insert into d5.g default values returning *
+----
+b {a}
+
+statement ok
+alter type d5.c2 set schema public
+
+statement error (23514)
+insert into d5.g values ('n') returning *
+
+statement error (22P02)
+insert into d5.g values ('n', '{z,n}') returning *
+
+statement ok
+drop schema d5 cascade
+
+query ?
+select 'n'::c2
+----
+n
+
+statement ok
+drop type c2
+
+# A view goes on to work when what it reads moves, also if it writes the schema in front of a column.
+statement ok
+create schema d6
+
+statement ok
+create schema d7
+
+statement ok
+create table d6.t (id int constraint d6_key primary key, x int)
+
+statement ok
+create table d7.t (id int constraint d7_key primary key, y int)
+
+statement ok
+insert into d6.t values (1, 10), (2, 20)
+
+statement ok
+insert into d7.t values (1, 100)
+
+statement ok
+create view d7.both as select d6.t.x, d7.t.y from d6.t, d7.t where d6.t.id = d7.t.id
+
+statement ok
+create view d7.inside as select x from d6.t where exists (select from d7.t where t.id = d6.t.id)
+
+statement error (42P01)
+select d6.t.x from d6.t t
+
+statement ok
+alter schema d6 rename to d8
+
+query ii
+select * from d7.both
+----
+10 100
+
+query i
+select * from d7.inside
+----
+10
+
+statement ok
+alter table d8.t rename to other
+
+statement ok
+alter table d8.other rename column x to z
+
+query ii
+select * from d7.both
+----
+10 100
+
+statement ok
+alter table d8.other set schema d7
+
+query ii
+select * from d7.both
+----
+10 100
+
+query i
+select * from d7.inside
+----
+10
+
+query ?
+select regexp_replace(pg_get_viewdef('d7.inside'::regclass), '\s+', ' ', 'g')
+----
+" SELECT x FROM ( SELECT id, z AS x FROM d7.other ) AS t WHERE EXISTS (SELECT FROM d7.t AS t_1 WHERE t_1.id = t.id);"
+
+statement ok
+drop schema d7 cascade
+
+statement ok
+drop schema d8
+
+# The system tables come first, unless the search path has them in another place.
+statement ok
+create table pg_type (own int)
+
+query i
+select count(*) from public.pg_type
+----
+0
+
+query ?
+select count(*) > 5 from pg_type
+----
+t
+
+statement ok
+set search_path = public, pg_catalog
+
+query i
+select count(own) from pg_type
+----
+0
+
+query ??
+select current_schemas(true), to_regclass('pg_type') = 'public.pg_type'::regclass
+----
+{public,pg_catalog} t
+
+statement ok
+set search_path = information_schema, public
+
+query ?
+select count(*) > 0 from tables
+----
+t
+
+statement ok
+reset search_path
+
+statement error (42P01)
+select count(*) from tables
+
+statement ok
+drop table public.pg_type
+
+# Moving a table whose CHECK names it with its schema.
+statement ok
+create schema m1
+
+statement ok
+create table m1.t (id int primary key, n int, check (m1.t.id > 0), check (t.n < 10))
+
+statement ok
+alter schema m1 rename to m2
+
+statement error (23514)
+insert into m2.t values (0, 1)
+
+statement error (23514)
+insert into m2.t values (1, 10)
+
+statement ok
+create schema m1
+
+statement ok
+alter table m2.t set schema m1
+
+statement ok
+alter table m1.t rename to u
+
+statement ok
+insert into m1.u values (1, 1)
+
+statement error (23514)
+insert into m1.u values (0, 1)
+
+# What a view names in quotes stays the same, whatever the path of the reader is, and also with another name.
+statement ok
+create sequence m1.q
+
+statement ok
+create sequence m2.q start 100
+
+statement ok
+create type m1.kind as enum ('a')
+
+statement ok
+set search_path = m1
+
+statement ok
+create view m2.v as select 'q'::regclass::text as q, regclass 'u'::text as u, 'kind'::regtype::text as k, nextval('q') as n, 'pg_class'::regclass::text as c, 'int'::regtype::text as i
+
+statement ok
+set search_path = m2
+
+query ??????
+select * from v
+----
+m1.q m1.u m1.kind 1 pg_class integer
+
+statement ok
+reset search_path
+
+query ??????
+select * from m2.v
+----
+m1.q m1.u m1.kind 2 pg_class integer
+
+statement ok
+alter schema m1 rename to m3
+
+statement ok
+alter type m3.kind set schema m2
+
+query ??????
+select * from m2.v
+----
+m3.q m3.u m2.kind 3 pg_class integer
+
+statement ok
+drop schema m2, m3 cascade
+
+# Without any schema, there is none on the path.
+statement ok
+begin
+
+statement ok
+drop schema public cascade
+
+query ??
+select current_schema(), current_schemas(false)
+----
+NULL {}
+
+statement ok
+rollback
+
+query ?
+select current_schema()
+----
+public
+
+# A statement that ran often sees a new table that comes before the one it has read until now.
+statement ok
+create schema c1
+
+statement ok
+create table n (id int primary key)
+
+statement ok
+set search_path = c1, public
+
+query ?
+select count(*) from n
+----
+0
+
+query ?
+select count(*) from n
+----
+0
+
+query ?
+select count(*) from n
+----
+0
+
+query ?
+select count(*) from n
+----
+0
+
+statement ok
+create table c1.n (id int primary key)
+
+statement ok
+insert into c1.n values (1)
+
+query ?
+select count(*) from n
+----
+1
+
+statement ok
+drop table c1.n, public.n
+
+# A view that names tables with the same name, some with their schema.
+statement ok
+create schema c2
+
+statement ok
+create table c1.t (x int)
+
+statement ok
+create table c2.t (x int)
+
+statement ok
+insert into c1.t values (1)
+
+statement ok
+insert into c2.t values (2)
+
+statement ok
+set search_path = c2
+
+statement ok
+create view public.v1 as select (select c1.t.x from t limit 1) as x, (with t as (select 9 as x) select x from t) as y from c1.t
+
+statement ok
+create view public.v2 as select t.x, c2.t.x as y from t
+
+statement ok
+create view public.v3 as select exists (select 1 from c1.t as t_1 where t_1.x = c2.t.x) as found, c2.t.x from c1.t, c2.t
+
+statement ok
+reset search_path
+
+query ??
+select * from v1
+----
+1 9
+
+query ??
+select * from v2
+----
+2 2
+
+query ??
+select * from v3
+----
+f 2
+
+query ?
+select pg_get_viewdef('v3'::regclass) like '%c2.t AS t_2%'
+----
+t
+
+statement ok
+alter schema c2 rename to c3
+
+query ??
+select * from v1
+----
+1 9
+
+query ??
+select * from v2
+----
+2 2
+
+statement ok
+drop view v1, v2, v3
+
+# Sequences are called like tables.
+statement ok
+create sequence c1.q start 3
+
+statement ok
+create sequence c3.q start 5
+
+query ??
+select c1.q.last_value, c3.q.last_value from c1.q, c3.q
+----
+3 5
+
+# An array type is called _ and the name of the type.
+statement ok
+create type c3.e as enum ('a')
+
+statement ok
+create type c1._e as enum ('b')
+
+statement ok
+set search_path = c1, c3
+
+query ??
+select typname, pg_type_is_visible(oid) from pg_type where typname in ('e', '_e') order by 1, 2
+----
+_e f
+_e t
+e t
+
+statement ok
+reset search_path
+
+# Views that name a type of a schema go with it.
+statement ok
+create view w1 as select 'a'::c3.e::text as x
+
+statement ok
+create view w2 as select x from w1
+
+statement error (2BP01)
+drop type c3.e
+
+statement ok
+drop schema c3 cascade
+
+statement error (42P01)
+select * from w2
+
+# Comments on the indexes that stay.
+statement ok
+create schema c2
+
+statement ok
+create table c2.t (a int, b int)
+
+statement ok
+create index i on c2.t (a)
+
+statement ok
+create index j on c2.t (b)
+
+statement ok
+create index j on c1.t (x)
+
+statement ok
+comment on index c2.j is 'stays'
+
+statement ok
+drop index c2.i, c1.j
+
+query ?
+select obj_description('c2.j'::regclass)
+----
+stays
+
+statement ok
+drop schema c1, c2 cascade
+
+# Default rights go along when public gets another name, or gets it back.
+statement ok
+begin
+
+statement ok
+create role r_defaults
+
+statement ok
+alter default privileges in schema public grant select on tables to r_defaults
+
+statement ok
+alter schema public rename to p2
+
+statement ok
+create table p2.n1 (id int)
+
+query ?
+select has_table_privilege('r_defaults', 'p2.n1', 'select')
+----
+t
+
+statement ok
+alter schema p2 rename to public
+
+statement ok
+create table n2 (id int)
+
+query ??
+select has_table_privilege('r_defaults', 'n2', 'select'), count(*) from pg_default_acl
+----
+t 1
+
+statement ok
+rollback
+
+# A role can have a longer name than a schema.
+statement ok
+create role r23456789_123456789_123456789_123456789_123456789_123456789_1234
+
+statement error (42622)
+create schema authorization r23456789_123456789_123456789_123456789_123456789_123456789_1234
+
+statement ok
+drop role r23456789_123456789_123456789_123456789_123456789_123456789_1234
+
+
+# What views have in quotes, in every way to write that, and names of keys and arrays.
+statement ok
+create schema a1
+
+statement ok
+create schema b1
+
+statement ok
+create sequence a1.q
+
+statement ok
+create sequence b1.q
+
+statement ok
+create type a1.kind as enum ('x')
+
+statement ok
+create type b1.kind as enum ('x')
+
+statement ok
+create table a1.t (id int primary key)
+
+statement ok
+set search_path = a1
+
+statement ok
+create view public.quoted as select E'q'::regclass::text as e, $$q$$::regclass::text as d, 'q'::pg_catalog.regclass::text as p, 'kind[]'::regtype::text as k, '_kind'::regtype::text as l, 't_pkey'::regclass::text as i, 'pg_class'::regclass = 'pg_catalog.pg_class'::regclass as c
+
+statement ok
+set search_path = b1
+
+query ???????
+select * from public.quoted
+----
+a1.q a1.q a1.q a1.kind[] a1.kind[] a1.t_pkey t
+
+statement ok
+create table b1.pg_class (id int)
+
+statement ok
+set search_path = b1, pg_catalog
+
+query ?
+select c from public.quoted
+----
+t
+
+statement ok
+reset search_path
+
+statement ok
+alter schema a1 rename to c1
+
+query ???????
+select * from public.quoted
+----
+c1.q c1.q c1.q c1.kind[] c1.kind[] c1.t_pkey t
+
+statement ok
+alter type c1.kind rename to sort
+
+statement ok
+alter table c1.t set schema public
+
+query ???
+select k, l, i from public.quoted
+----
+c1.sort[] c1.sort[] t_pkey
+
+# They go with what they name.
+statement ok
+create view only_type as select 'c1.sort'::regtype::text as t
+
+statement ok
+create view on_top as select * from only_type
+
+statement ok
+create view other as select 'b1.q'::regclass::text as q
+
+statement ok
+drop schema c1 cascade
+
+query ?
+select viewname from pg_views where schemaname = 'public' and viewname in ('quoted', 'only_type', 'on_top', 'other')
+----
+other
+
+statement ok
+drop schema b1 cascade
+
+statement ok
+drop table t
+
+# The array of a type comes before a type with its name in a later schema.
+statement ok
+create schema a1
+
+statement ok
+create schema b1
+
+statement ok
+create type a1.e as enum ('x')
+
+statement ok
+create type b1._e as enum ('x')
+
+statement ok
+set search_path = a1, b1
+
+query ?
+select to_regtype('_e')::text
+----
+e[]
+
+statement ok
+set search_path = b1, a1
+
+query ?
+select to_regtype('_e')::text
+----
+_e
+
+# A default is worked out for each row.
+statement ok
+create table public.s (id int primary key, s text default current_schema())
+
+statement ok
+insert into public.s values (1)
+
+statement ok
+set search_path = a1
+
+statement ok
+insert into public.s values (2)
+
+statement ok
+reset search_path
+
+query ??
+select * from s order by id
+----
+1 b1
+2 a1
+
+statement ok
+drop table s
+
+# Each constraint is found, whatever their order.
+statement ok
+create table parent (id int primary key)
+
+statement ok
+insert into parent values (1)
+
+statement ok
+begin
+
+statement ok
+create table a1.child (id int primary key, x int constraint z references parent deferrable, y int constraint a references parent deferrable)
+
+statement ok
+insert into a1.child values (1, 1, null)
+
+statement ok
+set constraints a1.a, a1.z deferred
+
+statement ok
+alter table a1.child set schema b1
+
+statement ok
+delete from parent
+
+statement ok
+rollback
+
+statement ok
+drop table parent
+
+# A function isn't a table with a schema.
+statement ok
+create table generate_series (x int)
+
+statement ok
+create view with_function as select exists (select 1 from pg_catalog.generate_series(1, 2) where generate_series.generate_series > public.generate_series.x) as found from public.generate_series
+
+query ?
+select pg_get_viewdef('with_function'::regclass) like '%generate\_series\_1%'
+----
+f
+
+statement ok
+drop table generate_series cascade
+
+statement ok
+drop schema a1, b1 cascade

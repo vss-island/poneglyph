@@ -9,7 +9,7 @@ pub(super) struct Deferred {
     /// Whether all deferrable constraints wait, after `SET CONSTRAINTS ALL`.
     all: Option<bool>,
     /// The same for single ones, by their names. These were named after that.
-    named: BTreeMap<String, bool>,
+    named: BTreeMap<Name, bool>,
     /// Rows that it has deleted, with the values of their keys. Nobody has looked yet whether deferred foreign keys refer
     /// to them.
     deleted: Undo<BTreeMap<RowKey, Vec<Value>>>,
@@ -20,15 +20,27 @@ pub(super) struct Deferred {
 /// How [`Deferred`] was at a savepoint.
 pub(super) struct DeferredMark {
     all: Option<bool>,
-    named: BTreeMap<String, bool>,
+    named: BTreeMap<Name, bool>,
     deleted: usize,
     events: BTreeMap<TableNumber, Events>,
 }
 
 impl Deferred {
+    /// Foreign keys with these names are in another schema from now on.
+    pub fn move_named(&mut self, from: &str, to: &str, mut is_moved: impl FnMut(&str) -> bool) {
+        let named = self.named.iter();
+        let named = named.filter(|(name, _)| name.schema() == from && is_moved(name.plain()));
+        let moved = named.map(|(name, said)| (Name::new(to, name.plain()), *said));
+        let moved: Vec<_> = moved.collect();
+        self.named.extend(moved);
+    }
+
     /// Whether nobody has to look at this foreign key now.
-    pub fn waits(&self, reference: &Reference) -> bool {
-        let said = self.named.get(&reference.name).copied().or(self.all);
+    pub fn waits(&self, table: &Table, reference: &Reference) -> bool {
+        // They have the schema of their table.
+        let name = (!self.named.is_empty()).then(|| table.name.beside(&reference.name));
+        let said = name.and_then(|name| self.named.get(&name).copied());
+        let said = said.or(self.all);
         match reference.deferral {
             Deferral::Never => false,
             Deferral::Possible => said.unwrap_or(false),
@@ -125,23 +137,36 @@ impl Open {
     pub(super) fn set_constraints(
         &mut self,
         db: &Database,
-        names: &[String],
+        names: &[(Option<String>, String)],
         is_deferred: bool,
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
-        for name in names {
-            let of_name = |r: &&Reference| r.name == *name;
-            let references = catalog.all_tables().flat_map(|table| &table.references);
-            let mut deferrals = references.filter(of_name).map(|r| r.deferral).peekable();
-            // These can't wait.
-            let is_other = |table: &Arc<Table>| {
-                table.checks.iter().any(|check| check.name == *name)
-                    || table
-                        .uniques()
-                        .any(|(index, unique)| index.is_constraint() && unique.name == *name)
-                    || table.key_name().as_ref() == Some(name)
+        let mut named = Vec::new();
+        for (schema, name) in names {
+            let schemas: Vec<_> = match schema {
+                Some(schema) => {
+                    catalog.schema(schema)?;
+                    vec![schema.as_str()]
+                }
+                None => catalog.path.iter().collect(),
             };
-            let has_other = catalog.all_tables().any(is_other);
+            let has_it = |table: &Arc<Table>| {
+                let mut references = table.references.iter();
+                references.any(|r| r.name == *name) || has_other_constraint(table, name)
+            };
+            // Those in the first schema that has some.
+            let mut schemas = schemas.into_iter().map(|schema| {
+                let tables = catalog.all_tables();
+                let tables = tables.filter(|t| t.name.schema() == schema && has_it(t));
+                tables.collect::<Vec<_>>()
+            });
+            let tables = schemas
+                .find(|tables| !tables.is_empty())
+                .unwrap_or_default();
+            let of_name = |r: &&Reference| r.name == *name;
+            let references = tables.iter().flat_map(|table| &table.references);
+            let mut deferrals = references.filter(of_name).map(|r| r.deferral).peekable();
+            let has_other = tables.iter().any(|table| has_other_constraint(table, name));
             if deferrals.peek().is_none() && !has_other {
                 let message = format!("constraint \"{name}\" does not exist");
                 return Err(SqlError::new(code::NO_SETTING, message));
@@ -150,12 +175,12 @@ impl Open {
                 let message = format!("constraint \"{name}\" is not deferrable");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             }
+            named.extend(tables.first().map(|t| (t.name.beside(name), is_deferred)));
         }
         if names.is_empty() {
             self.deferred.all = Some(is_deferred);
             self.deferred.named.clear();
         }
-        let named = names.iter().map(|name| (name.clone(), is_deferred));
         self.deferred.named.extend(named);
         if is_deferred {
             return Ok(());
@@ -182,4 +207,12 @@ impl Open {
         }
         Ok(())
     }
+}
+
+/// Whether a table has a constraint with this name that can't wait.
+fn has_other_constraint(table: &Table, name: &str) -> bool {
+    let mut uniques = table.uniques();
+    table.checks.iter().any(|check| check.name == name)
+        || uniques.any(|(index, unique)| index.is_constraint() && unique.name.plain() == name)
+        || table.key_name().is_some_and(|key| key.plain() == name)
 }

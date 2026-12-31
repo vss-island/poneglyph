@@ -2,11 +2,13 @@
 
 use sqlparser::ast::{self, Action, DefaultPrivilegesObjectType, GrantObjects, Privileges};
 
-use super::Plan;
 use super::user::{RoleName, grantee_name, role_name};
+use super::{Plan, relations_named};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::DATABASE_NAME;
+use crate::sql::catalog::{Catalog, DATABASE_NAME};
 use crate::sql::error::{SqlError, code};
+use crate::sql::name::Name;
+use crate::sql::needs::{self, Need};
 use crate::sql::rights::{Kind, Rights};
 
 /// Whether the things are there is only looked up when the statement runs.
@@ -19,19 +21,20 @@ pub(crate) struct GrantPlan {
 #[derive(Clone, Debug)]
 pub(crate) enum GrantOn {
     /// Without a kind, it says `TABLE` or nothing, which can also be a view or a sequence.
-    Named(Option<Kind>, Vec<String>),
+    Named(Option<Kind>, Vec<Name>),
     /// All tables and views, or all sequences.
-    All(Kind),
-    Schema,
+    All(Kind, Vec<String>),
+    Schemas(Vec<String>),
     Database,
     /// What these roles make from now on. Without any, it is the current one.
     New {
         kind: Kind,
         by: Vec<RoleName>,
-        in_schema: bool,
+        /// Without any, it is for all.
+        schemas: Vec<String>,
     },
     /// Something that there is nothing of, such as all functions.
-    Nothing,
+    Nothing(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -59,38 +62,37 @@ impl GrantPlan {
     }
 }
 
-pub(super) fn plan_grant(grant: &ast::Grant) -> Result<Plan, SqlError> {
+pub(super) fn plan_grant(grant: &ast::Grant, catalog: &Catalog) -> Result<Plan, SqlError> {
     if grant.as_grantor.is_some() || grant.current_grants.is_some() {
         return Err(super::unsupported_clause(grant));
     }
     let mut change = change(true, &grant.privileges, &grant.grantees)?;
     change.option = grant.with_grant_option;
     change.by = grant.granted_by.as_ref().map(role_name).transpose()?;
-    make(objects(grant.objects.as_ref())?, change)
+    make(objects(grant.objects.as_ref(), catalog)?, change)
 }
 
-pub(super) fn plan_revoke(revoke: &ast::Revoke) -> Result<Plan, SqlError> {
+pub(super) fn plan_revoke(revoke: &ast::Revoke, catalog: &Catalog) -> Result<Plan, SqlError> {
     let mut change = change(false, &revoke.privileges, &revoke.grantees)?;
     change.option = revoke.grant_option_for;
     change.cascade = revoke.cascade == Some(ast::CascadeOption::Cascade);
     change.by = revoke.granted_by.as_ref().map(role_name).transpose()?;
-    make(objects(revoke.objects.as_ref())?, change)
+    make(objects(revoke.objects.as_ref(), catalog)?, change)
 }
 
 pub(super) fn plan_default_rights(alter: &ast::AlterDefaultPrivileges) -> Result<Plan, SqlError> {
-    let (mut by, mut in_schema) = (Vec::new(), false);
+    let (mut by, mut schemas) = (Vec::new(), Vec::new());
     for option in &alter.options {
         match option {
             ast::DefaultPrivilegesOption::ForRole(roles) => {
                 by = roles.iter().map(role_name).collect::<Result<_, _>>()?;
             }
-            ast::DefaultPrivilegesOption::InSchema(schemas) => {
-                check_schemas(schemas)?;
-                in_schema = true;
+            ast::DefaultPrivilegesOption::InSchema(names) => {
+                schemas = self::schemas(names)?;
             }
         }
     }
-    let (kind, change) = match &alter.operation {
+    let (object_type, change) = match &alter.operation {
         ast::AlterDefaultPrivilegesOperation::Grant {
             privileges,
             object_type,
@@ -118,30 +120,28 @@ pub(super) fn plan_default_rights(alter: &ast::AlterDefaultPrivileges) -> Result
         let message = "default privileges cannot be set for columns";
         return Err(SqlError::new(code::BAD_GRANT, message));
     }
-    let kind = match kind {
+    let kind = match object_type {
         DefaultPrivilegesObjectType::Tables => Kind::Table,
         DefaultPrivilegesObjectType::Sequences => Kind::Sequence,
         DefaultPrivilegesObjectType::Types => Kind::Type,
+        DefaultPrivilegesObjectType::Schemas if !schemas.is_empty() => {
+            let message = "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS";
+            return Err(SqlError::new(code::BAD_GRANT, message));
+        }
+        DefaultPrivilegesObjectType::Schemas => Kind::Schema,
         // Nobody can make any of these here.
         _ => return Ok(Plan::Accepted("ALTER DEFAULT PRIVILEGES")),
     };
-    make(
-        GrantOn::New {
-            kind,
-            by,
-            in_schema,
-        },
-        change,
-    )
+    make(GrantOn::New { kind, by, schemas }, change)
 }
 
 fn make(on: GrantOn, change: RightsChange) -> Result<Plan, SqlError> {
     let kind = match &on {
         GrantOn::Named(kind, _) => *kind,
-        GrantOn::All(kind) | GrantOn::New { kind, .. } => Some(*kind),
-        GrantOn::Schema => Some(Kind::Schema),
+        GrantOn::All(kind, _) | GrantOn::New { kind, .. } => Some(*kind),
+        GrantOn::Schemas(_) => Some(Kind::Schema),
         GrantOn::Database => Some(Kind::Database),
-        GrantOn::Nothing => return Ok(Plan::Grant(GrantPlan { on, change })),
+        GrantOn::Nothing(_) => return Ok(Plan::Grant(GrantPlan { on, change })),
     };
     if let (Some(kind), Some(rights)) = (kind, change.rights) {
         check_kind(rights, kind)?;
@@ -230,31 +230,36 @@ fn right(action: &Action) -> Result<(Rights, Option<&[ast::Ident]>), SqlError> {
     })
 }
 
-fn objects(objects: Option<&GrantObjects>) -> Result<GrantOn, SqlError> {
+/// The schemas whose contents a statement is about.
+fn looked_into(names: &[ast::ObjectName]) -> Result<Vec<String>, SqlError> {
+    let names = schemas(names)?;
+    for name in &names {
+        needs::note(Need::of(&Name::new(name, ""), Rights::NONE));
+    }
+    Ok(names)
+}
+
+fn objects(objects: Option<&GrantObjects>, catalog: &Catalog) -> Result<GrantOn, SqlError> {
     let Some(objects) = objects else {
         return Err(SqlError::new(code::SYNTAX, "it must say on what"));
     };
     Ok(match objects {
-        GrantObjects::Tables(names) => GrantOn::Named(None, relations(names)?),
-        GrantObjects::Sequences(names) => GrantOn::Named(Some(Kind::Sequence), relations(names)?),
+        GrantObjects::Tables(names) => GrantOn::Named(None, relations_named(names, catalog)?),
+        GrantObjects::Sequences(names) => {
+            GrantOn::Named(Some(Kind::Sequence), relations_named(names, catalog)?)
+        }
         GrantObjects::AllTablesInSchema { schemas } => {
-            check_schemas(schemas)?;
-            GrantOn::All(Kind::Table)
+            GrantOn::All(Kind::Table, looked_into(schemas)?)
         }
         GrantObjects::AllSequencesInSchema { schemas } => {
-            check_schemas(schemas)?;
-            GrantOn::All(Kind::Sequence)
+            GrantOn::All(Kind::Sequence, looked_into(schemas)?)
         }
         GrantObjects::AllFunctionsInSchema { schemas }
         | GrantObjects::AllProceduresInSchema { schemas }
         | GrantObjects::AllRoutinesInSchema { schemas } => {
-            check_schemas(schemas)?;
-            GrantOn::Nothing
+            GrantOn::Nothing(self::schemas(schemas)?)
         }
-        GrantObjects::Schemas(names) => {
-            check_schemas(names)?;
-            GrantOn::Schema
-        }
+        GrantObjects::Schemas(names) => GrantOn::Schemas(schemas(names)?),
         GrantObjects::Databases(names) => {
             for name in names {
                 let (_, name) = split_name(name)?;
@@ -269,22 +274,7 @@ fn objects(objects: Option<&GrantObjects>) -> Result<GrantOn, SqlError> {
     })
 }
 
-fn relations(names: &[ast::ObjectName]) -> Result<Vec<String>, SqlError> {
-    let names = names.iter().map(|name| match split_name(name)? {
-        (None, name) => Ok(name),
-        (Some(schema), name) if schema == "public" => Ok(name),
-        _ => Err(SqlError::unsupported("a schema other than public")),
-    });
+fn schemas(names: &[ast::ObjectName]) -> Result<Vec<String>, SqlError> {
+    let names = names.iter().map(|name| Ok(split_name(name)?.1));
     names.collect()
-}
-
-fn check_schemas(names: &[ast::ObjectName]) -> Result<(), SqlError> {
-    for name in names {
-        let (_, name) = split_name(name)?;
-        if name != "public" {
-            let message = format!("schema \"{name}\" does not exist");
-            return Err(SqlError::new(code::NO_SCHEMA, message));
-        }
-    }
-    Ok(())
 }

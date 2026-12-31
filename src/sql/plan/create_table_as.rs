@@ -64,7 +64,7 @@ pub(super) fn plan_create_table_as(
     // See [`with_table_queries`].
     plain.transient = false;
     plain.columns.clear();
-    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain, &catalog.types)? else {
+    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain, catalog)? else {
         unreachable!("it makes a table");
     };
     let has_no_type = |c: &ast::ColumnDef| matches!(&c.data_type, DataType::Custom(name, _) if name.to_string().contains(NO_TYPE));
@@ -108,7 +108,7 @@ pub(super) fn plan_create_table_as(
     else {
         unreachable!("it is an INSERT");
     };
-    fill.table = ast::TableObject::TableName(create.name.clone());
+    fill.table = ast::TableObject::TableName(table.name.written());
     fill.source = Some(Box::new(query.clone()));
     Ok(Plan::CreateTableAs(Arc::new(CreateTableAs {
         table,

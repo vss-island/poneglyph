@@ -472,7 +472,7 @@ impl Open {
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         for reference in &table.references {
-            if self.deferred.waits(reference) || !matters(reference) {
+            if self.deferred.waits(table, reference) || !matters(reference) {
                 continue;
             }
             // If it is gone, the commit fails.
@@ -740,7 +740,7 @@ fn describe(unique: &Unique, entry: &[Value]) -> NamedRow {
     insert::describe_key(&unique.entries, entry)
 }
 
-pub(super) fn not_unique(name: &str, values: &NamedRow) -> SqlError {
+pub(super) fn not_unique(name: &Name, values: &NamedRow) -> SqlError {
     let message = format!(
         "duplicate key value violates unique constraint \"{name}\", because {values} is there already"
     );

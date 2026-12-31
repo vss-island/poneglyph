@@ -1224,7 +1224,7 @@ fn a_lost_shard_does_not_get_in_the_way_of_deletions_from_others() {
         let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;
         let sql = "CREATE TABLE items (id int PRIMARY KEY)";
         assert!(run(&mut session, sql).is_none());
-        let items = db.catalog().table("items").unwrap().clone();
+        let items = db.catalog().table(&"items".into()).unwrap().clone();
         let shard = |id: &i64| {
             items
                 .row_key(&[Value::Int(*id)])
@@ -1278,7 +1278,7 @@ fn a_new_table_has_no_rows_from_before_a_search() {
         let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;
         let sql = "CREATE TABLE parents (id int PRIMARY KEY)";
         assert!(run(&mut session, sql).is_none());
-        let parents = db.catalog().table("parents").unwrap().clone();
+        let parents = db.catalog().table(&"parents".into()).unwrap().clone();
         let key = |id| parents.row_key(&[Value::Int(id)]);
         let shard = |id: &i64| key(*id).shard(db.ledger.shard_count()).0;
         let ahead = (0..).find(|id| shard(id) == 3).unwrap();
@@ -1297,7 +1297,7 @@ fn a_new_table_has_no_rows_from_before_a_search() {
         let db = open(Ledger::open(&path).unwrap());
         let mut session = Session::new(db.clone());
         let (until, catalog) = db.time_and_catalog().unwrap();
-        assert_eq!(catalog.referrers("parents").count(), 0);
+        assert_eq!(catalog.referrers(&"parents".into()).count(), 0);
         let sql = format!(
             "CREATE TABLE children (id int PRIMARY KEY REFERENCES parents); \
              INSERT INTO children VALUES ({parent})"
@@ -1471,7 +1471,7 @@ fn a_foreign_key_is_not_valid_while_older_deletions_can_come() {
         b.ok(&format!("BEGIN; DELETE FROM {refers_to} WHERE id = 7"));
         // This is how it arrives: without a word about the row that it refers to.
         let db = a.session.db.clone();
-        let table = db.catalog().table("c").unwrap().clone();
+        let table = db.catalog().table(&"c".into()).unwrap().clone();
         let row = [Value::Int(1), Value::Int(7)];
         let old = Transaction {
             writes: vec![Write::InsertRow {
@@ -1621,7 +1621,7 @@ fn an_entry_that_is_made_meanwhile_is_noticed() {
             name: "one".into(),
             index: None,
         };
-        let table = a.session.db.catalog().table("t").unwrap().number;
+        let table = a.session.db.catalog().table(&"t".into()).unwrap().number;
         assert!(block_on(a.session.fill_unique(table, &constraint)).unwrap());
         let e = block_on(
             b.session
@@ -1756,7 +1756,12 @@ fn entries_are_right_while_a_constraint_is_not_filled() {
 fn entries(client: &Client) -> Vec<(String, String)> {
     let db = &client.session.db;
     let catalog = db.catalog();
-    let (_, unique) = catalog.table("t").unwrap().uniques().next().unwrap();
+    let (_, unique) = catalog
+        .table(&"t".into())
+        .unwrap()
+        .uniques()
+        .next()
+        .unwrap();
     let values = (0..30).map(|n| vec![Value::Int(n)]).collect();
     let nothing = OwnRows::default();
     let found = select::rows_with_keys(db, &unique.entries, values, &nothing).unwrap();
@@ -1781,7 +1786,7 @@ fn a_constraint_is_known_by_its_index_and_not_by_its_name() {
         a.ok("UPDATE t SET m = 5");
         a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
         a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT two UNIQUE (m)");
-        let table = a.session.db.catalog().table("t").unwrap().clone();
+        let table = a.session.db.catalog().table(&"t".into()).unwrap().clone();
         let constraint = Constraint::Unique {
             name: "one".into(),
             index: None,
@@ -1801,13 +1806,13 @@ fn a_constraint_is_known_by_its_index_and_not_by_its_name() {
         let settled = a.session.settle(table.number, None, &constraints, is_met);
         assert!(block_on(settled).unwrap());
         let catalog = a.session.db.catalog();
-        let uniques = catalog.table("t").unwrap().uniques();
+        let uniques = catalog.table(&"t".into()).unwrap().uniques();
         let found: Vec<_> = uniques
-            .map(|(index, unique)| (&*unique.name, index.columns[0], unique.is_filled))
+            .map(|(index, unique)| (unique.name.clone(), index.columns[0], unique.is_filled))
             .collect();
         match is_met {
-            true => assert_eq!(found, [("two", 1, true), ("one", 2, false)]),
-            false => assert_eq!(found, [("one", 2, false)]),
+            true => assert_eq!(found, [("two".into(), 1, true), ("one".into(), 2, false)]),
+            false => assert_eq!(found, [("one".into(), 2, false)]),
         }
     }
 }

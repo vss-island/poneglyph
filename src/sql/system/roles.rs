@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::functions::Privilege;
 use super::information::yes;
-use super::{DATABASE, Listed, PUBLIC, SCHEMAS, SchemaTable, System, text};
+use super::{DATABASE, Listed, SchemaTable, System, text};
 use crate::sql::actor::Actor;
 use crate::sql::catalog::DATABASE_NAME;
 use crate::sql::error::{SqlError, code};
@@ -182,14 +182,11 @@ impl System {
             }
             "pg_default_acl" => {
                 let defaults = self.common.defaults.iter().enumerate();
-                let rows = defaults.map(|(index, ((role, in_schema, kind), acl))| {
+                let rows = defaults.map(|(index, ((role, schema, kind), acl))| {
                     table.row([
                         ("oid", Value::Int(super::FIRST_OID - 1 - index as i64)),
                         ("defaclrole", Value::Int(role.oid())),
-                        (
-                            "defaclnamespace",
-                            Value::Int(if *in_schema { PUBLIC } else { 0 }),
-                        ),
+                        ("defaclnamespace", Value::Int(schema.unwrap_or(0))),
                         (
                             "defaclobjtype",
                             text(match kind {
@@ -321,11 +318,13 @@ impl System {
                     None => return Ok(Value::Null),
                 }
             }
-            (Privilege::Schema, [Value::Int(PUBLIC)]) => of(&self.common.schema, Kind::Schema)?,
             (Privilege::Schema, [Value::Int(oid)]) => {
-                match SCHEMAS.iter().any(|(known, _)| known == oid) {
-                    true => has(&Acl::for_everybody(Rights::USAGE), None)?,
-                    false => return Ok(Value::Null),
+                match self.schemas.values().find(|schema| schema.oid == *oid) {
+                    Some(schema) => match &schema.access {
+                        Some(access) => of(access, Kind::Schema)?,
+                        None => has(&Acl::for_everybody(Rights::USAGE), None)?,
+                    },
+                    None => return Ok(Value::Null),
                 }
             }
             (Privilege::Database, [Value::Int(DATABASE)]) => {
@@ -374,14 +373,17 @@ impl System {
             for (grantee, grantor, right, can_grant) in
                 self.grants(&access.acl(Kind::Table), access)
             {
-                rows.push(table.information_row([
-                    ("grantor", text(&grantor)),
-                    ("grantee", text(&grantee)),
-                    ("table_name", text(listed.name())),
-                    ("privilege_type", text(right)),
-                    ("is_grantable", yes(can_grant)),
-                    ("with_hierarchy", yes(right == "SELECT")),
-                ]));
+                rows.push(table.information_row(
+                    listed.schema(),
+                    [
+                        ("grantor", text(&grantor)),
+                        ("grantee", text(&grantee)),
+                        ("table_name", text(listed.name())),
+                        ("privilege_type", text(right)),
+                        ("is_grantable", yes(can_grant)),
+                        ("with_hierarchy", yes(right == "SELECT")),
+                    ],
+                ));
             }
         }
         rows
@@ -405,14 +407,17 @@ impl System {
                 all.sort();
                 all.dedup();
                 for (grantee, grantor, right, can_grant) in all {
-                    rows.push(table.information_row([
-                        ("grantor", text(&grantor)),
-                        ("grantee", text(&grantee)),
-                        ("table_name", text(listed.name())),
-                        ("column_name", text(&column.name)),
-                        ("privilege_type", text(right)),
-                        ("is_grantable", yes(can_grant)),
-                    ]));
+                    rows.push(table.information_row(
+                        listed.schema(),
+                        [
+                            ("grantor", text(&grantor)),
+                            ("grantee", text(&grantee)),
+                            ("table_name", text(listed.name())),
+                            ("column_name", text(&column.name)),
+                            ("privilege_type", text(right)),
+                            ("is_grantable", yes(can_grant)),
+                        ],
+                    ));
                 }
             }
         }

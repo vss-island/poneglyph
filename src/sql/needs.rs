@@ -5,28 +5,41 @@
 //! The notes are kept beside the plan, for the thread that makes it. Otherwise, each function that plans a part of a statement
 //! would have to pass them on.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::actor::Actor;
 use super::catalog::Catalog;
 use super::error::SqlError;
+use super::name::Name;
 use super::rights::{Kind, Rights};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Need {
     /// The name of a table, a view or a sequence.
-    pub name: String,
+    pub name: Name,
+    /// Without any, only the one on the schema.
     pub rights: Rights,
     /// The right on each of these columns is enough too. Without any, it has to be on the whole table.
     pub columns: Vec<usize>,
     /// Whether one of the columns is enough.
     pub is_any: bool,
     /// The name of the view whose query this is for. Then its owner needs the right.
-    pub by: Option<String>,
+    pub by: Option<Name>,
 }
 
 thread_local! {
     static FOUND: RefCell<Option<Vec<Need>>> = const { RefCell::new(None) };
+    static MISSES_NAME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Notes that a name without a schema wasn't found. That is no error yet, because `IF EXISTS` can allow it.
+pub(crate) fn note_missing() {
+    MISSES_NAME.set(true);
+}
+
+/// Whether something has called [`note_missing`] on this thread since the last time.
+pub(crate) fn take_missing() -> bool {
+    MISSES_NAME.take()
 }
 
 /// Puts back what was there before, also after a panic.
@@ -57,9 +70,9 @@ pub(crate) fn note(need: Need) {
 }
 
 impl Need {
-    pub fn of(name: &str, rights: Rights) -> Self {
+    pub fn of(name: &Name, rights: Rights) -> Self {
         Self {
-            name: name.into(),
+            name: name.clone(),
             rights,
             columns: Vec::new(),
             is_any: false,
@@ -70,14 +83,14 @@ impl Need {
     fn check(&self, catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
         let (kind, title, access) = if let Some(table) = catalog.table(&self.name) {
             (Kind::Table, "table", &table.about.access)
-        } else if let Some(view) = catalog.view(Some("public"), &self.name) {
+        } else if let Some(view) = catalog.view(&self.name) {
             (Kind::Table, "view", &view.new.about.access)
         } else if let Some(sequence) = catalog.sequence_named(&self.name) {
             (Kind::Sequence, "sequence", &sequence.about.access)
         } else {
             return Err(SqlError::no_table(&self.name));
         };
-        let denied = match actor.check(access, kind, self.rights, title, &self.name) {
+        let denied = match actor.check(access, kind, self.rights, title, self.name.plain()) {
             Err(denied) if !self.columns.is_empty() => denied,
             result => return result,
         };
@@ -97,24 +110,32 @@ impl Need {
     }
 }
 
-/// Fails unless something in the schema can be named.
-pub(crate) fn check_schema(catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
-    let schema = &catalog.common.schema;
-    actor.check(schema, Kind::Schema, Rights::USAGE, "schema", "public")
+/// Fails if one of the schemas may not be looked into. Then nothing else should be said about what is in there.
+pub(crate) fn check_schemas(
+    needs: &[Need],
+    catalog: &Catalog,
+    actor: &Actor,
+) -> Result<(), SqlError> {
+    // The system tables can be read without it.
+    for need in needs.iter().filter(|need| need.by.is_none()) {
+        let name = need.name.schema();
+        // Without it, neither will the table be there.
+        if let Ok(schema) = catalog.schema(name) {
+            actor.check(schema, Kind::Schema, Rights::USAGE, "schema", name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Fails if a right is missing.
 pub(crate) fn check(needs: &[Need], catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
-    // The system tables can be read without it.
-    if needs.iter().any(|need| need.by.is_none()) {
-        check_schema(catalog, actor)?;
-    }
-    for need in needs {
+    check_schemas(needs, catalog, actor)?;
+    for need in needs.iter().filter(|need| need.rights != Rights::NONE) {
         match &need.by {
             None if actor.is_superuser() => {}
             None => need.check(catalog, actor)?,
             Some(view) => {
-                let Some(view) = catalog.view(Some("public"), view) else {
+                let Some(view) = catalog.view(view) else {
                     return Err(SqlError::no_table(view));
                 };
                 let access = &view.new.about.access;
@@ -132,7 +153,7 @@ mod tests {
 
     #[test]
     fn notes_are_only_for_the_innermost_one_who_asks() {
-        let need = |name| Need::of(name, Rights::SELECT);
+        let need = |name: &str| Need::of(&name.into(), Rights::SELECT);
         note(need("nobody"));
         let (inner, outer) = collect(|| {
             note(need("a"));
