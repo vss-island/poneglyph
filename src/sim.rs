@@ -1281,6 +1281,12 @@ fn learn(known: &Mutex<BTreeMap<Account, (Time, Balance)>>, at: Time, row: &[i64
     }
 }
 
+/// Whether a simulation with this seed has jobs. It doesn't go with whatever else depends on the seed, so that each of that happens
+/// with jobs and without.
+fn has_jobs(seed: u64) -> bool {
+    (seed / 24) % 2 == 1
+}
+
 /// The seeds to try. Follows the same variables as `tests/common`.
 fn seeds(count: u64) -> Range<u64> {
     let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
@@ -1299,7 +1305,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         println!("seed {seed}"); // Shown only if the test fails.
         // From a few rows to a few hundred.
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 8));
-        c.has_jobs = seed % 2 == 1;
+        c.has_jobs = has_jobs(seed);
         for _ in 0..12 {
             c.run_until_crash();
             if c.rng.below(3) == 0 {

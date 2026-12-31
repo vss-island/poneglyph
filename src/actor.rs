@@ -905,12 +905,16 @@ struct Lookers {
 const LET_LOOK: Duration = Duration::from_micros(300);
 
 impl Lookers {
-    /// Must be called between two steps, when the shard isn't locked.
-    fn let_look(&self) {
+    /// Must be called when the shard isn't locked. Waits for them only if there `is_more` to do at once that takes long.
+    /// Otherwise they can look anyway, or wait for something that the shard has yet to hear.
+    fn let_look(&self, is_more: bool) {
         if self.count.load(Ordering::SeqCst) == 0 {
             return;
         }
         self.is_free.notify_waiters();
+        if !is_more {
+            return;
+        }
         let start = Instant::now();
         while self.count.load(Ordering::SeqCst) > 0 && start.elapsed() < LET_LOOK {
             thread::yield_now();
@@ -1375,7 +1379,7 @@ impl<S: Storage> Shared<S> {
     fn maintain(&self) -> Result<(), StorageError> {
         let mut has_more = self.change(Shard::start_maintaining)?;
         while has_more {
-            self.lookers.let_look();
+            self.lookers.let_look(true);
             has_more = self.change(Shard::maintain_on)?;
         }
         Ok(())
@@ -1756,7 +1760,8 @@ fn handle_mail<S: Storage>(
         };
         handle(shard.get(|shard| later.sort(inputs, |input| shard.size_of(input))))?;
         loop {
-            shard.lookers.let_look();
+            let is_more = !later.is_empty() || shard.get(Shard::has_job);
+            shard.lookers.let_look(is_more);
             if shard.get(Shard::has_job) {
                 shard.batch(|shard| shard.go_on_unwritten(now()), &mut |outputs| {
                     peers.deliver(outputs);

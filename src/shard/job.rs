@@ -17,7 +17,8 @@
 use super::*;
 use crate::state::Check;
 
-/// How many rows a message must be about to become a job.
+/// How many rows a message must be about to become a job, if it goes alone. The actor lets several with up to 4,000 rows in all go
+/// together in one go, because they also share a sync, see `src/actor/later.rs`.
 pub(super) const LARGE: usize = if cfg!(test) { 2 } else { 2_000 };
 /// How many rows a step is about.
 const STEP: usize = if cfg!(test) { 1 } else { 500 };

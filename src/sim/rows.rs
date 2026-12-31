@@ -249,7 +249,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
-        c.has_jobs = seed % 2 == 1;
+        c.has_jobs = has_jobs(seed);
         let mut start = Transaction::new();
         for n in 0..4 {
             let purse = Purse {
