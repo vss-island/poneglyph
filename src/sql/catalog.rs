@@ -12,6 +12,7 @@ use super::addition::load_row;
 use super::enums::{self, Definition, ENUM_VERSION, Enum, Made, Types};
 use super::error::{SqlError, code};
 use super::expr::Expr;
+use super::generated::Generated;
 use super::interval::Interval;
 use super::name::Name;
 use super::needs::{self, Need};
@@ -540,6 +541,8 @@ pub(crate) enum Default {
     Sequence(Name, Option<TableNumber>),
     /// Anything else, with its SQL, which is what is stored.
     Computed(String, Expr),
+    /// It isn't one: the value always comes from other columns.
+    Generated(Generated),
 }
 
 /// Why a column gets its numbers from a sequence.
@@ -977,9 +980,14 @@ impl Table {
     /// table.
     pub fn decode_row(&self, mut bytes: &[u8]) -> Option<Vec<Value>> {
         let mut row = Vec::with_capacity(self.columns.len());
-        for column in &self.columns {
+        // Where the row ends, if that is before the last column.
+        let mut end = None;
+        for (index, column) in self.columns.iter().enumerate() {
             row.push(match &column.missing {
-                Some(value) if bytes.is_empty() => value.clone(),
+                Some(value) if bytes.is_empty() => {
+                    end.get_or_insert(index);
+                    value.clone()
+                }
                 _ => {
                     let mut value = Value::load(&mut bytes)?;
                     with_names(column.ty, &mut value);
@@ -987,20 +995,27 @@ impl Table {
                 }
             });
         }
+        if let Some(end) = end {
+            self.work_out_missing(end, |_| true, &mut row);
+        }
         bytes.is_empty().then_some(row)
     }
 
     /// Reads the first columns of a stored row like [`Self::decode_row`]. `reads` says for each whether its value goes into
-    /// `row`, which keeps what it has for the others.
+    /// `row`, which keeps what it has for the others. It must have all that [`Self::mark_needed`] marks, or `row` has them
+    /// already.
     pub fn decode_columns(
         &self,
         mut bytes: &[u8],
         reads: &[bool],
         row: &mut [Value],
     ) -> Option<()> {
-        for ((column, is_read), place) in self.columns.iter().zip(reads).zip(row) {
+        let mut end = None;
+        let columns = self.columns.iter().zip(reads).zip(&mut *row);
+        for (index, ((column, is_read), place)) in columns.enumerate() {
             match &column.missing {
                 Some(value) if bytes.is_empty() => {
+                    end.get_or_insert(index);
                     if *is_read {
                         *place = value.clone();
                     }
@@ -1012,6 +1027,9 @@ impl Table {
                 _ => Value::skip(&mut bytes)?,
             }
         }
+        if let Some(end) = end {
+            self.work_out_missing(end, |index| reads.get(index) == Some(&true), row);
+        }
         Some(())
     }
 
@@ -1019,9 +1037,11 @@ impl Table {
     pub fn is_special(&self, column: usize) -> bool {
         let mut references = self.references.iter();
         let mut uniques = self.uniques();
+        let mut generated = self.generated_from(column);
         self.key.contains(&column)
             || references.any(|r| r.columns.contains(&column))
             || uniques.any(|(index, _)| index.columns.contains(&column))
+            || generated.any(|(index, _)| self.is_special(index))
     }
 
     /// The `UNIQUE` constraints, each with its index.
@@ -1050,8 +1070,16 @@ impl Table {
         Some(self.row_key(&row))
     }
 
-    /// Checks a new value for a column, and applies the column's limits.
+    /// Checks a new value for a column, and applies the column's limits. It doesn't count for a column that is worked out.
     pub fn check(&self, column: usize, value: Value) -> Result<Value, SqlError> {
+        match self.columns[column].generated() {
+            Some(_) => Ok(Value::Null),
+            None => self.check_generated(column, value),
+        }
+    }
+
+    /// The same for a value that was worked out.
+    pub(super) fn check_generated(&self, column: usize, value: Value) -> Result<Value, SqlError> {
         let column = &self.columns[column];
         let value = column.check(value)?;
         if column.not_null && value.is_null() {
@@ -1075,8 +1103,8 @@ impl Table {
         Ok(())
     }
 
-    /// Checks a new row, whose values have all been through [`Self::check`].
-    pub fn check_row(&self, row: &[Value]) -> Result<(), SqlError> {
+    /// See [`Self::finish_row`].
+    pub(super) fn check_row(&self, row: &[Value]) -> Result<(), SqlError> {
         for check in &self.checks {
             // Like in Postgres, null is good enough.
             if check.condition.eval(&|index: usize| row[index].clone())? == Value::Bool(false) {
@@ -1154,6 +1182,7 @@ impl Table {
         let is_to_unique = |r: &Reference| r.to.is_some();
         let has_sequence = |c: &Column| matches!(c.default, Some(Default::Sequence(..)));
         let version = match &self.placed_by {
+            Some(_) if self.generated().next().is_some() => 30,
             Some(_) if self.columns.iter().any(has_sequence) => 23,
             Some(_) if self.references.iter().any(is_to_unique) => 20,
             Some(_) if self.columns.iter().any(|c| is_newest_type(c.ty)) => 18,
@@ -1192,6 +1221,7 @@ impl Table {
                 Some(Default::Number(kind)) => (5, Value::Int(*kind as i64)),
                 Some(Default::Computed(sql, _)) => (6, Value::Text(sql.clone())),
                 Some(Default::Sequence(name, _)) => (7, Value::Text(name.key().into())),
+                Some(Default::Generated(generated)) => (8, Value::Text(generated.sql.clone())),
             };
             put(Value::Int(kind));
             put(constant);
@@ -1266,7 +1296,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14 | 18 | 20 | 23) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14 | 18 | 20 | 23 | 30) {
             return None;
         }
         let mut columns = Vec::new();
@@ -1310,6 +1340,10 @@ impl Table {
                 6 => None,
                 7 => match constant {
                     Value::Text(name) => Some(Default::Sequence(name.into(), None)),
+                    _ => return None,
+                },
+                8 => match constant {
+                    Value::Text(sql) => Some(Default::Generated(Generated::unresolved(sql))),
                     _ => return None,
                 },
                 _ => return None,
@@ -1443,6 +1477,8 @@ impl Table {
             sequences: Vec::new(),
             about: Arc::new(about),
         });
+        let types = Types::of(&table.columns);
+        plan::resolve_generated(&mut table, &types).ok()?;
         let checks = checks.into_iter().zip(are_checks_valid);
         let checks = checks.map(|((name, sql), is_valid)| {
             let condition = plan::check_condition(&table, &sql).ok()?;
@@ -1974,7 +2010,7 @@ impl Catalog {
         }
         for table in new.tables.values_mut() {
             let newest = newest.newest(table).filter(|_| is_same(table.number));
-            let newer = newest.map(|t| t.version).filter(|v| *v != table.version);
+            let newer = newest.map(|t| t.version).filter(|v| *v > table.version);
             if table.newer != newer {
                 Arc::make_mut(table).newer = newer;
             }

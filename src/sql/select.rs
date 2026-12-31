@@ -742,9 +742,12 @@ fn run_filled(
 /// else's index can have the same number.
 fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
     // Somebody else can have made another table with the name and the number of a new one.
-    let newest = catalog.newest(table)?;
-    let is_known = newest.version == table.version || table.newer == Some(newest.version);
-    if table.is_new || !is_known {
+    let newest = catalog.newest(table).filter(|_| !table.is_new)?;
+    // It is older if the transaction itself alters the table.
+    let is_known = newest.version <= table.version || table.newer == Some(newest.version);
+    // The transaction is just adding a column.
+    let lacks_columns = newest.columns.len() + usize::from(table.shows_time) < table.columns.len();
+    if !is_known || lacks_columns {
         return None;
     }
     Some(match table.shows_time {

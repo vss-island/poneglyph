@@ -711,3 +711,72 @@ fn merges_at_the_same_time_lose_nothing() {
         lights.into_keys().map(|id| (id, 1)).collect()
     );
 }
+
+/// A column that is worked out from others is right whoever changes them, and also in rows from before it was there.
+#[test]
+fn generated_columns_follow_every_change() {
+    const CLIENTS: i64 = 6;
+    let dir = tempfile::TempDir::new().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 3).unwrap());
+    let mut connection = database.connect().unwrap();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, n int NOT NULL, twice int GENERATED ALWAYS AS (n * 2) STORED)",
+        "CREATE INDEX ON t (twice)",
+        "INSERT INTO t SELECT i, 0 FROM generate_series(1, 8) i",
+    ] {
+        connection.run(sql).unwrap();
+    }
+    let added = std::thread::scope(|scope| {
+        let work = |client: i64| {
+            let database = &database;
+            move || {
+                let mut rng = Rng(client as u64 + 1);
+                let mut connection = database.connect().unwrap();
+                let mut added = 0;
+                for _ in 0..200 {
+                    let id = 1 + rng.below(8);
+                    let sql = match rng.below(3) {
+                        0 => format!("UPDATE t SET n = n + 1 WHERE id = {id}"),
+                        1 => format!("UPDATE t SET n = n + 1 WHERE id = {id} RETURNING n, twice"),
+                        _ => format!(
+                            "INSERT INTO t VALUES ({id}, 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 1"
+                        ),
+                    };
+                    let is_in_steps = rng.below(2) == 0;
+                    if is_in_steps {
+                        connection.run("BEGIN").unwrap();
+                    }
+                    let mut result = connection.run(&sql);
+                    if is_in_steps {
+                        result = result.and_then(|_| connection.run("COMMIT"));
+                    }
+                    match result {
+                        Ok(_) => added += 1,
+                        Err(e) => {
+                            assert_eq!(e.code, "40001", "{e:?}");
+                            let _ = connection.run("ROLLBACK");
+                        }
+                    }
+                }
+                added
+            }
+        };
+        let threads: Vec<_> = (0..CLIENTS).map(|n| scope.spawn(work(n))).collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let later = "ALTER TABLE t ADD COLUMN more int GENERATED ALWAYS AS (n + 1) STORED";
+        while let Err(e) = connection.run(later) {
+            assert_eq!(e.code, "40001", "{e:?}");
+        }
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum::<i64>()
+    });
+    let sql = "SELECT sum(n), count(*) FILTER (WHERE twice = n * 2 AND more = n + 1) FROM t";
+    let found = connection.run(sql).unwrap().rows;
+    assert_eq!(found, [[Value::Int(added), Value::Int(8)]]);
+    let by_index =
+        "SELECT count(*) FROM t a JOIN t b ON a.twice = b.n * 2 AND a.id = b.id WHERE a.twice >= 0";
+    let found = connection.run(by_index).unwrap().rows;
+    assert_eq!(found, [[Value::Int(8)]]);
+}

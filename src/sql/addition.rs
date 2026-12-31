@@ -238,6 +238,9 @@ impl Sums<'_> {
             if linear.column != *target || linear.is_negative {
                 return None;
             }
+            if self.table.generated_from(*target).next().is_some() {
+                return None;
+            }
             amounts.push((linear.column, linear.offset));
         }
         for (column, amount) in &amounts {

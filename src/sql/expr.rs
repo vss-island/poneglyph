@@ -249,6 +249,24 @@ pub(crate) enum Function {
     /// `array_to_string(array, delimiter, null)`. Nulls are left out if there is nothing to show for them. The type is
     /// that of the items.
     ArrayToText,
+    /// An expression without the parentheses around all of it, if the second argument is true.
+    Unwrap,
+}
+
+/// Whether the parentheses in a piece of SQL belong together.
+fn is_balanced(sql: &str) -> bool {
+    let (mut depth, mut quote) = (0, None);
+    for c in sql.chars() {
+        match (quote, c) {
+            (Some(q), c) => quote = quote.filter(|_| c != q),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return false,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 /// Where the columns of a row come from. Rows compute only the columns that are asked for.
@@ -1610,6 +1628,13 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::ArraysOverlap, [Value::Array(a), Value::Array(b)]) => {
             let a: HashSet<_> = a.iter().filter(|item| !item.is_null()).collect();
             Value::Bool(b.iter().any(|item| a.contains(item)))
+        }
+        (Function::Unwrap, [Value::Text(sql), Value::Bool(pretty)]) => {
+            let inner = sql.strip_prefix('(').and_then(|sql| sql.strip_suffix(')'));
+            Value::Text(match inner.filter(|inner| *pretty && is_balanced(inner)) {
+                Some(inner) => inner.into(),
+                None => sql.clone(),
+            })
         }
         (Function::ArrayToText, [Value::Array(items), Value::Text(delimiter), null @ ..]) => {
             let mut text = String::new();

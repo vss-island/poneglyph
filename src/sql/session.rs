@@ -3034,6 +3034,11 @@ impl Open {
         let is_changed = self.change_tables(db, catalog, change)?;
         if let Some(table) = self.own.catalog(db).table_with(unchecked_table) {
             check_types_last(table)?;
+            let of_before = catalog.table_with(unchecked_table);
+            let before = of_before.map_or(0, |table| table.columns.len());
+            for index in before..table.columns.len() {
+                self.check_generated(db, table, index)?;
+            }
         }
         for (name, index) in indexes {
             self.writes.must_be_new.insert(self.writes.len());
@@ -3056,6 +3061,25 @@ impl Open {
             self.make(db, source, sequence.encode(), Vec::new())?;
         }
         Ok((is_changed, unchecked))
+    }
+
+    /// Fails if a new column that is worked out has no value for one of the rows that are there.
+    fn check_generated(
+        &self,
+        db: &Database,
+        table: &Arc<Table>,
+        column: usize,
+    ) -> Result<(), SqlError> {
+        let Some(search) = table.without_value(column) else {
+            return Ok(());
+        };
+        let found = select::run_with_answers(db, &search, &[], &self.started_at, None, &self.own)?;
+        if found.rows.is_empty() {
+            return Ok(());
+        }
+        let name = &table.columns[column].name;
+        let message = format!("a value of the new column \"{name}\" is too large for its type");
+        Err(SqlError::new(code::OUT_OF_RANGE, message))
     }
 
     /// Whether it can still read a table.

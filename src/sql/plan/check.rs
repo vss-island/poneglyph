@@ -3,12 +3,12 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{self, Expr as Ast, Ident};
+use sqlparser::ast::{self, AccessExpr, Expr as Ast, Ident};
 
 use super::create_table::{check_name, unsupported_constraint};
 use super::parse::parse_expression;
 use super::schema::with_schemas_of_types;
-use crate::sql::bind::{Binder, Scope, name_of};
+use crate::sql::bind::{Binder, Scope, name_of, name_with_dots};
 use crate::sql::catalog::{Check, Table};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
@@ -118,6 +118,18 @@ pub(in crate::sql) fn renamed_condition(
             *ident = new(to);
         }
     };
+    // Puts together the name before the `[` in `t.a[1]` first. What is in an expression is visited before the expression.
+    let _ = ast::visit_expressions_mut(&mut condition, |e| {
+        if let Ast::CompoundFieldAccess { root, access_chain } = e {
+            let is_dot = |part: &&AccessExpr| matches!(part, AccessExpr::Dot(_));
+            let dots = access_chain.iter().take_while(is_dot).count();
+            if let Some(name) = name_with_dots(root, &access_chain[..dots]).filter(|_| dots > 0) {
+                **root = Ast::CompoundIdentifier(name);
+                access_chain.drain(..dots);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
     let _ = ast::visit_expressions_mut(&mut condition, |e| {
         match e {
             Ast::Identifier(name) => rename(name),
@@ -140,6 +152,19 @@ pub(in crate::sql) fn renamed_condition(
 }
 
 fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr, SqlError> {
+    bind_fixed(table, condition, types, "a CHECK", |binder, condition| {
+        binder.bind_condition(condition, "CHECK")
+    })
+}
+
+/// Resolves an expression about a row, which must always have the same value for the same row. `what` is what it is for.
+pub(super) fn bind_fixed(
+    table: &Arc<Table>,
+    e: &Ast,
+    types: &Types,
+    what: &str,
+    bind: impl FnOnce(&mut Binder, &Ast) -> Result<Expr, SqlError>,
+) -> Result<Expr, SqlError> {
     let mut params = Vec::new();
     let mut around = Vec::new();
     let mut binder = Binder::new(
@@ -149,7 +174,7 @@ fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr
         None,
     );
     binder.types = types;
-    let mut bound = binder.bind_condition(condition, "CHECK")?;
+    let mut bound = bind(&mut binder, e)?;
     if !params.is_empty() {
         let message = format!("there is no parameter ${}", params.len());
         return Err(SqlError::new(code::NO_PARAMETER, message));
@@ -172,12 +197,14 @@ fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr
         );
     });
     if bound.looks_up() {
-        let what = "a CHECK that looks at the system tables";
-        return Err(SqlError::unsupported(what));
+        return Err(SqlError::unsupported(format!(
+            "{what} that looks at the system tables"
+        )));
     }
     if varies {
-        let what = "a CHECK with the time or random values";
-        return Err(SqlError::unsupported(what));
+        return Err(SqlError::unsupported(format!(
+            "{what} with the time or random values"
+        )));
     }
     Ok(bound)
 }

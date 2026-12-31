@@ -23,7 +23,7 @@ into the box to search this page.
 | `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences, types and schemas |
 | `… OWNER TO` | Yes | For tables, views, sequences, types and schemas. See [Roles and rights](roles.md) |
 | Dumps of `pg_dump` | Mostly | See [Move from Postgres](../guides/from-postgres.md) |
-| Generated columns | No | |
+| Generated columns | Mostly | Stored ones. See [Columns worked out from others](constraints.md#columns-worked-out-from-others) |
 | `CREATE SCHEMA`, `ALTER SCHEMA`, `DROP SCHEMA`, `SET SCHEMA`, `search_path` | Yes | See [Schemas](schemas.md) |
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
 | `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
