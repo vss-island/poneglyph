@@ -170,6 +170,20 @@ async fn the_sql_in_the_docs_does_what_they_say() {
     assert!(count > 50, "only {count} examples were found");
 }
 
+/// The page shows the files that readers can load, so the test above also tries those.
+#[test]
+fn the_ledger_template_is_on_its_page() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(dir.join("docs/guides/ledger-template.md")).unwrap();
+    for file in ["schema.sql", "chart.sql", "rights.sql", "statements.sql"] {
+        let sql = std::fs::read_to_string(dir.join("templates/ledger").join(file)).unwrap();
+        assert!(
+            page.contains(&format!("```sql\n{sql}```")),
+            "{file} differs"
+        );
+    }
+}
+
 /// Kozuki makes no page for a file that isn't in the summary, and doesn't say so.
 #[test]
 fn every_page_is_in_the_summary() {

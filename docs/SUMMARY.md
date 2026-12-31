@@ -12,6 +12,7 @@
 
 - [Design your tables](guides/design-tables.md)
 - [Transactions and retries](guides/transactions.md)
+- [Ledger template](guides/ledger-template.md)
 - [Ledger recipes](guides/ledger-recipes.md)
 - [Change tables in use](guides/change-tables.md)
 - [Load and save many rows](guides/load-data.md)

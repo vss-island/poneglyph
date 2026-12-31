@@ -166,4 +166,5 @@ payment.
 
 - [Connect your application](connect.md) has this payment in Python, and how to connect from other languages.
 - [Transactions and retries](../guides/transactions.md) says which errors to expect, and what to do about each.
+- [Ledger template](../guides/ledger-template.md) is a whole ledger to start from, after the examples of Stripe and Uber.
 - [Ledger recipes](../guides/ledger-recipes.md) has holds, daily totals, corrections and more.
