@@ -4,6 +4,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-vsslog.dev-blue)](https://vsslog.dev/poneglyph/)
 [![CI status](https://github.com/vss-island/poneglyph/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vss-island/poneglyph/actions/workflows/ci.yml?query=branch%3Amain)
+[![Language: Rust](https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License](https://img.shields.io/github/license/vss-island/poneglyph)](https://github.com/vss-island/poneglyph/blob/main/LICENSE)
 
 A SQL database written in Rust, which speaks the protocol of Postgres and can shard across machines. It is a
