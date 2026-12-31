@@ -448,6 +448,7 @@ impl Open {
         let Some(table) = catalog.table(name) else {
             return Ok(()); // Something else says so.
         };
+        catalog.path.check_not_of_others(name)?;
         let columns = match columns {
             [] => table.key.clone(),
             columns => columns.iter().filter_map(|c| table.column(c)).collect(),

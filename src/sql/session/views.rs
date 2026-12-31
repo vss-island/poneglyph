@@ -60,6 +60,7 @@ impl Open {
     /// tables only matters to those who read the view.
     fn new_view(&self, plan: &ViewPlan, catalog: &Catalog) -> Result<NewView, SqlError> {
         let (new, needs) = needs::collect(|| plan.resolve(catalog));
+        needs::check_not_of_others(&needs, catalog)?;
         needs::check_schemas(&needs, catalog, &self.actor())?;
         new
     }

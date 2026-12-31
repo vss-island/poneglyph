@@ -231,9 +231,9 @@ impl Like {
         })
     }
 
-    /// The primary key.
+    /// The primary key, also if old rows of the table may still break it. The new table has none.
     pub fn key(&self) -> Option<&[usize]> {
-        self.table.visible_key().filter(|_| self.has("indexes"))
+        self.table.promised_key().filter(|_| self.has("indexes"))
     }
 
     /// The other indexes. They get names like new ones without a name.

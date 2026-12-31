@@ -927,14 +927,14 @@ async fn temporary_tables_of_others_are_out_of_reach() {
     let server = Server::start(2);
     let (a, b) = (server.connect().await, server.connect().await);
     a.batch_execute(
-        "CREATE TABLE lasting (x int, y int); CREATE TEMP TABLE t (id serial, x int); \
+        "CREATE TABLE lasting (x int, y int); CREATE TEMP TABLE t (id serial PRIMARY KEY, x int); \
          INSERT INTO t (x) VALUES (1); CREATE TEMP VIEW v AS SELECT * FROM t; \
          CREATE TEMP VIEW w AS SELECT x FROM lasting",
     )
     .await
     .unwrap();
     // Also for a superuser, who has every right.
-    b.batch_execute("CREATE TEMP TABLE own (x int)")
+    b.batch_execute("CREATE TEMP TABLE own (x int); CREATE TEMP VIEW mine AS SELECT x FROM own")
         .await
         .unwrap();
     let schema = "SELECT nspname FROM pg_namespace n JOIN pg_class c ON relnamespace = n.oid \
@@ -957,6 +957,12 @@ async fn temporary_tables_of_others_are_out_of_reach() {
         "COPY s.t TO STDOUT",
         "EXPLAIN SELECT * FROM s.t",
         "CREATE TABLE l (LIKE s.t)",
+        "CREATE TEMP TABLE r (x int REFERENCES s.t)",
+        "CREATE TEMP TABLE r (x int REFERENCES s.t (id))",
+        "ALTER TABLE own ADD FOREIGN KEY (x) REFERENCES s.t",
+        "CREATE VIEW r AS SELECT * FROM s.t",
+        "CREATE TEMP VIEW r AS SELECT * FROM s.t",
+        "CREATE OR REPLACE TEMP VIEW mine AS SELECT x FROM s.t",
         "SELECT nextval('s.t_id_seq')",
         "SELECT setval('s.t_id_seq', 5)",
         &format!("SELECT nextval({sequence}::regclass)"),
@@ -989,6 +995,36 @@ async fn temporary_tables_of_others_are_out_of_reach() {
         .await
         .unwrap();
     assert_eq!(text(&a, "SELECT * FROM w").await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn a_copy_gets_a_primary_key_that_is_still_being_filled() {
+    let server = Server::start(2);
+    let (a, b) = (server.connect().await, server.connect().await);
+    a.batch_execute(
+        "CREATE TABLE t (id int); INSERT INTO t SELECT * FROM generate_series(1, 20000)",
+    )
+    .await
+    .unwrap();
+    let add = async { a.batch_execute("ALTER TABLE t ADD PRIMARY KEY (id)").await };
+    let copy = async {
+        let has_key =
+            |table: &str| format!("SELECT count(*) FROM pg_class WHERE relname = '{table}_pkey'");
+        while text(&b, &has_key("t")).await.unwrap() == "0" {}
+        b.batch_execute("CREATE TABLE copy (LIKE t INCLUDING INDEXES)")
+            .await
+            .unwrap();
+        assert_eq!(text(&b, &has_key("copy")).await.unwrap(), "1");
+        b.batch_execute("INSERT INTO copy VALUES (1)")
+            .await
+            .unwrap();
+        let sql = "INSERT INTO copy VALUES (1)";
+        assert_eq!(failure(&b, sql).await.0, "23505");
+        let sql = "INSERT INTO copy VALUES (NULL)";
+        assert_eq!(failure(&b, sql).await.0, "23502");
+    };
+    let (added, ()) = tokio::join!(add, copy);
+    added.unwrap();
 }
 
 #[tokio::test]

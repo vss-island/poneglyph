@@ -909,6 +909,14 @@ impl Table {
         }
     }
 
+    /// Like [`Self::visible_key`], but also if old rows may still break it.
+    pub fn promised_key(&self) -> Option<&[usize]> {
+        match self.has_hidden_key() {
+            true => self.later_key().map(|(index, _)| &index.columns[..]),
+            false => Some(&self.key),
+        }
+    }
+
     /// The primary key that the table got after it was made.
     fn later_key(&self) -> Option<(&TableIndex, &Unique)> {
         let mut uniques = self.uniques();
