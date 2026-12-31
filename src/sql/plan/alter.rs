@@ -24,7 +24,7 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
-use super::generated::resolve_generated;
+use super::generated::resolve_new_generated;
 use super::parse::{IN_SCHEMA, ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
 use super::user::RoleName;
@@ -1245,7 +1245,7 @@ impl<'a> Draft<'a> {
         column.missing = Some(missing.clone());
         self.table().columns.push(column);
         if is_generated {
-            resolve_generated(&mut self.table, &self.catalog.types)?;
+            resolve_new_generated(&mut self.table, &self.catalog.types)?;
         }
         let old: Vec<_> = self.table.checks.iter().map(|c| c.name.clone()).collect();
         let checks = plan_checks(&self.table, &checks, &self.catalog.types)?;
@@ -1693,7 +1693,7 @@ impl<'a> Draft<'a> {
         if definition != old.encode() || is_renamed || has_other_indexes {
             // The conditions of its CHECKs have to mean something with the new names and types.
             if Table::decode(table.number, table.name.key(), &definition).is_none() {
-                let message = "a CHECK of the table doesn't fit the change";
+                let message = "a CHECK or a generated column of the table doesn't fit the change";
                 return Err(SqlError::unsupported(message));
             }
             let new = ((&table.name).into(), definition);

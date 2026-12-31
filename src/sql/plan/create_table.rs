@@ -9,7 +9,7 @@ use sqlparser::ast::{
 };
 
 use super::check::plan_checks;
-use super::generated::{plan_generated, resolve_generated};
+use super::generated::{plan_generated, resolve_new_generated};
 use super::index::MAX_INDEX_COLUMNS;
 use super::like::Like;
 use super::parse::{NAMED, parse, parse_expression};
@@ -236,7 +236,7 @@ pub(super) fn plan_create_table(
         about: about.into(),
     };
     let mut table = Arc::new(table);
-    resolve_generated(&mut table, types)?;
+    resolve_new_generated(&mut table, types)?;
     if !checks.is_empty() {
         let checks = plan_checks(&table, &checks, types)?;
         Arc::make_mut(&mut table).checks = checks;

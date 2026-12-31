@@ -156,3 +156,27 @@ alter table moods drop column t
 
 statement ok
 alter type mood rename value 'sad' to 'blue'
+
+# Only the types of the table's own columns are known when its definition is read again.
+statement error (0A000)
+create table texts (id int primary key, t text generated always as ('blue'::mood::text) stored)
+
+statement ok
+create table texts (id int primary key)
+
+statement error (0A000)
+alter table texts add column t text generated always as ('blue'::mood::text) stored
+
+statement ok
+alter table texts add column m mood, add column t text generated always as ('blue'::mood::text) stored
+
+statement error (0A000)
+alter table texts drop column m
+
+statement ok
+insert into texts values (1)
+
+query ?
+select * from texts
+----
+1 NULL blue

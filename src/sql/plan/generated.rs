@@ -20,6 +20,19 @@ pub(super) fn plan_generated(e: &Ast, types: &Types) -> Default {
     ))
 }
 
+/// Like [`resolve_generated`], for a definition that isn't stored yet.
+pub(super) fn resolve_new_generated(table: &mut Arc<Table>, types: &Types) -> Result<(), SqlError> {
+    resolve_generated(table, types)?;
+    // Only the text is stored, so it must mean the same when it is read again. Then only the types of the columns are known.
+    let mut again = table.clone();
+    let is_readable = resolve_generated(&mut again, &Types::of(&table.columns)).is_ok();
+    if is_readable && again.generated().eq(table.generated()) {
+        return Ok(());
+    }
+    let what = "a generated column with a type that no column of the table has";
+    Err(SqlError::unsupported(what))
+}
+
 /// Resolves the expressions of all columns that are worked out.
 pub(crate) fn resolve_generated(table: &mut Arc<Table>, types: &Types) -> Result<(), SqlError> {
     let mut resolved = Vec::new();

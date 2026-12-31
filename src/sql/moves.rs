@@ -181,7 +181,7 @@ impl Moves {
             }
             if Table::decode(table.number, table.name.key(), &definition).is_none() {
                 let message = format!(
-                    "a CHECK or DEFAULT of the table \"{old}\" doesn't fit the change",
+                    "a CHECK, a DEFAULT or a generated column of the table \"{old}\" doesn't fit the change",
                     old = old.name
                 );
                 return Err(SqlError::unsupported(message));

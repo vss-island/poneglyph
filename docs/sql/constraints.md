@@ -58,7 +58,7 @@ SELECT * FROM lines ORDER BY id;
 
 - The value is stored, so it can be in a primary key, an index, `UNIQUE`, `CHECK` and `REFERENCES`.
 - `INSERT` and `UPDATE` can't give it another value than `DEFAULT`. `COPY` leaves the column out.
-- The expression can't use other columns of this kind, the time, random values or subqueries.
+- The expression can't use other columns of this kind, the time, random values or subqueries. It can only name an enum if a column of the table has it.
 - `ALTER TABLE … ADD COLUMN` works for a table with rows. It reads all of them, because each must have a value, but doesn't write them. Such a column can't have an index, a
   key or a `CHECK`, and gets `NOT NULL` only afterwards, with `ALTER COLUMN … SET NOT NULL`.
 - `ALTER COLUMN` can't change or drop the expression, or the type of a column that it uses.
