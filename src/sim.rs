@@ -11,6 +11,7 @@ mod cuts;
 mod disk;
 mod drops;
 mod faults;
+mod jobs;
 mod network;
 mod references;
 mod rows;
@@ -30,7 +31,7 @@ use crate::numbers::{
 use crate::pace::Pace;
 use crate::question::Ask;
 use crate::record::{Attempt, Entry, Key, LoggedWrite, Record};
-use crate::shard::{Direct, Input, Output, PeerMessage, Scope, Shard, Unwritten};
+use crate::shard::{Direct, Input, Output, PeerMessage, Ready, Scope, Shard, Unwritten};
 use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::change::Step;
 use crate::sql::select::{ReadAt, Running, Scan};
@@ -364,6 +365,9 @@ struct Cluster {
     crashes: usize,
     /// How often everything could be looked at while the disk worked.
     looks: Found,
+    /// Whether shards handle some messages as jobs, and how many steps these had.
+    has_jobs: bool,
+    steps: usize,
     /// Batches of [`Shard::take_in_reads`].
     quick_batches: usize,
     /// Calls of [`Self::commit_together`].
@@ -374,6 +378,8 @@ struct Cluster {
     generated: u64,
     /// Off where the disks fail after so many reads, because looking reads too.
     is_looking: bool,
+    /// The shard that has stopped, if one has.
+    stopped: Option<ShardId>,
     /// Whether the logs reserve space ahead.
     reserves: bool,
     /// Whether the test damages files. Then a read can fail because of that.
@@ -426,11 +432,14 @@ impl Cluster {
             past: Arc::default(),
             crashes: 0,
             looks: Found::default(),
+            has_jobs: false,
+            steps: 0,
             quick_batches: 0,
             together: 0,
             answered_together: 0,
             generated: 0,
             is_looking: true,
+            stopped: None,
             is_damaging: false,
             reserves: seed.is_multiple_of(2),
             has_indexes: seed.is_multiple_of(3),
@@ -484,6 +493,7 @@ impl Cluster {
             self.shards.push(shard);
         }
         self.recovered = vec![false; self.shards.len()];
+        self.stopped = None;
         Ok(())
     }
 
@@ -726,6 +736,9 @@ impl Cluster {
         };
         for place in 0..self.shards.len() {
             let account = (place, self.rng.below(ACCOUNTS_PER_SHARD));
+            if self.stopped == Some(ShardId(place as u16)) {
+                continue; // What it has can be ahead of its disk. The actor lets nobody look at it any more.
+            }
             let Some((state, _)) = self.shards[place].settled(&Scope::Snapshot(at)) else {
                 continue; // It would have to be asked.
             };
@@ -930,7 +943,20 @@ impl Cluster {
     /// Lets one shard handle part of its inbox.
     fn step(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
         self.recover(shard)?;
+        if self.do_job(shard)? {
+            self.end_step(shard)?;
+        }
         self.handle(shard, limit, false)?;
+        self.end_step(shard)?;
+        // Many tests wait until nobody has a message any more.
+        while self.inboxes[shard].is_empty() && self.shards[shard].has_job() {
+            self.do_job(shard)?;
+            self.end_step(shard)?;
+        }
+        Ok(())
+    }
+
+    fn end_step(&mut self, shard: usize) -> Result<(), StorageError> {
         let outputs = self.shards[shard].confirm();
         self.deliver(shard, outputs);
         self.shards[shard].maintain()?;
@@ -979,16 +1005,46 @@ impl Cluster {
         if !self.is_looking || !self.now.get().is_multiple_of(4) {
             return self.shards[shard].handle(inputs, now);
         }
-        // Who looks while the disk works sees nothing of the batch, or has to wait.
-        let before = Look::at(&self.shards[shard], None)?;
-        let mut unwritten = self.shards[shard].handle_unwritten(inputs, now)?;
-        let found = Look::at(&self.shards[shard], Some(&before))?.check(&before);
-        if !unwritten.is_empty() {
-            self.looks.add(found);
+        self.batch(shard, |shard| shard.handle_unwritten(inputs, now))
+    }
+
+    /// If somebody looks while the disk works, they see nothing of the batch, or have to wait.
+    fn batch(
+        &mut self,
+        shard: usize,
+        work: impl FnOnce(&mut Shard<MemDisk, Token>) -> Result<Unwritten<MemDisk>, StorageError>,
+    ) -> Result<(), StorageError> {
+        let shard = &mut self.shards[shard];
+        let before = self.is_looking.then(|| Look::at(shard, None)).transpose()?;
+        let mut unwritten = work(shard)?;
+        if let Some(before) = before {
+            let found = Look::at(shard, Some(&before))?.check(&before);
+            if !unwritten.is_empty() {
+                self.looks.add(found);
+            }
         }
         unwritten.write()?;
-        self.shards[shard].written(unwritten);
+        shard.written(unwritten);
         Ok(())
+    }
+
+    /// Sometimes begins a job with the next message, or does the next step of one. Returns whether it did.
+    fn do_job(&mut self, shard: usize) -> Result<bool, StorageError> {
+        if !self.has_jobs || self.rng.below(2) == 0 {
+            return Ok(false);
+        }
+        let now = self.now + 5_000 * shard as u64;
+        if self.shards[shard].has_job() {
+            self.steps += 1;
+            self.batch(shard, |shard| shard.go_on_unwritten(now))?;
+            return Ok(true);
+        }
+        let Some(input) = self.inboxes[shard].pop_front() else {
+            return Ok(false);
+        };
+        let ready = Ready::new(input, self.shard_count());
+        self.batch(shard, |shard| shard.begin_unwritten(ready, now))?;
+        Ok(true)
     }
 
     fn crash(&mut self) {
@@ -1114,10 +1170,9 @@ impl Cluster {
             .unwrap();
         }
         for (attempt, at) in posted {
-            assert!(
-                at > held[&attempt],
-                "{attempt:?} became final before a hold"
-            );
+            // A job of a single shard also decides an attempt, and nobody else logs a hold for it.
+            let is_later = held.get(&attempt).is_none_or(|held| at > *held);
+            assert!(is_later, "{attempt:?} became final before a hold");
         }
     }
 
@@ -1289,6 +1344,12 @@ fn learn(known: &Mutex<BTreeMap<Account, (Time, Balance)>>, at: Time, row: &[i64
     }
 }
 
+/// Whether a simulation with this seed has jobs. It doesn't go with whatever else depends on the seed, so that each of that happens
+/// with jobs and without.
+fn has_jobs(seed: u64) -> bool {
+    (seed / 24) % 2 == 1
+}
+
 /// The seeds to try. Follows the same variables as `tests/common`.
 fn seeds(count: u64) -> Range<u64> {
     let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
@@ -1299,7 +1360,7 @@ fn seeds(count: u64) -> Range<u64> {
 #[test]
 fn random_crashes_never_lose_or_repeat_a_change() {
     let (mut acknowledged, mut payments, mut rejected, mut crashes) = (0, 0, 0, 0);
-    let (mut looks, mut quick_batches) = (Found::default(), 0);
+    let (mut looks, mut steps, mut quick_batches) = (Found::default(), 0, 0);
     let (mut together, mut answered_together) = (0, 0);
     let (mut cross_shard, mut reads, mut runs) = (0, 0, 0);
     for seed in seeds(400) {
@@ -1307,6 +1368,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         println!("seed {seed}"); // Shown only if the test fails.
         // From a few rows to a few hundred.
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 8));
+        c.has_jobs = has_jobs(seed);
         for _ in 0..12 {
             c.run_until_crash();
             if c.rng.below(3) == 0 {
@@ -1349,6 +1411,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         rejected += c.rejected;
         crashes += c.crashes;
         looks.add(c.looks);
+        steps += c.steps;
         quick_batches += c.quick_batches;
         together += c.together;
         answered_together += c.answered_together;
@@ -1360,6 +1423,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
     assert!(crashes >= 4_000 && cross_shard > 5_000 && rejected > 1_000);
     let Found { all, snapshots } = looks;
     assert!(all > 1_000 && snapshots > 1_000, "{all}, {snapshots}");
+    assert!(steps > 1_000, "{steps}");
     assert!(quick_batches > 1_000, "{quick_batches}");
     assert!(together > 40_000, "{together}");
     assert!(answered_together > 30_000, "{answered_together}");

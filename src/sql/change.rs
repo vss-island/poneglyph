@@ -27,6 +27,7 @@ use super::name::Name;
 use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
 use super::sequence::Numbers;
+use super::session::next_view;
 use super::undo::Undo;
 use super::value::Value;
 use super::{Database, ledger_error};
@@ -608,7 +609,7 @@ impl OwnRows {
     /// Takes over the rights that others have changed since the transaction changed a table. Each statement begins with this.
     pub fn renew_rights(&mut self, db: &Database) {
         if let Some((_, catalog)) = &mut self.changed
-            && let Some(newer) = catalog.with_rights_of(&db.catalog())
+            && let Some(newer) = catalog.with_rights_of(&db.catalog(), next_view())
         {
             *catalog = newer.into();
         }

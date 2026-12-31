@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use poneglyph::{Database, Uuid};
 use tempfile::TempDir;
@@ -2434,7 +2434,7 @@ async fn a_long_expression_about_a_row_that_has_grown_stays_cheap() {
     let long = "x".repeat(500_000);
     let sql = format!("UPDATE t SET c = '{long}'");
     b.batch_execute(&sql).await.unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let (code, message) = failure(&a, "COMMIT").await;
     assert_eq!(code, "40001", "{message}");
     // All of it would copy 200 GB.
@@ -2727,4 +2727,82 @@ async fn an_execute_can_be_prepared_itself() {
     assert_eq!(code(find().await.unwrap_err()), "26000");
     run("PREPARE x AS SELECT 'a'").await;
     assert_eq!(code(find().await.unwrap_err()), "0A000");
+}
+
+/// A statement can begin with the old definition of a table and come to its rows when there is a new one. It must notice that,
+/// and begin again.
+#[tokio::test]
+async fn a_table_that_is_altered_during_a_statement_is_planned_again() {
+    let server = Server::start(3);
+    let (one, two) = (server.connect().await, server.connect().await);
+    let alter = async |started: Instant| {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let sql = "BEGIN; ALTER TABLE t RENAME a TO c; ALTER TABLE t RENAME b TO a; ALTER TABLE t RENAME c TO b; COMMIT";
+        two.batch_execute(sql).await.unwrap();
+        started.elapsed()
+    };
+    for _ in 0..10 {
+        let sql = "DROP TABLE IF EXISTS t; CREATE TABLE t (id int PRIMARY KEY, a int, b int); INSERT INTO t VALUES (1, 10, 20), (2, 11, 21)";
+        one.batch_execute(sql).await.unwrap();
+        let slow =
+            "SELECT a, b FROM t WHERE (SELECT 1 WHERE pg_sleep(1) IS NOT NULL) = 1 ORDER BY id";
+        let (rows, took) = tokio::join!(text(&one, slow), alter(Instant::now()));
+        // Otherwise, a slow machine can have altered it after the statement.
+        if took < Duration::from_secs(1) {
+            assert_eq!(rows.unwrap(), "20|10 21|11");
+            return;
+        }
+    }
+    panic!("the table was never altered during the statement");
+}
+
+/// A transaction that has made a table goes on with the definitions of the others from then. If somebody adds a column to one
+/// of these, everything after it in a join is somewhere else, so that must fail.
+#[tokio::test]
+async fn a_transaction_with_a_new_table_notices_added_columns() {
+    let server = Server::start(3);
+    let (one, two) = (server.connect().await, server.connect().await);
+    let sql =
+        "CREATE TABLE t (id int PRIMARY KEY, a int); CREATE TABLE u (id int PRIMARY KEY, b int)";
+    one.batch_execute(sql).await.unwrap();
+    let sql = "INSERT INTO t VALUES (1, 10), (2, 11); INSERT INTO u VALUES (1, 20), (2, 21)";
+    one.batch_execute(sql).await.unwrap();
+    for (n, (sql, expected)) in [
+        (
+            "SELECT a, b FROM t JOIN u USING (id) ORDER BY a",
+            "10|20 11|21",
+        ),
+        (
+            "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id) ORDER BY a",
+            "10 11",
+        ),
+        ("DELETE FROM t WHERE a = 0 RETURNING a", ""),
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id) RETURNING a",
+            "",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let begin = "BEGIN; CREATE TABLE x (n int); ALTER TABLE x ADD m int";
+        one.batch_execute(begin).await.unwrap();
+        let ready = one.prepare("SELECT a FROM t").await.unwrap();
+        let alter = format!("ALTER TABLE t ALTER a SET DEFAULT {n}");
+        two.batch_execute(&alter).await.unwrap();
+        // This changes no positions. What was planned before must notice it, too.
+        assert_eq!(one.query(&ready, &[]).await.unwrap().len(), 2);
+        if !expected.is_empty() {
+            assert_eq!(text(&one, sql).await.unwrap(), expected);
+        }
+        let alter = format!("ALTER TABLE t ADD COLUMN new{n} text DEFAULT 'new'");
+        two.batch_execute(&alter).await.unwrap();
+        let error = text(&one, sql).await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+            "{sql}"
+        );
+        one.batch_execute("ROLLBACK").await.unwrap();
+    }
 }

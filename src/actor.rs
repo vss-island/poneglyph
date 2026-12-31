@@ -18,11 +18,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use self::signs::Signs;
 use crate::cluster::link::{Link, Responder};
@@ -36,8 +36,8 @@ use crate::question::{Answer, Ask, EndsBefore, HoldsHaveEnded, Question, ReadFai
 use crate::record::Entry;
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
-    self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope,
-    Shard, Unwritten, is_too_large,
+    self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Ready, Rest,
+    Scope, Shard, Unwritten, is_too_large,
 };
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
@@ -707,6 +707,11 @@ impl Places {
         glass_of(&self.read(), shard)?.look()?.seen()
     }
 
+    /// To wait until a shard that is busy lets others look for a moment. `None` if one can never look at it.
+    pub fn wait_to_look(&self, shard: ShardId) -> Option<Looker> {
+        Some(Looker::new(glass_of(&self.read(), shard)?.clone()))
+    }
+
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
     pub fn clock(&self, shard: ShardId, tell: impl FnOnce(Time) + Send + Sync + 'static) {
         let place = &self.read()[usize::from(shard.0)];
@@ -896,6 +901,61 @@ struct Shared<S> {
     paused: Mutex<VecDeque<Rest>>,
     /// Up to where the log is on disk. The file can be longer.
     log_end: AtomicU64,
+    lookers: Lookers,
+}
+
+/// Those who wait to look at a shard that makes a large change.
+///
+/// The actor makes that in steps. It would lock the shard again before anybody else has noticed that it is free, so it waits for
+/// them for a moment.
+#[derive(Default)]
+struct Lookers {
+    /// How many wait, or look right now.
+    count: AtomicUsize,
+    /// Tells them that the shard is free.
+    is_free: Notify,
+}
+
+/// The longest time that a shard waits between two steps for those who want to look.
+const LET_LOOK: Duration = Duration::from_micros(300);
+
+impl Lookers {
+    /// Must be called when the shard isn't locked. Waits for them only if there `is_more` to do at once that takes long.
+    /// Otherwise they can look anyway, or wait for something that the shard has yet to hear.
+    fn let_look(&self, is_more: bool) {
+        if self.count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        self.is_free.notify_waiters();
+        if !is_more {
+            return;
+        }
+        let start = Instant::now();
+        while self.count.load(Ordering::SeqCst) > 0 && start.elapsed() < LET_LOOK {
+            thread::yield_now();
+        }
+    }
+}
+
+/// Somebody who waits for a shard to be free. See [`Places::wait_to_look`].
+pub(crate) struct Looker(Arc<dyn Glass>);
+
+impl Looker {
+    fn new(glass: Arc<dyn Glass>) -> Self {
+        glass.lookers().count.fetch_add(1, Ordering::SeqCst);
+        Self(glass)
+    }
+
+    /// Ends when the shard is free for a moment, which can also be never. After that, this must be dropped as soon as possible.
+    pub async fn is_free(&self) {
+        self.0.lookers().is_free.notified().await;
+    }
+}
+
+impl Drop for Looker {
+    fn drop(&mut self) {
+        self.0.lookers().count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Inside<S> {
@@ -913,6 +973,8 @@ trait Glass: Send + Sync {
 
     /// See [`Places::log_end`].
     fn log_end(&self) -> u64;
+
+    fn lookers(&self) -> &Lookers;
 
     /// Handles a batch on this thread, which waits for the disk. Gives the messages back if the actor has to do it. After
     /// that, the actor may [need a nudge](Self::needs_nudge).
@@ -952,6 +1014,10 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
 
     fn log_end(&self) -> u64 {
         self.log_end.load(Ordering::SeqCst)
+    }
+
+    fn lookers(&self) -> &Lookers {
+        &self.lookers
     }
 
     fn handle_here(
@@ -1114,7 +1180,7 @@ impl<S: Storage + Send + Sync> Taken for Turned<'_, S> {
     fn finish(&mut self) {
         self.old = Vec::new();
         self.shared.read(std::mem::take(&mut self.ready));
-        if let Err(e) = self.shared.change(Shard::maintain) {
+        if let Err(e) = self.shared.maintain() {
             *self.turn = Some(e);
         }
     }
@@ -1207,6 +1273,7 @@ impl<S: Storage> Owned<S> {
             wanted: AtomicUsize::new(0),
             has_stopped: AtomicBool::new(false),
             log_end: AtomicU64::new(log_end),
+            lookers: Lookers::default(),
         }))
     }
 }
@@ -1276,9 +1343,28 @@ impl<S: Storage> Shared<S> {
             }
             Err(inputs) => inputs,
         };
+        self.batch(|shard| shard.handle_unwritten(inputs, now()), send)
+    }
+
+    /// The same for a message about many rows. It can become a [job](Shard::has_job).
+    fn begin(
+        &self,
+        input: Input<ReplyTo>,
+        send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
+    ) -> Result<(), StorageError> {
+        let ready = Ready::new(input, self.get(Shard::shard_count));
+        self.batch(|shard| shard.begin_unwritten(ready, now()), send)
+    }
+
+    /// Makes a batch with one disk sync.
+    fn batch(
+        &self,
+        work: impl FnOnce(&mut Shard<S, ReplyTo>) -> Result<Unwritten<S>, StorageError>,
+        send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
+    ) -> Result<(), StorageError> {
         // Those who get an answer can look at the shard again at once.
         let (mut unwritten, outputs) = self.change(|shard| {
-            let unwritten = shard.handle_unwritten(inputs, now())?;
+            let unwritten = work(shard)?;
             if !unwritten.is_empty() {
                 return Ok((Some(unwritten), None));
             }
@@ -1301,7 +1387,17 @@ impl<S: Storage> Shared<S> {
         send(outputs);
         drop(old);
         self.read(ready);
-        self.change(Shard::maintain)
+        self.maintain()
+    }
+
+    /// Does what [`Shard::maintain`] does, and lets others look in between.
+    fn maintain(&self) -> Result<(), StorageError> {
+        let mut has_more = self.change(Shard::start_maintaining)?;
+        while has_more {
+            self.lookers.let_look(true);
+            has_more = self.change(Shard::maintain_on)?;
+        }
+        Ok(())
     }
 
     /// Gives the actor the turn, or the failure that somebody else had with the shard.
@@ -1625,11 +1721,11 @@ fn handle_mail<S: Storage>(
                 shard.remind(now())?;
                 Ok(shard.confirm())
             })?);
-            shard.change(Shard::maintain)?;
+            shard.maintain()?;
         }
         let first = match inbox.try_recv() {
             Ok(mail) => Some(mail),
-            Err(_) if !later.is_empty() => None,
+            Err(_) if !later.is_empty() || shard.get(Shard::has_job) => None,
             // Use the time for work that would otherwise get in the way of later requests.
             Err(TryRecvError::Empty) if shard.is_reading() || shard.get(Shard::has_work) => {
                 shard.read_on(&Pace::time(READING_TIME));
@@ -1678,11 +1774,25 @@ fn handle_mail<S: Storage>(
             Ok::<_, StorageError>(())
         };
         handle(shard.get(|shard| later.sort(inputs, |input| shard.size_of(input))))?;
-        handle(later.take())?;
-        if stopping {
-            while !later.is_empty() {
+        loop {
+            let is_more = !later.is_empty() || shard.get(Shard::has_job);
+            shard.lookers.let_look(is_more);
+            if shard.get(Shard::has_job) {
+                shard.batch(|shard| shard.go_on_unwritten(now()), &mut |outputs| {
+                    peers.deliver(outputs);
+                })?;
+            } else if let Some(input) = later.take_large() {
+                let news = usize::from(is_news(&input));
+                shard.begin(input, &mut |outputs| peers.deliver(outputs))?;
+                shard.news.fetch_sub(news, Ordering::SeqCst);
+            } else {
                 handle(later.take())?;
             }
+            if !stopping || later.is_empty() && !shard.get(Shard::has_job) {
+                break;
+            }
+        }
+        if stopping {
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
             }
@@ -1813,6 +1923,7 @@ mod tests {
             wanted: AtomicUsize::new(0),
             has_stopped: AtomicBool::new(false),
             log_end: AtomicU64::default(),
+            lookers: Lookers::default(),
         };
         let turn = shared.wake().unwrap();
         assert!(shared.try_turn().is_none());

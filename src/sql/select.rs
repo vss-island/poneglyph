@@ -368,14 +368,19 @@ async fn ask_and_look(
     let scans = [(shard, scan.clone())];
     let mut answer = pin!(db.ledger.ask(shard, scan));
     loop {
+        let Some(looker) = db.ledger.wait_to_look(shard) else {
+            return answer.await;
+        };
         tokio::select! {
             biased;
             answer = &mut answer => return answer,
-            () = tokio::time::sleep(LOOK_AGAIN) => match db.ledger.look(&scans) {
-                Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
-                Err(CantLook::Now) => {}
-                Err(CantLook::Ever) => return answer.await,
-            },
+            () = looker.is_free() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+        match db.ledger.look(&scans) {
+            Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
+            Err(CantLook::Now) => {}
+            Err(CantLook::Ever) => return answer.await,
         }
     }
 }
@@ -742,21 +747,50 @@ fn run_filled(
     })
 }
 
-/// The table as all shards know it, or `None` if it is new or was dropped.
+/// The table as all shards know it, or `None` if it is new, was dropped, or has another definition by now.
+///
+/// In the last case, the query was planned for the old one, and only its version makes the shards refuse that. A view that has
+/// changed shows in nothing else. A transaction can read by an older definition on purpose, see [`Table::newer`].
+///
+/// Nor does it work if somebody has added a column, except with `is_alone`: the columns of the tables after this one, and the
+/// posting time, would then be somewhere else than in the plan.
 ///
 /// It doesn't have the indexes that the transaction makes itself. The shards don't have them either, and there somebody
 /// else's index can have the same number.
-fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
+fn with_newest_indexes(
+    catalog: &Catalog,
+    table: &Table,
+    is_alone: impl FnOnce() -> bool,
+) -> Option<Arc<Table>> {
     // Somebody else can have made another table with the name and the number of a new one.
     let newest = catalog.newest(table).filter(|_| !table.is_new)?;
-    // The transaction is just adding a column.
-    if newest.columns.len() + usize::from(table.shows_time) < table.columns.len() {
+    // It is older if the transaction itself alters the table.
+    let is_known = newest.version <= table.version || table.newer == Some(newest.version);
+    let columns = newest.columns.len() + usize::from(table.shows_time);
+    let fits = match columns.cmp(&table.columns.len()) {
+        // The transaction itself is just adding one.
+        Ordering::Less => false,
+        Ordering::Equal => true,
+        Ordering::Greater => is_alone(),
+    };
+    if !is_known || !fits {
         return None;
     }
     Some(match table.shows_time {
         true => Arc::new(newest.with_time()),
         false => newest.clone(),
     })
+}
+
+/// Whether nothing comes after the columns of the table, not even its posting time.
+fn reads_one_table(select: &Select) -> bool {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return false;
+    };
+    let mut read = select.of_rows().into_iter().flat_map(Expr::columns);
+    !table.shows_time
+        && select.subqueries.is_empty()
+        && read.all(|index| index < table.columns.len())
 }
 
 /// Which rows of the result a SELECT returns.
@@ -770,11 +804,12 @@ impl Bounds {
     fn of(db: &Database, select: &mut Select) -> Result<Option<Self>, SqlError> {
         // A prepared statement can be older than an index.
         let catalog = db.catalog();
-        for relation in &mut select.tables {
-            if let Relation::Table(table) = relation
-                && let Some(newest) = with_newest_indexes(&catalog, table)
+        for index in 0..select.tables.len() {
+            if let Relation::Table(table) = &select.tables[index]
+                && let Some(newest) =
+                    with_newest_indexes(&catalog, table, || reads_one_table(select))
             {
-                *table = newest;
+                select.tables[index] = Relation::Table(newest);
             }
         }
         let value = |e: &Option<Expr>| match e {

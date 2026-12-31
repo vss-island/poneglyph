@@ -58,7 +58,8 @@ use crate::types::{
 use cascade::{Events, Followed, Gone, Target, gone_from_uniques};
 use copy::Copy;
 use deferred::{Deferred, DeferredMark};
-use new_tables::{NewNumbers, next_view};
+use new_tables::NewNumbers;
+pub(super) use new_tables::next_view;
 use sequences::{check_defaults, drop_from_column, needed_sequences};
 use settings::{KnownPath, SetHere};
 use temporary::{Temporary, check_types_last};

@@ -1199,13 +1199,13 @@ impl Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut bytes = Vec::new();
         self.store(&mut bytes);
-        bytes.serialize(serializer)
+        crate::at_once::serialize(&bytes, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes: Vec<u8> = crate::at_once::deserialize(deserializer)?;
         let mut input = bytes.as_slice();
         let value = Self::load(&mut input).filter(|_| input.is_empty());
         value.ok_or_else(|| serde::de::Error::custom("not a stored value"))

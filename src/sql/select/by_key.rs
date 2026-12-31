@@ -155,7 +155,7 @@ pub(super) fn look(
     if own.as_of.is_some() {
         return None;
     }
-    let newest = with_newest_indexes(&db.catalog(), table)?;
+    let newest = with_newest_indexes(&db.catalog(), table, || false)?;
     // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
     // keeps the others as they were, so that isn't rare.
     if newest.version != table.version {

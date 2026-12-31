@@ -581,6 +581,7 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
+        c.has_jobs = has_jobs(seed);
         let first = (0..FIRST).map(|n| Write::CreateTable {
             number: None,
             name: format!("first{n}").into(),

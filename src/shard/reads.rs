@@ -24,7 +24,7 @@ pub(super) struct Before {
     closed_at: Time,
     /// Whether another shard's transaction held something.
     has_unsettled: bool,
-    /// What such transactions held that have ended in the batch.
+    /// What such transactions held and don't hold any more since the batch.
     ended: KeySet<Key>,
     /// Whether tables or indexes change. The state doesn't remember how they were.
     changes_tables: bool,
@@ -50,17 +50,29 @@ impl Before {
                 self.changes_tables |= !writes.iter().all(LoggedWrite::is_of_row);
             }
             Record::Posted { attempt, .. } | Record::Released { attempt } => {
-                let hold = state.hold(*attempt);
-                self.ended.reserve(hold.map_or(0, |hold| hold.writes.len()));
-                let writes = hold.iter().flat_map(|hold| &hold.writes);
-                for write in writes {
-                    self.changes_tables |= !write.is_of_row();
-                    self.ended.insert(write.key());
-                }
+                self.note_end(*attempt, state, usize::MAX);
             }
             // Only older versions logged it.
             Record::Committed { .. } => self.changes_tables = true,
             _ => {}
+        }
+    }
+
+    /// Notes that up to so many writes of a hold are about to be made or called off.
+    pub fn note_end(&mut self, attempt: Attempt, state: &State, most: usize) {
+        let Some(hold) = state.hold(attempt) else {
+            return;
+        };
+        let writes = &hold.writes[hold.posting.map_or(0, |(_, done)| done)..];
+        self.note_writes(&writes[..writes.len().min(most)]);
+    }
+
+    /// Notes that these are about to be no longer held.
+    pub fn note_writes(&mut self, writes: &[LoggedWrite]) {
+        self.ended.reserve(writes.len());
+        for write in writes {
+            self.changes_tables |= !write.is_of_row();
+            self.ended.insert(write.key());
         }
     }
 
@@ -302,10 +314,9 @@ impl<S: Storage, T> Shard<S, T> {
             Scope::All => self.state.holds().into_keys().collect(),
             Scope::Row(key) => self.state.holders(&Key::Row(key)),
         };
-        // This shard answers clients about its own decisions only after it has made them.
         holds
             .into_iter()
-            .filter(|a| a.coordinator != self.id)
+            .filter(|a| self.state.is_unsettled(*a))
             .collect()
     }
 

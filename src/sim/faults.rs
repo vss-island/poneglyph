@@ -83,6 +83,7 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 3;
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 5));
+        c.has_jobs = has_jobs(seed);
         c.is_looking = false;
         for _ in 0..8 {
             let failing = c.rng.below(shards as u64) as usize;

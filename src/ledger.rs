@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::block_in_place;
 
-use crate::actor::{ActorSystem, CantLook, Places, ReplyTo};
+use crate::actor::{ActorSystem, CantLook, Looker, Places, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
@@ -426,6 +426,11 @@ impl Ledger {
             Running::run_all(shards, &pace)
         };
         self.places().look(&shards, read)
+    }
+
+    /// See [`Places::wait_to_look`].
+    pub(crate) fn wait_to_look(&self, shard: ShardId) -> Option<Looker> {
+        self.places().wait_to_look(shard)
     }
 
     /// Looks at a single shard, see [`Places::look`].

@@ -361,6 +361,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::with_memory(seed, shards, 1_000 << (seed % 6));
+        c.has_jobs = has_jobs(seed);
         // Shards can notice that another one is away, or messages just disappear.
         let notices = seed % 2 == 0;
         // What each shard has been told, by its number and that of the other shard.
