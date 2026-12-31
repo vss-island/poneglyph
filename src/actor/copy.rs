@@ -235,17 +235,17 @@ impl ActorSystem {
             }
         };
         let (mailbox, inbox) = channel();
-        let front = CopyWindow {
+        let window = Arc::new(CopyWindow {
             front: replica.front().clone(),
             not_before: Time::new(now().get() + TRUST_AGAIN.as_nanos() as u64),
             lookers: Lookers::default(),
-        };
+        });
         {
             let place = &mut self.places.write()[usize::from(shard.0)];
             place.copy = Some(mailbox);
             // It is that of the shard before it had copies, if that was here. Its log goes on now.
             place.glass = None;
-            place.front = Some(Arc::new(front));
+            place.front = Some(window.clone());
             place.failure = None;
             place.remedy = None;
         }
@@ -255,6 +255,7 @@ impl ActorSystem {
             shard,
             leads: None,
             places: self.places.clone(),
+            window,
         };
         let thread = std::thread::Builder::new()
             .name(format!("copy-{}", shard.0))
@@ -289,6 +290,7 @@ struct Copy {
     /// The term in which it leads.
     leads: Option<Epoch>,
     places: Arc<Places>,
+    window: Arc<CopyWindow>,
 }
 
 impl Copy {
@@ -426,6 +428,8 @@ fn handle_mail<S: Storage>(
         watch.tell(replica);
         let events = replica.run(send)?;
         watch.tell(replica);
+        // Whoever found the shard busy can try again.
+        copy.window.lookers.let_look(false);
         for event in events {
             match event {
                 Event::Leads(term) => {

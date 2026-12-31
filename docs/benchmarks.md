@@ -364,7 +364,8 @@ Two changes brought the last part of that. Compared with a release from right be
 13% to 26%. Single updates stayed the same.
 
 - The threads of clients look at a leading copy themselves, and the thread that receives a question of another node answers it.
-- An `UPDATE` by key in a transaction finds its row in the copy on its own node, if that is recent enough.
+- An `UPDATE` by key in a transaction finds its row in the copy on its own node, if that is recent enough. Not with other conditions, with
+  `RETURNING`, or after `FOR UPDATE`: see [how it works](how-it-works.md).
 
 ## Indexes
 
@@ -402,7 +403,8 @@ the numbers are the middle ones of three runs, or five for the first three. Meas
 - The filters of the store also know how the entries of an index begin. So a search for one value reads only the files that
   can have it.
 - A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, and isn't just changing
-  its rows. The thread of the client reads the store itself, also while a commit waits for the disk.
+  its rows. If it has copies on other nodes, the one here must also be sure that it leads. The thread of the client reads
+  the store itself, also while a commit waits for the disk.
   Other `SELECT`s take longer than this table says.
 - In the same way, the thread of a client makes a small change of one shard itself, if it has no other clients and the shard
   has nothing to do.
