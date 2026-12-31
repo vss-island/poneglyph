@@ -1112,11 +1112,41 @@ impl Session {
         let statement = pin!(async {
             // The client can have said so before it began.
             interrupt::check()?;
-            let outcome = self.run_part(prepared, params).await?;
+            let outcome = match self.run_part(prepared, params).await {
+                Err(e) => return Err(self.or_read_changed(e).await),
+                Ok(outcome) => outcome,
+            };
             self.keep_changed_settings();
             Ok(outcome)
         });
         interrupt::with(interrupt, statement).await
+    }
+
+    /// With a savepoint, a statement itself finds a key that somebody else has taken. See [`Self::unless_read_changed`].
+    async fn or_read_changed(&self, e: SqlError) -> SqlError {
+        match &self.transaction {
+            Some(open) if e.code == code::UNIQUE => {
+                self.unless_read_changed(e, open.own.writes_of_looks())
+                    .await
+            }
+            _ => e,
+        }
+    }
+
+    /// If a transaction has seen that a value isn't there, and now somebody else has it, it should look again and decide
+    /// again. So that is another error than one about a value that was there all the time.
+    async fn unless_read_changed(&self, e: SqlError, looks: Vec<Write>) -> SqlError {
+        if looks.is_empty() {
+            return e;
+        }
+        let looks = Transaction {
+            writes: looks,
+            ..Transaction::default()
+        };
+        match self.db.ledger.commit(looks, self.is_alone()).await {
+            Err(Error::Rejected(Reject::ReadChanged(_))) => read_changed(),
+            _ => e,
+        }
     }
 
     async fn run_part(
@@ -2545,10 +2575,7 @@ impl Session {
             expects_free.retain(|key, _| new.contains(key));
         }
         // They come last, so that each of the others still has its place among the sources.
-        let looks = match (&own.looks, &own.as_of) {
-            (Some(looks), Some(pin)) => looks.writes(pin.time()),
-            _ => Vec::new(),
-        };
+        let looks = own.writes_of_looks();
         writes.writes.extend(looks.iter().cloned());
         let is_change =
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
@@ -2675,17 +2702,7 @@ impl Session {
             false => e,
         });
         let result = match result {
-            // If the transaction has seen that the value isn't there, it should look again, and decide again.
-            Err(e) if e.code == code::UNIQUE && !looks.is_empty() => {
-                let looks = Transaction {
-                    writes: looks,
-                    ..Transaction::default()
-                };
-                match self.db.ledger.commit(looks, self.is_alone()).await {
-                    Err(Error::Rejected(Reject::ReadChanged(_))) => Err(read_changed()),
-                    _ => Err(e),
-                }
-            }
+            Err(e) if e.code == code::UNIQUE => Err(self.unless_read_changed(e, looks).await),
             result => result,
         };
         let is_change = |source: &Source| {

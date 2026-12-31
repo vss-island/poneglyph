@@ -733,6 +733,14 @@ impl OwnRows {
         looked_at.drain(..).collect()
     }
 
+    /// What checks at the commit that nothing has changed where it has looked.
+    pub fn writes_of_looks(&self) -> Vec<crate::types::Write> {
+        match (&self.looks, &self.as_of) {
+            (Some(looks), Some(pin)) => looks.writes(pin.time()),
+            _ => Vec::new(),
+        }
+    }
+
     /// Notes the rows that were looked at in others.
     pub fn add_looks(&mut self, others: &mut Self) {
         for (to, from) in [

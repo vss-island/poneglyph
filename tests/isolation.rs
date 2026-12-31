@@ -745,6 +745,55 @@ fn every_way_to_read_is_checked_at_the_commit() {
     }
 }
 
+fn database_in(dir: &tempfile::TempDir, shards: u16) -> Arc<Database> {
+    Arc::new(Database::create(dir.path().join("db"), shards).unwrap())
+}
+
+/// Without a savepoint, only the commit finds it.
+#[test]
+fn a_key_that_was_read_as_free_is_a_conflict_with_a_savepoint_too() {
+    for (read, insert) in [
+        (
+            "SELECT * FROM t WHERE id = 2",
+            "INSERT INTO t VALUES (2, 0)",
+        ),
+        ("SELECT * FROM t WHERE k = 7", "INSERT INTO t VALUES (3, 7)"),
+    ] {
+        for savepoint in ["", "SAVEPOINT a"] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = database_in(&dir, 3);
+            let mut one = database.connect().unwrap();
+            let mut other = database.connect().unwrap();
+            one.run(
+                "CREATE TABLE t (id int PRIMARY KEY, k int UNIQUE); INSERT INTO t VALUES (1, 1)",
+            )
+            .unwrap();
+            let mut attempt = |reads: bool| {
+                one.run("BEGIN ISOLATION LEVEL SERIALIZABLE")?;
+                one.run(if reads {
+                    read
+                } else {
+                    "SELECT * FROM t WHERE id = 1"
+                })?;
+                if reads {
+                    other.run("INSERT INTO t VALUES (2, 7)")?;
+                }
+                one.run(savepoint)?;
+                let result = one.run(insert).and_then(|_| one.run("COMMIT"));
+                if result.is_err() {
+                    one.run("ROLLBACK")?;
+                }
+                result.map(|_| ())
+            };
+            let code = attempt(true).unwrap_err().code;
+            assert_eq!(code, CONFLICT, "{insert} {savepoint}");
+            // It was there all the time now.
+            let code = attempt(false).unwrap_err().code;
+            assert_eq!(code, "23505", "{insert} {savepoint}");
+        }
+    }
+}
+
 /// Three transactions have too many orders to try them all.
 #[test]
 fn three_random_transactions_in_random_orders() {
