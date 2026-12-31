@@ -267,7 +267,8 @@ ERROR:  23505: duplicate key value violates the primary key of "movements" (id)=
 ```
 
 For a payment, the second attempt can also fail with 23514, if the first one has left too little. So after either error, look for the id in
-`movements`. If it is there with the same accounts and amount, the first attempt has arrived. If they differ, the application has used an id twice.
+`movements`. If it is there with everything else as the application sent it, the first attempt has arrived. If anything differs, the application has used
+an id twice.
 
 A third entry is refused, whoever tries to add it:
 
@@ -449,7 +450,8 @@ Two things are different here:
 
 - **Money between two internal accounts,** such as moving earned fees to another bank account, isn't possible, because one side is always a
   customer. If you need that, drop the constraint `movements_customer_kind_check`, and let `post` and `reverse` write `customer_kind` too:
-  `'internal'` when the first account is one of yours.
+  `'internal'` when the first account is one of yours. The application's user needs the right to that:
+  `GRANT INSERT (customer_kind) ON movements TO ledger_app`.
 - **Other currencies:** give each customer one account per currency. An exchange is two movements of one event, one in each currency, with an internal
   account for each.
 - **Overdrafts:** `overdraft` says how far below zero a customer may go. The application's user can't change it.
