@@ -735,3 +735,54 @@ select * from over_et
 
 statement ok
 drop table refilled
+
+statement ok
+create temp table pg_namespace as select nspname from pg_namespace where nspname = 'pg_catalog'
+
+query ?
+select * from pg_temp.pg_namespace
+----
+pg_catalog
+
+statement ok
+drop table pg_temp.pg_namespace
+
+# Every way to write CREATE TABLE AS works for temporary tables too.
+statement ok
+create temp table named (x, "Y z") as select 1, 2 with data
+
+query ?
+select x, "Y z" from named
+----
+1 2
+
+statement ok
+create temporary table if not exists named_too (x) on commit delete rows as select 1 with no data
+
+statement ok
+begin
+
+query ?
+insert into named_too values (5) returning x
+----
+5
+
+statement ok
+commit
+
+query ?
+select count(*) from named_too
+----
+0
+
+statement ok
+create local temp table named_drop (x) on commit drop as select 1
+
+statement error (42P01)
+select * from named_drop
+
+statement error (42601)
+create local transient temp table named_drop (x) as select 1
+
+statement ok
+discard temp

@@ -389,8 +389,13 @@ impl VisitorMut for WholeTables<'_> {
         } = factor
             && let Ok((None, own)) = split_name(name)
             && !self.hidden.iter().flatten().any(|hidden| *hidden == own)
-            && self.catalog.system_table(None, &own).is_none()
         {
+            if let Some(system) = self.catalog.system_table(None, &own) {
+                if self.all {
+                    *name = Name::new(system.schema, &own).written();
+                }
+                return ControlFlow::Continue(());
+            }
             let found = self.catalog.resolve(None, &own);
             if (self.all || found.schema() != PUBLIC) && self.catalog.has(&found) {
                 *name = found.written();

@@ -145,18 +145,22 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
         if !is_at(0, Keyword::CREATE) {
             continue;
         }
-        if is_at(1, Keyword::TRANSIENT) {
+        let is_any = |i: usize, all: [Keyword; 2]| all.into_iter().any(|word| is_at(i, word));
+        let after_create = 1 + usize::from(is_any(1, [Keyword::GLOBAL, Keyword::LOCAL]));
+        if is_at(after_create, Keyword::TRANSIENT) {
             // So that it is a mistake, as in Postgres.
-            if let Token::Word(word) = &mut result[start + words[1].0].token {
+            if let Token::Word(word) = &mut result[start + words[after_create].0].token {
                 word.quote_style = Some('"');
                 word.keyword = Keyword::NoKeyword;
             }
             continue;
         }
-        if !is_at(1, Keyword::TABLE) {
+        let table =
+            after_create + usize::from(is_any(after_create, [Keyword::TEMP, Keyword::TEMPORARY]));
+        if !is_at(table, Keyword::TABLE) {
             continue;
         }
-        let mut name = if is_at(2, Keyword::IF) { 5 } else { 2 };
+        let mut name = table + if is_at(table + 1, Keyword::IF) { 4 } else { 1 };
         while words
             .get(name + 1)
             .is_some_and(|(_, token)| **token == Token::Period)
@@ -183,6 +187,9 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             let names = list.iter().step_by(2);
             new.extend(names.map(|(place, _)| (*place, Token::make_word(NO_TYPE, Some('"')))));
         }
+        if is_at(next, Keyword::ON) && is_at(next + 1, Keyword::COMMIT) {
+            next += if is_at(next + 2, Keyword::DROP) { 3 } else { 4 };
+        }
         if !is_at(next, Keyword::AS) {
             continue;
         }
@@ -194,7 +201,10 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             if is_at(with, Keyword::WITH) {
                 end = Some(words[with].0..words[count - 1].0 + 1);
                 if is_empty {
-                    new.insert(0, (words[0].0, Token::make_keyword("TRANSIENT")));
+                    new.insert(
+                        0,
+                        (words[after_create - 1].0, Token::make_keyword("TRANSIENT")),
+                    );
                 }
             }
         }

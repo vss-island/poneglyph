@@ -91,7 +91,8 @@ pub(super) fn plan_create_table(
             let message = format!("column \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
         }
-        Ok(())
+        // Each LIKE can bring many, and the comparison above is with all of them.
+        check_column_count(columns.len() + 1)
     };
     for (def, like) in create.columns.iter().zip(&likes) {
         if let Some(like) = like {

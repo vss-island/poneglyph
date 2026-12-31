@@ -951,6 +951,8 @@ async fn temporary_tables_of_others_are_out_of_reach() {
         "DELETE FROM s.t",
         "TRUNCATE s.t",
         "ALTER TABLE s.t ADD y int",
+        "ALTER TABLE s.t RENAME TO u",
+        "ALTER SEQUENCE s.t_id_seq RESTART WITH 500",
         "CREATE INDEX ON s.t (x)",
         "COPY s.t TO STDOUT",
         "EXPLAIN SELECT * FROM s.t",
@@ -966,6 +968,19 @@ async fn temporary_tables_of_others_are_out_of_reach() {
     }
     assert_eq!(text(&a, "SELECT * FROM t").await.unwrap(), "1|1");
     assert_eq!(text(&a, "SELECT nextval('t_id_seq')").await.unwrap(), "2");
+
+    // Also with a plan that is made again.
+    b.batch_execute("CREATE TABLE t (id int, x int)")
+        .await
+        .unwrap();
+    b.batch_execute("PREPARE p AS SELECT x FROM t; EXECUTE p")
+        .await
+        .unwrap();
+    b.batch_execute(&format!("SET search_path = {schema}, public"))
+        .await
+        .unwrap();
+    assert_eq!(failure(&b, "EXECUTE p").await.0, "0A000");
+    b.batch_execute("RESET search_path").await.unwrap();
 
     // Their views count for changes of the tables below them.
     let sql = "ALTER TABLE lasting DROP COLUMN x";

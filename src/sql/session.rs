@@ -444,6 +444,7 @@ impl Prepared {
         let mut params = self.params.iter().copied().map(Some).collect();
         let (new, needs) = needs::collect(|| plan(statement, catalog, &mut params));
         let plan = new?;
+        needs::check_not_of_others(&needs, catalog)?;
         if self.plan.as_ref().and_then(columns_of) != columns_of(&plan) {
             return Err(result_has_changed());
         }
@@ -1022,12 +1023,7 @@ impl Session {
             let (plan, needs) = needs::collect(|| own.unwrap_or_else(|| plan(s, catalog, params)));
             match plan {
                 Ok(plan) => {
-                    // The query of a view was looked at when it was made.
-                    for need in needs.iter().filter(|need| need.by.is_none()) {
-                        if need.rights != Rights::NONE {
-                            catalog.path.check_not_of_others(&need.name)?;
-                        }
-                    }
+                    needs::check_not_of_others(&needs, catalog)?;
                     Ok(Planned { plan, needs })
                 }
                 Err(e) => {
@@ -2483,10 +2479,10 @@ impl Session {
         let receipt = self.commit_writes().await?;
         self.temporary.on_commit = on_commit;
         // The commit counts, whatever happens now.
-        let clear = self.clear_tables(emptied.clone(), dropped);
+        let clear = self.clear_tables(emptied, dropped);
         let result = interrupt::to_the_end(clear).await;
         // If a shard is away, the next commit does it.
-        self.temporary.not_emptied = result.err().map(|_| emptied).unwrap_or_default();
+        self.temporary.not_emptied = result.is_err();
         Ok(receipt)
     }
 
@@ -2950,8 +2946,8 @@ impl Open {
                     return Ok((self.move_to_schema(db, name, *only, schema)?, None));
                 }
                 self.check_owns(&catalog, name)?;
-                // Postgres allows a new name too.
-                if exists && !matches!(changes[..], [TableChange::Rename { .. }]) {
+                // Postgres allows a new name, but then ON COMMIT of the other client wouldn't find the table.
+                if exists {
                     (catalog.path).check_own(name, "alter temporary tables")?;
                 }
                 let makes = |c: &TableChange| {

@@ -127,6 +127,16 @@ pub(crate) fn check_schemas(
     Ok(())
 }
 
+/// Fails if it uses temporary tables of other clients. Rights don't keep out a client with the same role.
+pub(crate) fn check_not_of_others(needs: &[Need], catalog: &Catalog) -> Result<(), SqlError> {
+    // The query of a view was looked at when it was made.
+    let mut own = needs.iter().filter(|need| need.by.is_none());
+    own.try_for_each(|need| match need.rights == Rights::NONE {
+        true => Ok(()),
+        false => catalog.path.check_not_of_others(&need.name),
+    })
+}
+
 /// Fails if a right is missing.
 pub(crate) fn check(needs: &[Need], catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
     check_schemas(needs, catalog, actor)?;

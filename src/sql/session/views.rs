@@ -191,6 +191,8 @@ pub(super) fn views_without_columns(
                 for index in converted {
                     table.columns[index] = old.columns[index].clone();
                 }
+                // They may only fit the new types, and no view depends on one.
+                table.checks.clear();
                 let mut pending = Pending::default();
                 let definition = ((&table.name).into(), table.encode());
                 pending.redefined.insert(*number, definition);
