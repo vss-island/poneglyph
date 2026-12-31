@@ -60,9 +60,24 @@ pub(crate) fn index_keys(index: TableNumber, range: &RowRange) -> Keys {
     keys_in(INDEX, index, range)
 }
 
-/// Everything about a table or an index.
-pub(crate) fn all_keys(number: TableNumber) -> [Keys; 2] {
-    [ROW, INDEX].map(|tag| Keys::with_prefix(&key(tag, number.get().to_be_bytes())))
+/// Everything about the tables and indexes with these numbers. They must be in order. Many of them often follow each
+/// other, and then they are one range.
+pub(crate) fn all_keys(numbers: impl IntoIterator<Item = TableNumber>) -> Vec<Keys> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for number in numbers {
+        let number = number.get();
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == number => *last = number,
+            _ => ranges.push((number, number)),
+        }
+    }
+    let keys = [ROW, INDEX].map(|tag| {
+        ranges.iter().map(move |(first, last)| Keys {
+            start: key(tag, first.to_be_bytes()),
+            end: Keys::with_prefix(&key(tag, last.to_be_bytes())).end,
+        })
+    });
+    keys.into_iter().flatten().collect()
 }
 
 /// The number of the table of a row or the index of an entry.
@@ -102,4 +117,26 @@ pub(crate) fn decode_row(mut value: &[u8]) -> Option<(Time, &[u8])> {
 /// When a transaction was posted that this shard coordinated, by the number of its attempt.
 pub(crate) fn decision_key(attempt: AttemptNumber) -> Vec<u8> {
     key(DECISION, attempt.get().to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbours_are_one_range() {
+        let numbers = [3, 4, 5, 255, 256, 300, u32::MAX - 1].map(TableNumber::new);
+        let ranges = all_keys(numbers);
+        assert_eq!(ranges.len(), 2 * 4);
+        let all = (0..400).chain([u32::MAX - 2, u32::MAX - 1, u32::MAX]);
+        for number in all.map(TableNumber::new) {
+            for tag in [ROW, INDEX] {
+                let mut inside = key(tag, number.get().to_be_bytes());
+                inside.push(7);
+                let is_in = |keys: &&Keys| keys.start <= inside && inside < keys.end;
+                let found = ranges.iter().filter(is_in).count();
+                assert_eq!(found, usize::from(numbers.contains(&number)), "{number}");
+            }
+        }
+    }
 }

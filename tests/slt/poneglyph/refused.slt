@@ -168,9 +168,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b interval day to second)
 
-statement error (0A000)
-CREATE TEMPORARY TABLE u (a integer PRIMARY KEY)
-
 statement error (42P01)
 SELECT 1 FROM u
 

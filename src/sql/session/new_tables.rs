@@ -223,11 +223,11 @@ impl Open {
         };
         let catalog = self.own.catalog(db);
         for sequence in catalog.all_sequences().filter(|s| s.is_new) {
-            if let Some((key, value)) = numbers.new_row(sequence) {
+            if let Some((key, value)) = numbers.new_row(sequence, 0) {
                 self.writes.must_be_new.insert(self.writes.len());
                 self.writes.writes.push(Write::InsertRow { key, value });
                 self.sources.push(Source::Numbers(sequence.name.clone()));
-                self.used_sequences.push(sequence.number);
+                self.used_sequences.push(sequence.clone());
             }
         }
     }
@@ -250,16 +250,18 @@ impl Open {
             _ => false,
         };
         // Other entries know a role or a schema by its number, and SET ROLE knows a role by it.
-        let chosen = [settings.chosen_role(), settings.chosen_session_role()];
-        let is_chosen = chosen.into_iter().flatten().any(|(_, role)| {
-            let number = number_of(role.oid());
-            number.is_some_and(|number| catalog.place_among_new(number).is_some())
-        });
+        // The last number of a sequence has the number of the sequence in its key.
+        let is_chosen =
+            chosen_roles(settings).any(|number| catalog.place_among_new(number).is_some());
         // It can even have been dropped again, and then nobody else may get the number.
         let has_known = is_chosen
             || self.writes.len() > 1
-                && (self.sources.iter())
-                    .any(|source| matches!(source, Source::User(_) | Source::Schema(_)));
+                && (self.sources.iter()).any(|source| {
+                    matches!(
+                        source,
+                        Source::User(_) | Source::Schema(_) | Source::Numbers(_)
+                    )
+                });
         if !has_known && !self.writes.writes.iter().any(is_new) {
             // A table that was dropped again has only kept a number for the later ones.
             self.retain_writes(|_, write| {
@@ -296,5 +298,66 @@ impl Open {
                 self.sources.push(source);
             }
         }
+    }
+}
+
+/// The numbers of the roles of `SET ROLE` and `SET SESSION AUTHORIZATION`.
+fn chosen_roles(settings: &Settings) -> impl Iterator<Item = TableNumber> {
+    let chosen = [settings.chosen_role(), settings.chosen_session_role()];
+    let roles = chosen.into_iter().flatten();
+    roles.filter_map(|(_, role)| number_of(role.oid()))
+}
+
+/// The numbers of the tables and the like that a transaction makes. Its rows have them in their keys.
+pub(super) struct NewNumbers {
+    first: TableNumber,
+}
+
+impl NewNumbers {
+    /// `None` if they can't be changed any more. `settings` are those that the client has afterwards.
+    pub fn of(transaction: &Transaction, sources: &[Source], settings: &Settings) -> Option<Self> {
+        // The rights to something have the numbers of roles and schemas in them.
+        let mut sources = sources.iter();
+        if sources.any(|source| matches!(source, Source::User(_) | Source::Common)) {
+            return None;
+        }
+        let numbers = transaction.writes.iter().map(|write| match write {
+            Write::CreateTable { number, .. } => Ok(*number),
+            // It has looked at all tables, and they have to stay as they are.
+            Write::ChangeTables { .. } => Err(()),
+            _ => Ok(None),
+        });
+        let numbers = numbers.collect::<Result<Vec<_>, ()>>().ok()?;
+        let first = numbers.into_iter().flatten().min()?;
+        // One that the transaction has made and dropped again is in no source any more.
+        let has_new_role = chosen_roles(settings).any(|number| number >= first);
+        (!has_new_role).then_some(Self { first })
+    }
+
+    /// Makes `next` the first of them, and returns by how much they are higher now. `None` if that isn't later.
+    pub fn move_to(&mut self, next: TableNumber, transaction: &mut Transaction) -> Option<u32> {
+        let first = self.first;
+        let by = next.get().checked_sub(first.get()).filter(|by| *by > 0)?;
+        let moved = |number: TableNumber| match number >= first {
+            true => TableNumber::new(number.get() + by),
+            false => number,
+        };
+        for write in &mut transaction.writes {
+            match write {
+                Write::InsertRow { key, .. }
+                | Write::ChangeRow { key, .. }
+                | Write::Update { key, .. }
+                | Write::Unchanged { key, .. }
+                | Write::Exists { key } => key.table = moved(key.table),
+                Write::CreateTable { number, .. } => *number = number.map(moved),
+                Write::ChangeTables { .. } | Write::BuildIndex { .. } => {}
+            }
+        }
+        let unreferenced = std::mem::take(&mut transaction.unreferenced).into_iter();
+        transaction.unreferenced = unreferenced.map(|(n, time)| (moved(n), time)).collect();
+        let versions = std::mem::take(&mut transaction.versions).into_iter();
+        transaction.versions = versions.map(|(n, version)| (moved(n), version)).collect();
+        self.first = next;
+        Some(by)
     }
 }

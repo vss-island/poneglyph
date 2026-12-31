@@ -387,7 +387,7 @@ impl Ledger {
         &self,
         until: Option<Time>,
         deadline: Option<Instant>,
-    ) -> Result<Vec<Table>, Error> {
+    ) -> Result<Arc<Vec<Table>>, Error> {
         let mut answers = self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }

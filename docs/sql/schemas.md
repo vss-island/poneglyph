@@ -86,7 +86,8 @@ Whoever has no `USAGE` on a schema doesn't find its tables without the schema's 
 
 - `CREATE SCHEMA … CREATE TABLE …` in one statement. Write two.
 - `ALTER ROLE … SET search_path`. Set it in the options of the connection, such as `options=-csearch_path=shop`.
-- `DROP SCHEMA … CASCADE` fails if a table in another schema has a column with a type from it. Drop that column first.
+- `DROP SCHEMA … CASCADE` drops the columns of tables in other schemas that have a type from it, with their data. It fails if such a column is in the
+  primary key that the table was made with.
 - If somebody drops or renames `public` while a transaction of somebody else makes a table in it, both can work. The table is then in no schema
   until there is a `public` again: `CREATE SCHEMA public`.
 - `USAGE` isn't checked for types that a cast or a column names, or for `nextval` of a sequence by its name.

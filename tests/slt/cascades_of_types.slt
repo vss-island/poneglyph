@@ -1,0 +1,258 @@
+# What DROP TYPE … CASCADE and DROP COLUMN … CASCADE take along.
+
+statement ok
+create type m as enum ('a', 'b')
+
+statement ok
+create type k as enum ('x')
+
+statement ok
+create table t1 (id int primary key, m m, y int default 1, ms m[])
+
+statement ok
+create table t2 (m m, z int, unique (z, m))
+
+statement ok
+create table t3 (m m unique, k k, constraint c check (m > 'a'))
+
+statement ok
+create view v1 as select y from t1
+
+statement ok
+create view v2 as select 'a'::m as a
+
+statement ok
+create view v3 as select * from v2
+
+statement ok
+create view v4 as select 'x'::k as a
+
+statement ok
+create view v5 as select m from t1
+
+statement ok
+insert into t1 values (1, 'a', 2, '{a,b}')
+
+statement ok
+insert into t2 values ('b', 3)
+
+statement ok
+insert into t3 values ('b', 'x')
+
+statement error (2BP01)
+drop type m
+
+statement error (2BP01)
+drop type m restrict
+
+statement ok
+drop type m cascade
+
+query ?
+select * from t1
+----
+1 2
+
+query ?
+select * from t2
+----
+3
+
+query ?
+select * from t3
+----
+x
+
+query ?
+select * from v1
+----
+2
+
+query error (42P01)
+select * from v2
+
+query error (42P01)
+select * from v3
+
+query ?
+select * from v4
+----
+x
+
+query error (42P01)
+select * from v5
+
+statement ok
+insert into t2 values (7)
+
+statement ok
+create type m as enum ('q')
+
+statement ok
+drop type k, m cascade
+
+query ?
+select count(*) from t3
+----
+1
+
+query error (42P01)
+select * from v4
+
+statement ok
+drop type if exists nothing cascade
+
+statement error (42704)
+drop type nothing cascade
+
+statement error (42P01)
+drop table a
+
+statement error (42P01)
+drop table a cascade
+
+statement ok
+begin
+
+statement error (42P01)
+insert into b values (1)
+
+statement error (25P02)
+insert into a values (1)
+
+statement ok
+rollback
+
+query error (42P01)
+select * from b
+
+query error (42P01)
+select * from bv
+
+query error (42P01)
+select * from a
+
+statement ok
+create table dc (a int, b int, c int)
+
+statement ok
+create view d1 as select a from dc
+
+statement ok
+create view d2 as select a, b from dc
+
+statement ok
+create view d3 as select b from d2
+
+statement ok
+create view d4 as select 1 as x where exists (select from dc where c = 1)
+
+statement error (2BP01)
+alter table dc drop column b
+
+statement error (2BP01)
+alter table dc drop column b restrict
+
+statement ok
+alter table dc drop column b cascade
+
+query ?
+select * from d1
+----
+
+query error (42P01)
+select * from d2
+
+query error (42P01)
+select * from d3
+
+query ?
+select * from d4
+----
+
+statement ok
+alter table dc drop column a cascade, drop column c cascade
+
+# A CASCADE of one step doesn't allow another step to break a view.
+statement ok
+create table steps (a int, b int, c int)
+
+statement ok
+create view steps_a as select a from steps
+
+statement ok
+create view steps_b as select b from steps
+
+statement ok
+create view steps_ab as select a, b from steps
+
+statement error (2BP01)
+alter table steps drop column a restrict, drop column b cascade
+
+statement error (2BP01)
+alter table steps drop column b cascade, drop column a restrict
+
+query ?
+select * from steps_b
+----
+
+statement ok
+drop view steps_a
+
+# The view of both is gone before the second step.
+statement ok
+alter table steps drop column b cascade, drop column a restrict
+
+statement error (42P01)
+select * from steps_b
+
+statement error (42P01)
+select * from steps_ab
+
+# Checks and computed defaults with the type go with it.
+statement ok
+create type gone as enum ('a', 'b')
+
+statement ok
+create table left_over (a gone, n int check (n > 0 and 'a'::gone is not null), k int check (k > 1))
+
+statement error (2BP01)
+drop type gone
+
+statement ok
+drop type gone cascade
+
+query ?
+insert into left_over values (-1, 5) returning *
+----
+-1 5
+
+statement error (23514)
+insert into left_over values (1, 0)
+
+statement ok
+drop table left_over, steps
+
+# A view that has nothing to do with it doesn't matter to a check that only fits the new type.
+statement ok
+create table widened (a int, b int)
+
+statement ok
+create view apart as select 1 as x
+
+statement ok
+alter table widened drop column a cascade, alter column b type bigint, add check (b <> '2147483648') not valid
+
+statement error (23514)
+insert into widened values (2147483648)
+
+query ?
+select * from apart
+----
+1
+
+statement ok
+drop view apart
+
+statement ok
+drop table widened

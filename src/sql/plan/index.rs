@@ -136,7 +136,11 @@ impl NewUnique {
             .collect();
         let columns = columns.join("_");
         let table = &table.name;
-        let name = constraint_name(table.plain(), Some(&columns), "key", is_taken);
+        let what = match self.kind {
+            None | Some(UniqueKind::Index) => "idx",
+            Some(UniqueKind::Constraint | UniqueKind::PrimaryKey) => "key",
+        };
+        let name = constraint_name(table.plain(), Some(&columns), what, is_taken);
         Ok(table.beside(&name))
     }
 }

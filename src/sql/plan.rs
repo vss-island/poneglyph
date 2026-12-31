@@ -19,6 +19,7 @@ pub(crate) use comment::{CommentPlan, Commented};
 pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
 use copy::plan_copy;
 pub(crate) use copy::{CopyFrom, CopyTo};
+pub(crate) use create_table::OnCommit;
 pub(crate) use create_table::stored_default;
 use create_table::{check_name, plan_create_table};
 pub(crate) use create_table_as::CreateTableAs;
@@ -40,7 +41,9 @@ use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
 pub(crate) use schema::SchemaPlan;
-pub(super) use schema::{Quoted, check_new_schema, names_in_quotes, rename_quoted, rename_types};
+pub(super) use schema::{
+    Quoted, check_new_schema, names_a_type, names_in_quotes, rename_quoted, rename_types,
+};
 use schema::{plan_alter_schema, plan_create_schema};
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
@@ -67,10 +70,10 @@ pub(crate) use write::default_value;
 use write::{plan_delete, plan_insert, plan_update};
 
 use super::bind::{Aggregate, cast, name_of, split_name};
-use super::catalog::{Catalog, Relation, Table};
+use super::catalog::{Catalog, Relation, Table, UniqueKind};
 use super::error::{SqlError, code};
 use super::expr::Expr;
-use super::name::Name;
+use super::name::{Name, TEMPORARY};
 use super::needs::{self, Need};
 use super::rights::Rights;
 use super::sequence::NewSequence;
@@ -93,6 +96,7 @@ mod explain;
 mod from;
 mod grant;
 mod index;
+mod like;
 mod operation;
 mod parse;
 mod prepare;
@@ -127,6 +131,8 @@ pub(crate) enum Plan {
         references: Vec<NewReference>,
         uniques: Vec<NewUnique>,
         if_not_exists: bool,
+        /// Only for a temporary table.
+        on_commit: Option<OnCommit>,
     },
     CreateTableAs(Arc<CreateTableAs>),
     CreateIndex(IndexPlan),
@@ -186,6 +192,8 @@ pub(crate) enum Plan {
     /// `DEALLOCATE`. No name means `ALL`.
     Deallocate(Option<String>),
     DiscardAll,
+    /// Drops the client's temporary tables.
+    DiscardTemporary,
     Declare(Arc<Declaration>),
     Fetch(FetchPlan),
     /// `CLOSE`. No name means `ALL`.
@@ -236,6 +244,18 @@ impl Plan {
             Self::Execute(execute) => execute.prepared.columns(),
             Self::Fetch(fetch) => fetch.columns.clone(),
             _ => None,
+        }
+    }
+
+    /// Whether it makes something in the schema for temporary tables, which may not be there yet.
+    pub fn makes_temporary(&self) -> bool {
+        match self {
+            Self::CreateTable { table, .. } => table.name.is_temporary(),
+            Self::CreateTableAs(plan) => plan.table.name.is_temporary(),
+            Self::CreateView(view) => view.name.is_temporary(),
+            Self::Sequence(sequence) => sequence.name.is_temporary(),
+            Self::Type(TypePlan::Create { name, .. }) => name.is_temporary(),
+            _ => false,
         }
     }
 
@@ -298,6 +318,28 @@ fn new_name(name: &ast::ObjectName, catalog: &Catalog) -> Result<Name, SqlError>
     let (schema, name) = split_name(name)?;
     check_name(&name)?;
     catalog.resolve_new(schema.as_deref(), &name)
+}
+
+/// The same for something that can be temporary.
+fn new_name_of(
+    name: &ast::ObjectName,
+    is_temporary: bool,
+    catalog: &Catalog,
+) -> Result<Name, SqlError> {
+    if !is_temporary {
+        return new_name(name, catalog);
+    }
+    let (schema, name) = split_name(name)?;
+    check_name(&name)?;
+    let schema = schema.as_deref().unwrap_or(TEMPORARY);
+    let name = catalog.resolve_new(Some(schema), &name)?;
+    match name.is_temporary() {
+        true => Ok(name),
+        false => {
+            let message = "cannot create temporary relation in non-temporary schema";
+            Err(SqlError::new(code::BAD_TABLE, message))
+        }
+    }
 }
 
 /// `LOCK TABLE`. Nobody can change a table here while a transaction reads it without that one noticing, so a lock that only
@@ -517,11 +559,13 @@ pub(crate) enum Conflict {
     Unique(TableNumber),
 }
 
-/// A new `UNIQUE` constraint.
+/// A new `UNIQUE` constraint, or another index of a new table.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NewUnique {
     pub name: Option<String>,
     pub columns: Vec<usize>,
+    /// `None` for an index that keeps no values apart.
+    pub kind: Option<UniqueKind>,
 }
 
 /// The most rows that a statement can find to change, delete or insert, because all of them are in memory. If it is small
@@ -671,11 +715,11 @@ pub(crate) fn plan(
         Sql::RevokeRole(revoke) => plan_leave(revoke),
         Sql::AlterTable(alter) => plan_alter_table(alter, catalog),
         Sql::CreateSequence {
-            temporary: false,
+            temporary,
             if_not_exists,
             name,
             sequence_options,
-        } => plan_sequence(name, *if_not_exists, sequence_options, catalog),
+        } => plan_sequence(name, *temporary, *if_not_exists, sequence_options, catalog),
         Sql::AlterIndex { name, operation } => plan_alter_index(name, operation, catalog),
         Sql::StartTransaction {
             modes,
@@ -707,7 +751,7 @@ pub(crate) fn plan(
             // There is nothing of these that a client could notice.
             ast::DiscardObject::PLANS => Plan::Accepted("DISCARD PLANS"),
             ast::DiscardObject::SEQUENCES => Plan::Accepted("DISCARD SEQUENCES"),
-            ast::DiscardObject::TEMP => Plan::Accepted("DISCARD TEMP"),
+            ast::DiscardObject::TEMP => Plan::DiscardTemporary,
         }),
         // The shards clean up by themselves, and there are no statistics. Scripts for Postgres often do both at the end.
         Sql::Vacuum(vacuum) => {

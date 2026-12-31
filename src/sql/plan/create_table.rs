@@ -1,5 +1,6 @@
 //! CREATE TABLE.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlparser::ast::{
@@ -9,13 +10,15 @@ use sqlparser::ast::{
 
 use super::check::plan_checks;
 use super::index::MAX_INDEX_COLUMNS;
+use super::like::Like;
 use super::parse::{NAMED, parse, parse_expression};
 use super::reference::plan_references;
 use super::schema::with_schemas_of_types;
-use super::{NewUnique, Plan, new_name, unsupported_clause};
+use super::{NewUnique, Plan, new_name_of, unsupported_clause};
 use crate::numbers::TableNumber;
+use crate::sql::about::About;
 use crate::sql::bind::{Binder, Scope, name_of, stored_type};
-use crate::sql::catalog::{Catalog, Column, Default, Limit, Numbered, Table};
+use crate::sql::catalog::{Catalog, Column, Default, Limit, Numbered, Table, UniqueKind};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
@@ -26,6 +29,14 @@ use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
 pub(super) const MAX_COLUMNS: usize = 1_600;
+
+/// What happens to a temporary table when a transaction ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OnCommit {
+    /// `DELETE ROWS`
+    Empty,
+    Drop,
+}
 
 pub(super) fn plan_create_table(
     create: &ast::CreateTable,
@@ -40,26 +51,72 @@ pub(super) fn plan_create_table(
     understood.constraints.clone_from(&create.constraints);
     understood.partition_by.clone_from(&create.partition_by);
     understood.if_not_exists = create.if_not_exists;
+    if create.temporary {
+        understood.temporary = true;
+        // `GLOBAL` and `LOCAL` mean nothing in Postgres either.
+        understood.global = create.global;
+    }
+    understood.on_commit.clone_from(&create.on_commit);
     if understood != *create {
         return Err(unsupported_clause(create));
     }
     let types = &catalog.types;
-    let name = new_name(&create.name, catalog)?;
+    let name = new_name_of(&create.name, create.temporary, catalog)?;
+    if create.on_commit.is_some() && !name.is_temporary() {
+        let message = "ON COMMIT can only be used on temporary tables";
+        return Err(SqlError::new(code::BAD_TABLE, message));
+    }
+    let on_commit = match create.on_commit {
+        Some(ast::OnCommit::DeleteRows) => Some(OnCommit::Empty),
+        Some(ast::OnCommit::Drop) => Some(OnCommit::Drop),
+        Some(ast::OnCommit::PreserveRows) | None => None,
+    };
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
     check_column_count(create.columns.len())?;
+    let likes = create
+        .columns
+        .iter()
+        .map(|def| Like::of(def, &name, catalog));
+    let likes = likes.collect::<Result<Vec<_>, _>>()?;
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
     let mut references = Vec::new();
     let mut uniques: Vec<NewUnique> = Vec::new();
     let mut sequences = Vec::new();
-    for def in &create.columns {
-        let column = name_of(&def.name);
-        if columns.iter().any(|c| c.name == column) {
-            let message = format!("column \"{column}\" specified more than once");
+    let mut about = About::default();
+    let check_new = |columns: &[Column], name: &str| {
+        if columns.iter().any(|c| c.name == name) {
+            let message = format!("column \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
         }
+        // Each LIKE can bring many, and the comparison above is with all of them.
+        check_column_count(columns.len() + 1)
+    };
+    for (def, like) in create.columns.iter().zip(&likes) {
+        if let Some(like) = like {
+            let mut places = HashMap::new();
+            for (index, column, numbers) in like.columns() {
+                check_new(&columns, &column.name)?;
+                let place = columns.len();
+                places.insert(index, place);
+                sequences.extend(
+                    numbers.map(|options| NewSequence::of_column(name.clone(), place, options)),
+                );
+                columns.push(column);
+            }
+            let new = |old: &[usize]| old.iter().map(|index| places[index]).collect::<Vec<_>>();
+            keys.extend(like.key().map(new));
+            uniques.extend(like.indexes().map(|index| NewUnique {
+                columns: new(&index.columns),
+                ..index
+            }));
+            checks.extend(like.checks.iter().map(|(name, check)| (Some(name), check)));
+            like.comment(&mut about, |index| places.get(&index).copied());
+            continue;
+        }
+        check_new(&columns, &name_of(&def.name))?;
         let NewColumn {
             column,
             is_key,
@@ -76,6 +133,7 @@ pub(super) fn plan_create_table(
         uniques.extend(is_unique.into_iter().map(|name| NewUnique {
             name,
             columns: vec![columns.len()],
+            kind: Some(UniqueKind::Constraint),
         }));
         checks.extend(of_column);
         references.extend(referring);
@@ -110,10 +168,12 @@ pub(super) fn plan_create_table(
             TableConstraint::Unique(unique) => uniques.push(NewUnique {
                 name: unique.name.as_ref().map(name_of),
                 columns: indexes,
+                kind: Some(UniqueKind::Constraint),
             }),
             _ => keys.push(indexes),
         }
     }
+    check_column_count(columns.len())?;
     let key = match keys.as_slice() {
         [key] => key.clone(),
         [] if create.partition_by.is_none() => {
@@ -134,8 +194,14 @@ pub(super) fn plan_create_table(
     let mut different: Vec<NewUnique> = Vec::new();
     for unique in uniques {
         unique.check()?;
+        if unique.kind != Some(UniqueKind::Constraint) {
+            different.push(unique);
+            continue;
+        }
         let mut earlier = different.iter_mut();
-        if let Some(earlier) = earlier.find(|earlier| earlier.columns == unique.columns) {
+        if let Some(earlier) =
+            earlier.find(|earlier| earlier.kind == unique.kind && earlier.columns == unique.columns)
+        {
             earlier.name = earlier.name.take().or(unique.name);
         } else if unique.columns != key {
             different.push(unique);
@@ -166,7 +232,7 @@ pub(super) fn plan_create_table(
         references: Vec::new(),
         indexes: Vec::new(),
         sequences: Vec::new(),
-        about: Arc::default(),
+        about: about.into(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
@@ -188,6 +254,7 @@ pub(super) fn plan_create_table(
         references,
         uniques: different,
         if_not_exists: create.if_not_exists,
+        on_commit,
     })
 }
 
@@ -250,6 +317,7 @@ pub(super) fn plan_unique(
     Ok(NewUnique {
         name: unique.name.as_ref().map(name_of),
         columns: key_columns(constraint, &unique.columns, &table.columns, "unique")?,
+        kind: Some(UniqueKind::Constraint),
     })
 }
 
@@ -263,6 +331,7 @@ pub(super) fn plan_key(
     Ok(NewUnique {
         name: key.name.as_ref().map(name_of),
         columns: key_columns(constraint, &key.columns, &table.columns, "primary key")?,
+        kind: Some(UniqueKind::PrimaryKey),
     })
 }
 

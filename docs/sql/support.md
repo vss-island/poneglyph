@@ -12,10 +12,11 @@ into the box to search this page.
 | `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, `CASCADE` | Yes | |
 | `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CONCURRENTLY` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions. See [Indexes](indexes.md) |
 | `CREATE TABLE … AS`, `WITH NO DATA` | Yes | At most 24 MiB of rows, and without changes in `WITH` |
-| Temporary tables | No | Use an ordinary one |
+| `CREATE TEMPORARY TABLE`, `ON COMMIT`, `DISCARD TEMP` | Yes | Also temporary views, sequences and types. See [Temporary tables](temporary-tables.md) |
+| `CREATE TABLE (LIKE …)` | Yes | With all of `INCLUDING` and `EXCLUDING`. `COMMENTS` leaves out those on indexes. Not `LIKE` a view |
 | `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
 | `CREATE VIEW`, `OR REPLACE`, `ALTER VIEW … RENAME` | Mostly | For reading, not for changing rows. See [Views](views.md) |
-| Materialized and temporary views | No | |
+| Materialized views | No | |
 | Triggers, functions, procedures, `DO` | No | |
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
 | `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT last_value FROM numbers` and `pg_sequences` show it. See [Sequences](types.md#sequences) |

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::slt::scripts;
-use common::{OnPanic, Protocol, Rng, Server, ask, for_seeds};
+use common::{OnPanic, Protocol, Rng, Server, ask, extended, for_seeds, simple, state};
 
 /// Panics of the server's threads would only close a connection, so they are counted here.
 static PANICS: AtomicUsize = AtomicUsize::new(0);
@@ -180,9 +180,19 @@ async fn broken_sql_gets_an_ordinary_error() {
         {
             continue; // There are no values for its parameters.
         }
-        match ask(&client, &sql, protocol).await {
+        let result = match protocol {
+            Protocol::Simple => simple(&client, &sql).await,
+            Protocol::Extended => extended(&client, &sql, &[]).await,
+        };
+        match result {
             Ok(_) => fine += 1,
-            Err(code) => {
+            // The driver can't take the rows of a COPY this way, and has lost its place after that.
+            Err(e) if e.code().is_none() && has("copy") && !client.is_closed() => {
+                fine += 1;
+                client = server.connect().await;
+            }
+            Err(e) => {
+                let code = state(&e);
                 // Postgres has this code for a wrong first argument of acldefault, too.
                 let is_internal = code.starts_with("XX") && !has("acldefault");
                 assert!(!is_internal, "an internal error: {code}");

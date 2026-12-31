@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::about::About;
 use super::catalog::Catalog;
 use super::error::{SqlError, code};
-use super::name::{Name, PUBLIC};
+use super::name::{Name, PUBLIC, TEMPORARY, is_temporary};
 use super::needs;
 use super::rights::{Access, Kind, Rights, Role};
 use super::system::{PUBLIC as PUBLIC_OID, SchemaTable, oid_of};
@@ -68,26 +68,77 @@ impl Schema {
 
 /// The schemas where names without one are looked up, one after another. All are there, and the client may look into them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SearchPath(Arc<[String]>);
+pub(crate) struct SearchPath {
+    schemas: Arc<[String]>,
+    /// The one for the client's own temporary tables, if it has asked for some. It may not be there yet.
+    temporary: Option<Arc<str>>,
+    /// Whether that is the first one although the client has not said so. Then nothing goes there by itself.
+    is_implied: bool,
+}
 
 impl SearchPath {
-    pub fn new(schemas: impl IntoIterator<Item = String>) -> Self {
-        Self(schemas.into_iter().collect())
-    }
-
-    /// Of every client who hasn't chosen another one, as long as there are no other schemas.
     pub fn is_usual(&self) -> bool {
-        matches!(&self.0[..], [only] if only == PUBLIC)
+        self.temporary.is_none() && matches!(&self.schemas[..], [only] if only == PUBLIC)
     }
 
+    /// Where types are looked up. The system has none that need a schema.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.schemas.iter().map(String::as_str)
+    }
+
+    /// Those that the client has named.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        self.iter().skip(usize::from(self.is_implied))
+    }
+
+    /// Where relations are looked up, with the system tables.
+    pub fn with_system(&self) -> impl Iterator<Item = &str> {
+        let system = (!self.iter().any(|schema| schema == SYSTEM)).then_some(SYSTEM);
+        let implied = self.iter().take(usize::from(self.is_implied));
+        implied.chain(system).chain(self.named())
+    }
+
+    /// The schema that a statement calls this.
+    pub fn meant<'a>(&'a self, schema: &'a str) -> &'a str {
+        match &self.temporary {
+            Some(temporary) if schema == TEMPORARY => temporary,
+            _ => schema,
+        }
+    }
+
+    /// The one for the client's own temporary tables, if it has asked for some.
+    pub fn temporary(&self) -> Option<&str> {
+        self.temporary.as_deref()
+    }
+
+    /// Fails for what is temporary and belongs to another client. The rights don't say this if both have the same role.
+    pub fn check_not_of_others(&self, name: &Name) -> Result<(), SqlError> {
+        self.check_own(name, "access temporary tables")
+    }
+
+    /// The same for a statement that does something else with it, which the message names.
+    pub fn check_own(&self, name: &Name, what: &str) -> Result<(), SqlError> {
+        if !name.is_temporary() || self.is_own_temporary(name.schema()) {
+            return Ok(());
+        }
+        let message = format!("cannot {what} of other sessions");
+        Err(SqlError::new(code::UNSUPPORTED, message))
+    }
+
+    /// Whether it is the one for the client's own temporary tables.
+    pub fn is_own_temporary(&self, schema: &str) -> bool {
+        self.temporary.as_deref() == Some(schema)
     }
 }
 
 impl Default for SearchPath {
+    /// Of every client who hasn't chosen another one, as long as there are no other schemas.
     fn default() -> Self {
-        Self::new([PUBLIC.into()])
+        Self {
+            schemas: [PUBLIC.into()].into(),
+            temporary: None,
+            is_implied: false,
+        }
     }
 }
 
@@ -107,7 +158,7 @@ impl Catalog {
     /// Finds a table, an index, a sequence or a view. If there is none, neither will the result be found.
     pub fn resolve(&self, schema: Option<&str>, name: &str) -> Name {
         if let Some(schema) = schema {
-            return Name::new(schema, name);
+            return Name::new(self.path.meant(schema), name);
         }
         let mut names = self.path.iter().map(|schema| Name::new(schema, name));
         let found = names.find(|name| self.has(name) || self.is_key(name));
@@ -123,9 +174,7 @@ impl Catalog {
         if schema.is_some() {
             return SchemaTable::find(schema, name);
         }
-        let first = (!self.path.iter().any(|schema| schema == SYSTEM)).then_some(SYSTEM);
-        let mut path = first.into_iter().chain(self.path.iter());
-        path.find_map(|schema| {
+        self.path.with_system().find_map(|schema| {
             let own = Name::new(schema, name);
             match SchemaTable::find(Some(schema), name) {
                 Some(table) => Some(Some(table)),
@@ -147,6 +196,11 @@ impl Catalog {
             return self.resolve(schema, name);
         }
         let mut names = self.path.iter().map(|schema| Name::new(schema, name));
+        // The schema for temporary tables may not be there yet, and is the first one then.
+        let is_first = new.is_temporary() && !self.path.iter().any(|schema| schema == new.schema());
+        if is_first && name == new.plain() {
+            return new.clone();
+        }
         let found = names.find(|name| name == new || self.has(name));
         found.unwrap_or_else(|| nowhere(name))
     }
@@ -168,8 +222,8 @@ impl Catalog {
     /// Where something new goes that a statement calls this.
     pub fn resolve_new(&self, schema: Option<&str>, name: &str) -> Result<Name, SqlError> {
         let schema = match schema {
-            Some(schema) => schema,
-            None => self.path.iter().next().ok_or_else(|| {
+            Some(schema) => self.path.meant(schema),
+            None => self.path.named().next().ok_or_else(|| {
                 let message = "no schema has been selected to create in";
                 SqlError::new(code::NO_SCHEMA, message)
             })?,
@@ -178,6 +232,14 @@ impl Catalog {
             let message = format!("permission denied to create \"{schema}.{name}\"");
             let hint = "System catalog modifications are currently disallowed.";
             return Err(SqlError::new(code::DENIED, message).hint(hint));
+        }
+        if self.path.is_own_temporary(schema) {
+            // It is made together with the first thing in it.
+            return Ok(Name::new(schema, name));
+        }
+        if is_temporary(schema) {
+            let message = "cannot create relations in temporary schemas of other sessions";
+            return Err(SqlError::new(code::BAD_TABLE, message));
         }
         self.schema(schema)?;
         Ok(Name::new(schema, name))
@@ -212,14 +274,26 @@ impl Catalog {
             .first(owner, self.schema_oid(schema).unwrap_or(0), kind)
     }
 
-    /// The schemas on a search path that the client can use.
+    /// The schemas on a search path that the client can use. `temporary` is the one for its own temporary tables.
     pub fn usable<'a>(
         &self,
         path: impl IntoIterator<Item = &'a str>,
+        temporary: Option<&Arc<str>>,
         actor: &super::actor::Actor,
     ) -> SearchPath {
+        let is_there = |schema: &&Arc<str>| self.schemas.contains_key(&***schema);
+        let mut is_implied = temporary.filter(is_there).is_some();
         let mut found: Vec<String> = Vec::new();
         for name in path {
+            let name = match temporary {
+                // Then it has another place, and new tables without a schema can go there.
+                Some(own) if name == TEMPORARY || *name == **own => {
+                    is_implied = false;
+                    found.push(own.to_string());
+                    continue;
+                }
+                _ => name,
+            };
             let may = |access: &Access| {
                 let check = actor.check(access, Kind::Schema, Rights::USAGE, "schema", name);
                 check.is_ok()
@@ -229,7 +303,17 @@ impl Catalog {
                 found.push(name.into());
             }
         }
-        SearchPath::new(found)
+        if is_implied {
+            found.insert(
+                0,
+                temporary.map(|name| name.to_string()).unwrap_or_default(),
+            );
+        }
+        SearchPath {
+            schemas: found.into(),
+            temporary: temporary.cloned(),
+            is_implied,
+        }
     }
 }
 

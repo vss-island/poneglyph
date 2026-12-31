@@ -25,10 +25,9 @@ use super::catalog::{
 };
 use super::enums::{Enum, Types};
 use super::float::Real;
-use super::name::{Name, PUBLIC as PUBLIC_NAME};
+use super::name::{Name, PUBLIC as PUBLIC_NAME, is_temporary};
 use super::plan::parse_expression;
 use super::rights::{Access, Common};
-use super::schema::SYSTEM;
 use super::schema::SearchPath;
 use super::sequence::{Owner, Sequence};
 use super::settings::{Settings, is_fixed, is_role};
@@ -549,9 +548,7 @@ impl System {
 
     /// What a name without a schema means.
     fn find_visible(&self, name: &str) -> Option<i64> {
-        // Those of Postgres come first there too, if the path doesn't say something else.
-        let first = (!self.path.iter().any(|schema| schema == SYSTEM)).then_some(SYSTEM);
-        let mut names = first.into_iter().chain(self.path.iter());
+        let mut names = self.path.with_system();
         names.find_map(|schema| self.names.get(&Name::new(schema, name)).copied())
     }
 
@@ -898,7 +895,14 @@ impl System {
                 // Nobody has counted the rows.
                 ("reltuples", Value::Numeric((-1).into())),
                 ("relhasindex", Value::Bool(has_indexes(listed))),
-                ("relpersistence", text("p")),
+                (
+                    "relpersistence",
+                    text(if is_temporary(listed.schema()) {
+                        "t"
+                    } else {
+                        "p"
+                    }),
+                ),
                 ("relkind", text(kind)),
                 ("relnatts", number(columns)),
                 ("relchecks", number(checks)),

@@ -25,6 +25,8 @@ pub(super) struct KnownPath {
     changes: (Edition, u64),
     role: Role,
     setting: Option<String>,
+    /// The schema for its temporary tables.
+    temporary: Option<Arc<str>>,
     path: SearchPath,
 }
 
@@ -149,8 +151,9 @@ impl Session {
             Some((_, role)) => role,
             None => self.numbers.user_role(&catalog.users),
         };
+        let temporary = self.temporary.schema();
         let is_usual = catalog.schemas.is_empty() && catalog.common.schema.is_some();
-        if setting.is_none() && is_usual && role == Role::FIRST {
+        if temporary.is_none() && setting.is_none() && is_usual && role == Role::FIRST {
             return SearchPath::default();
         }
         let changes = (catalog.edition, catalog.rights_as_of);
@@ -159,6 +162,7 @@ impl Session {
             && known.changes == changes
             && known.role == role
             && known.setting.as_deref() == setting
+            && known.temporary == temporary
         {
             return known.path.clone();
         }
@@ -171,11 +175,12 @@ impl Session {
             schema => schema,
         });
         let actor = Actor::of(&catalog.users, role, name.to_string());
-        let path = catalog.usable(schemas, &actor);
+        let path = catalog.usable(schemas, temporary.as_ref(), &actor);
         *known = Some(KnownPath {
             changes,
             role,
             setting,
+            temporary,
             path: path.clone(),
         });
         path
@@ -318,7 +323,7 @@ impl Session {
         }
         if is_repeatable {
             let db = &self.db;
-            let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes));
+            let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes()));
             let now = now.map_err(read_error)?;
             open.own.as_of = Some(Pin::new(now).into());
         }
