@@ -86,13 +86,19 @@ impl<'a> Tables<'a> {
     /// Must be called with how many keys the sets of a query have together, and with how many branches a `GROUPING` gets. A
     /// short text can ask for more of them than fit into the memory.
     pub fn take_for_sets(&self, count: usize) -> Result<(), SqlError> {
+        self.check_for_sets(count)?;
+        self.for_sets.set(self.for_sets.get() + count);
+        Ok(())
+    }
+
+    /// Whether so many are still possible.
+    pub fn check_for_sets(&self, count: usize) -> Result<(), SqlError> {
         const MOST: usize = 500_000;
         let all = self.for_sets.get().saturating_add(count);
         if all > MOST {
             let message = "the grouping sets in this statement are too many";
             return Err(SqlError::new(code::TOO_COMPLEX, message));
         }
-        self.for_sets.set(all);
         Ok(())
     }
 

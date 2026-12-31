@@ -26,11 +26,27 @@ pub(super) fn plan_groups(
         grouping: Grouping::default(),
         binder,
     };
-    let mut sets: Vec<Set> = vec![Vec::new()];
+    // What every set has, and the parts that stand for several sets. There can be thousands of the first ones, so they aren't
+    // added to each set one by one.
+    let mut common = Set::new();
+    let (mut several, mut count) = (Vec::new(), 1);
     for e in group_by {
-        // A row belongs to each combination of these sets and those before.
-        let more = keys.sets_of(e)?;
-        check_count(sets.len() * more.len())?;
+        let mut sets = keys.sets_of(e)?;
+        count *= sets.len();
+        check_count(count)?;
+        match sets.len() {
+            1 => add_new(&mut common, &sets.remove(0)),
+            _ => several.push(sets),
+        }
+    }
+    let tables = keys.binder.tables;
+    let mut sets = vec![common];
+    for more in several {
+        // A row belongs to each combination of these sets and those before. They have at least the keys that they have now.
+        if let Some(tables) = tables {
+            let size: usize = sets.iter().map(Set::len).sum();
+            tables.check_for_sets(size * more.len())?;
+        }
         let combined = sets
             .iter()
             .flat_map(|set| more.iter().map(move |other| union([set, other])));
@@ -38,7 +54,7 @@ pub(super) fn plan_groups(
     }
     let mut result = keys.grouping;
     if sets.len() > 1 {
-        if let Some(tables) = binder.tables {
+        if let Some(tables) = tables {
             tables.take_for_sets(sets.iter().map(|set| 1 + set.len()).sum())?;
         }
         result.sets = sets;
@@ -93,22 +109,15 @@ impl Keys<'_, '_, '_> {
         Ok(index)
     }
 
-    /// `(a, b)` is the same as without the parentheses.
+    /// `(a, b)` is the same as without the parentheses, also within others.
     fn set_of(&mut self, list: &[Ast]) -> Result<Set, SqlError> {
         let mut set = Vec::new();
-        for mut e in list {
-            while let Ast::Nested(inner) = e {
-                e = inner;
-            }
-            let items = match e {
-                Ast::Tuple(items) => &items[..],
-                e => std::slice::from_ref(e),
-            };
-            for e in items {
-                let key = self.add(e)?;
-                if !set.contains(&key) {
-                    set.push(key);
-                }
+        let mut rest: Vec<&Ast> = list.iter().rev().collect();
+        while let Some(e) = rest.pop() {
+            match e {
+                Ast::Nested(inner) => rest.push(inner),
+                Ast::Tuple(items) => rest.extend(items.iter().rev()),
+                e => add_new(&mut set, &[self.add(e)?]),
             }
         }
         Ok(set)
@@ -173,15 +182,21 @@ impl Keys<'_, '_, '_> {
     }
 }
 
-/// The keys of all of these.
-fn union<'a>(sets: impl IntoIterator<Item = &'a Set>) -> Set {
-    let mut all = Vec::new();
-    for key in sets.into_iter().flatten() {
-        if !all.contains(key) {
-            all.push(*key);
+/// Adds the keys that aren't there yet. It's quick for a few of them.
+fn add_new(set: &mut Set, keys: &[usize]) {
+    for key in keys {
+        if !set.contains(key) {
+            set.push(*key);
         }
     }
-    all
+}
+
+/// The keys of all of these.
+fn union<'a>(sets: impl IntoIterator<Item = &'a Set>) -> Set {
+    let mut seen = [false; MAX_OUTPUT];
+    let keys = sets.into_iter().flatten().copied();
+    keys.filter(|key| !std::mem::replace(&mut seen[*key], true))
+        .collect()
 }
 
 /// Whether it is `cube`, and the arguments, if it is `rollup` or `cube`.

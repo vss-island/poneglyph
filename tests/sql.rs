@@ -1231,6 +1231,15 @@ async fn huge_expressions_do_not_stop_the_server() {
     client.simple_query(&few).await.unwrap();
     let many = vec![few; 30].join(" UNION ALL ");
     assert_eq!(failure(&client, &many).await.0, "54001");
+    // The same key again and again must not take long.
+    let keys = (0..1_600).map(|n| format!("a + {n}")).collect::<Vec<_>>();
+    let (keys, again) = (keys.join(", "), ", a + 0".repeat(20_000));
+    let start = Instant::now();
+    let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {keys}{again}");
+    assert_eq!(text(&client, &sql).await.unwrap(), "1");
+    let sql = format!("SELECT 1 FROM (SELECT 1 AS a) x GROUP BY {keys}, CUBE ({cube}){again}");
+    assert_eq!(failure(&client, &sql).await.0, "54001");
+    assert!(start.elapsed().as_secs() < 30);
     // Every set of these would have all the keys before it.
     for list in [
         format!("ROLLUP (a{})", ", a".repeat(50_000)),

@@ -613,3 +613,12 @@ select (array[a]) || array[8, 9], count(*) from gs group by rollup ((array[a]) |
 {1,8,9} 14
 {2,8,9} 13
 NULL 40
+
+query II
+select a, count(*) from gs group by rollup ((((a, b), c))) having a is null
+----
+NULL 40
+
+query II
+select a, count(*) from gs group by ((a, (b, c)), a), grouping sets (((b, (a)))) having false
+----
