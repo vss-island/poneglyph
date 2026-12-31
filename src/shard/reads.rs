@@ -177,29 +177,57 @@ impl<S: Storage, T> Shard<S, T> {
         now: Time,
     ) -> Result<Vec<ReadFn>, Vec<Input<T>>> {
         assert!(!self.is_unconfirmed, "it may be taken back");
-        let is_ready = |input: &Input<T>| match input {
-            Input::Read { scope, .. } => self.is_ready_for(scope),
-            Input::Clock(_) => true,
-            _ => false,
-        };
-        if !inputs.iter().all(is_ready) {
+        if !inputs.iter().all(|input| self.is_ready_read(input)) {
             return Err(inputs);
         }
         self.clock.raise(now);
-        let mut reads = Vec::new();
-        for input in inputs {
-            match input {
-                Input::Read { scope, run } => {
-                    if let Some(at) = scope.time() {
-                        self.clock.raise(at);
-                    }
-                    reads.push(run);
+        let reads = inputs
+            .into_iter()
+            .filter_map(|input| self.begin_read(input));
+        Ok(reads.collect())
+    }
+
+    /// Whether this only wants to know something, and can have that at once.
+    fn is_ready_read(&self, input: &Input<T>) -> bool {
+        match input {
+            Input::Read { scope, .. } => self.is_ready_for(scope),
+            Input::Clock(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Takes in such an input. If it has to look at the state, this returns the read.
+    fn begin_read(&self, input: Input<T>) -> Option<ReadFn> {
+        match input {
+            Input::Read { scope, run } => {
+                if let Some(at) = scope.time() {
+                    self.clock.raise(at);
                 }
-                Input::Clock(tell) => tell(self.clock.get()),
-                _ => unreachable!("none of these is ready"),
+                Some(run)
+            }
+            Input::Clock(tell) => {
+                tell(self.clock.get());
+                None
+            }
+            _ => unreachable!("it is no read"),
+        }
+    }
+
+    /// Answers whatever only wants to know something and can have that at once, and takes it out of `inputs`. It doesn't have
+    /// to wait for what came before it, because nobody has an answer to that yet.
+    pub fn answer_reads(&mut self, inputs: &mut VecDeque<Input<T>>, now: Time) {
+        assert!(!self.is_unconfirmed, "it may be taken back");
+        if !inputs.iter().any(|input| self.is_ready_read(input)) {
+            return;
+        }
+        self.clock.raise(now);
+        for input in std::mem::take(inputs) {
+            if !self.is_ready_read(&input) {
+                inputs.push_back(input);
+            } else if let Some(read) = self.begin_read(input) {
+                self.read(read, &(self.first_pace)());
             }
         }
-        Ok(reads)
     }
 
     /// Whether a new read of this has to wait for nothing, not even for a record that has to be written first.

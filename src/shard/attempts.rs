@@ -11,6 +11,7 @@ impl<S: Storage, T> Shard<S, T> {
         if number >= self.state.attempts() {
             // Messages about the attempt wait for the next flush, and so for this.
             let until = number.after(ATTEMPTS_AT_ONCE);
+            self.has_reserved = true;
             self.write(Record::Attempts { until })?;
         }
         Ok((number, self.clock.next()))

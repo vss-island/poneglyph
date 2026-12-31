@@ -344,6 +344,21 @@ All nodes and the clients share one machine with 4 CPUs, one disk and no real ne
 in CPU time, but not how nodes on machines of their own would do. There, each commit also waits for
 the network, and three nodes have three times the CPUs. Try it with `--nodes 3 --copies 3`.
 
+The next table compares three copies with Postgres and two standbys, of which one has to confirm each commit
+(`synchronous_standby_names = 'ANY 1 (s2, s3)'`). Here every message between nodes and standbys takes 0.25 ms longer, one way, as it
+might between machines in one data center. Statements per second with 1 / 8 / 32 clients, measured with `pgbench` on 2026-12-31. The clients of
+Poneglyph are spread over the nodes, and those of Postgres all use the primary. "Before" is how it was when each read asked the other copies.
+These are quick builds without link-time optimization.
+
+| Workload | Before | Now | Postgres |
+| --- | ---: | ---: | ---: |
+| `SELECT` by key | 470 / 4,200 / 13,300 | 1,100 / 12,900 / 31,700 | 24,000 / 264,000 / 213,000 |
+| `UPDATE` by key | 440 / 3,300 / 9,300 | 490 / 3,200 / 10,000 | 800 / 6,700 / 19,300 |
+| `BEGIN`, two `UPDATE`s, `INSERT`, `COMMIT` | 90 / 670 / 1,900 | 170 / 900 / 2,300 | 660 / 5,300 / 9,900 |
+
+Most of what is left are the ways to other nodes. Two of three `SELECT`s are for a shard that another node leads, and each statement of
+a transaction goes there on its own. A Postgres primary has everything itself.
+
 ## Indexes
 
 Statements per second with 1 / 4 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is
