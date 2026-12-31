@@ -11,7 +11,8 @@
 //!
 //! - **Nothing leaves a leader before its batch is confirmed.** If the batch wrote nothing, the others
 //!   must still confirm that this copy leads. A leader that was replaced and doesn't know it yet would
-//!   otherwise tell other shards that a payment was called off, although its successor made it.
+//!   otherwise tell other shards that a payment was called off, although its successor made it. Only questions may go out
+//!   at once, see [`Shard::take_questions`].
 //! - **One batch at a time.** So what the shard has in memory is at most that much ahead of what is
 //!   confirmed.
 //! - **Only what is confirmed goes into the state of a follower and into any store.** Neither can take
@@ -27,6 +28,20 @@
 //!   has confirmed gets lost. `repair.rs` makes the files usable again. If a vote may be forgotten, the copy has to
 //!   start as a new one ([`Change::Rejoin`]).
 //!
+//! # Reads
+//!
+//! A leader needn't ask the others about reads for a while after they have confirmed a batch. From the moment when they heard
+//! of it, they elect nobody else for [`PATIENCE`] ticks, and the leader counts [`LEASE`] from before it asked them. Until
+//! then nobody can have confirmed anything that it doesn't know, so [`Replica::answer_reads`] answers from its state.
+//! For this,
+//!
+//! - no machine may count ten ticks in less than about [`LEASE`] on the clock of another one. That is the only thing here that
+//!   depends on clocks, and if it is wrong, a read may be too old. So this is only for reads: whatever clients or other
+//!   shards hear about a transaction still waits for a majority.
+//! - a copy that has just started elects nobody for as long, because it may have confirmed something right before.
+//! - a leader that has asked another copy to take over does this no more, because then the others elect that one at once,
+//!   even if the request arrives late.
+//!
 //! Taking over is the same as opening a shard after a crash: see [`Shard::recover`]. The term is the epoch
 //! of the frames.
 //!
@@ -38,9 +53,11 @@ mod frames;
 mod repair;
 mod vote;
 
+use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::sync::Arc;
+use std::time::Duration;
 
 use raft::prelude::{ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, Message, MessageType};
 use raft::{Config, RawNode, StateRole};
@@ -58,11 +75,16 @@ use crate::shard::{Input, Output, Shard};
 use crate::state::State;
 use crate::storage::{Directory, Storage, StorageError};
 
+/// The time between two calls of [`Replica::tick`]. It may be longer, but never shorter.
+pub(crate) const TICK: Duration = Duration::from_millis(100);
 /// Ticks between two signs of life of a leader.
 pub(crate) const HEARTBEAT: usize = 2;
 /// How many ticks without one a follower waits before it wants to lead. The exact number is random and
 /// up to twice this, so that rarely two of them try at once.
 const PATIENCE: usize = 10;
+/// How long a leader is sure that it leads after it has asked the others, if they have confirmed it. Those that have just heard of
+/// it have no patience left after nine ticks at the earliest. The rest is for clocks that don't go at the same speed.
+const LEASE: Duration = TICK.saturating_mul(PATIENCE as u32 / 2);
 /// How many messages with frames may be on their way to a copy. All of them are in memory, and each can
 /// have 4 MiB. A copy that was away can miss a lot, and so can the others on its node.
 const MAX_ON_THE_WAY: usize = 4;
@@ -157,11 +179,19 @@ pub(crate) struct Replica<S: Storage, T> {
     batches: u64,
     /// Those that Raft counts.
     copies: Copies,
+    /// What the shard may already say before its batch is confirmed.
+    questions: Vec<Output<T>>,
     /// Messages about lost frames that have to be sent.
     lost: Vec<Message>,
     ticks: usize,
     /// Whether there was a tick since the last [`Self::run`].
     has_ticked: bool,
+    /// The time by the clock of this machine, from [`Self::time_is`].
+    now: Duration,
+    /// Until when nobody else can lead, by the same clock.
+    leads_until: Duration,
+    /// The last term in which this copy has asked another one to take over.
+    handed_over: Option<Epoch>,
 }
 
 enum Role<T> {
@@ -184,6 +214,8 @@ struct Batch {
     number: u64,
     /// Its last frame, if it wrote any.
     last: Option<u64>,
+    /// When the others were asked to confirm it, or a bit earlier.
+    asked_at: Duration,
 }
 
 /// Collects the frames that the shard of a leader writes.
@@ -311,10 +343,20 @@ impl<S: Storage, T> Replica<S, T> {
             confirmed,
             batches: 0,
             copies,
+            questions: Vec::new(),
             lost: Vec::new(),
             ticks: 0,
             has_ticked: false,
+            now: Duration::ZERO,
+            leads_until: Duration::ZERO,
+            handed_over: None,
         })
+    }
+
+    /// Tells the copy the time by a clock that never goes back, and doesn't stand still while the machine sleeps. Must be
+    /// called before anything else that takes time.
+    pub fn time_is(&mut self, now: Duration) {
+        self.now = self.now.max(now);
     }
 
     /// Time goes on.
@@ -429,6 +471,10 @@ impl<S: Storage, T> Replica<S, T> {
         if elects.contains(&message.get_msg_type())
             && (is_new || lost.is_some_and(|lost| end < lost))
         {
+            return Ok(());
+        }
+        // Before it was started again, it may have confirmed that somebody leads who still counts on that.
+        if asks_for_votes(&message) && self.ticks < PATIENCE {
             return Ok(());
         }
         if message.get_msg_type() == MessageType::MsgTimeoutNow && self.is_behind() {
@@ -580,6 +626,21 @@ impl<S: Storage, T> Replica<S, T> {
         shard.handle(inputs, now)?;
         self.propose();
         Ok(())
+    }
+
+    /// Whether no other copy can lead at the time from [`Self::time_is`].
+    pub fn is_sure_to_lead(&self) -> bool {
+        self.leads() && self.now < self.leads_until
+    }
+
+    /// Answers the reads in `inputs` that have to wait for nothing, and takes them out, if it is certain that this copy leads.
+    /// [`Self::time_is`] must have been called after they arrived.
+    pub fn answer_reads(&mut self, inputs: &mut VecDeque<Input<T>>, now: Time) {
+        if self.is_sure_to_lead()
+            && let Some(shard) = self.shard()
+        {
+            shard.answer_reads(inputs, now);
+        }
     }
 
     /// Like [`Shard::remind`], under the same conditions as [`Self::handle`].
@@ -735,6 +796,9 @@ impl<S: Storage, T> Replica<S, T> {
         if missing > MAX_MISSING {
             return Progress::Behind(missing);
         }
+        // The others elect it at once then, however late it hears of this.
+        self.handed_over = Some(self.term());
+        self.leads_until = Duration::ZERO;
         self.raft.transfer_leader(node.into());
         // Nobody here sees whether it does.
         Progress::Waits(format!("node {node} hasn't taken over yet"))
@@ -746,6 +810,7 @@ impl<S: Storage, T> Replica<S, T> {
             unreachable!("only a leader does something");
         };
         self.batches += 1;
+        self.questions.extend(shard.take_questions());
         let frames = mem::take(&mut shard.storage_mut().0);
         let is_empty = frames.is_empty();
         for frame in frames {
@@ -755,6 +820,7 @@ impl<S: Storage, T> Replica<S, T> {
         *batch = Some(Batch {
             number: self.batches,
             last: (!is_empty).then(|| self.raft.raft.raft_log.last_index()),
+            asked_at: self.now,
         });
         if is_empty {
             // If the answers get lost, Raft asks again with the next sign of life.
@@ -766,6 +832,9 @@ impl<S: Storage, T> Replica<S, T> {
     /// copies.
     pub fn run(&mut self, mut send: impl FnMut(Message)) -> Result<Vec<Event<T>>, StorageError> {
         let mut events = Vec::new();
+        if !self.questions.is_empty() {
+            events.push(Event::Says(mem::take(&mut self.questions)));
+        }
         // Each read sends some too, but these don't have to be early as well.
         let has_ticked = mem::take(&mut self.has_ticked);
         let mut send = |message: Message| {
@@ -849,6 +918,7 @@ impl<S: Storage, T> Replica<S, T> {
         }
         // This drops the old state first, because two can't use one directory.
         self.role = Role::Between;
+        self.leads_until = Duration::ZERO;
         events.push(Event::Follows);
         let identity = &self.settings.identity;
         let directory = (self.open_directory)()?;
@@ -958,10 +1028,14 @@ impl<S: Storage, T> Replica<S, T> {
 
     /// The batch is confirmed, so everybody may hear of it.
     fn finish_batch(&mut self, events: &mut Vec<Event<T>>) -> Result<(), StorageError> {
-        let Role::Leads { shard, batch, .. } = &mut self.role else {
+        let Role::Leads { term, shard, batch } = &mut self.role else {
             unreachable!("only a leader has one");
         };
-        *batch = None;
+        if let Some(batch) = batch.take()
+            && self.handed_over != Some(*term)
+        {
+            self.leads_until = batch.asked_at + LEASE;
+        }
         events.push(Event::Says(shard.confirm()));
         shard.maintain()
     }

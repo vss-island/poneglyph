@@ -11,11 +11,8 @@ use raft::prelude::Message;
 use super::*;
 use crate::cluster::wire::Changed;
 use crate::ledger::CopyFailure;
-use crate::replica::{Event, HEARTBEAT, Replica, is_urgent, to_repeat};
+use crate::replica::{Event, HEARTBEAT, Replica, TICK, is_urgent, to_repeat};
 
-/// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
-/// these, and a bit more for the election.
-pub(super) const TICK: Duration = Duration::from_millis(100);
 /// How often a leader says that it is there.
 pub(super) const SIGN_OF_LIFE: Duration = TICK.saturating_mul(HEARTBEAT as u32);
 
@@ -270,6 +267,32 @@ fn remedy(e: &StorageError, has_others: bool) -> Option<Remedy> {
     (is_damaged && has_others).then_some(Remedy::Check)
 }
 
+/// A clock for [`Replica::time_is`]. That of the system may stand still while the machine sleeps, or while it is moved to
+/// another one. The time of day goes on then, or is put right afterwards. So this one goes on with whichever goes further.
+struct Watch {
+    now: Duration,
+    last: (Instant, SystemTime),
+}
+
+impl Watch {
+    fn new() -> Self {
+        Self {
+            now: Duration::ZERO,
+            last: (Instant::now(), SystemTime::now()),
+        }
+    }
+
+    fn now(&mut self) -> Duration {
+        let (instant, of_day) = (Instant::now(), SystemTime::now());
+        let passed = instant.duration_since(self.last.0);
+        // If somebody has put it back, it says nothing.
+        let of_day_passed = of_day.duration_since(self.last.1).unwrap_or_default();
+        self.last = (instant, of_day);
+        self.now += passed.max(of_day_passed);
+        self.now
+    }
+}
+
 fn handle_mail<S: Storage>(
     replica: &mut Replica<S, ReplyTo>,
     inbox: &Receiver<Mail>,
@@ -278,6 +301,7 @@ fn handle_mail<S: Storage>(
     // Everything that arrives while a batch isn't confirmed yet becomes the next batch.
     let mut waiting = VecDeque::new();
     let mut changes = VecDeque::<(Change, Responder)>::new();
+    let mut watch = Watch::new();
     let mut last_tick = Instant::now();
     let mut last_reminder = Instant::now();
     let mut last_batch = Instant::now();
@@ -288,6 +312,10 @@ fn handle_mail<S: Storage>(
             last_tick = Instant::now();
             replica.tick();
             replica.check_store()?;
+        }
+        replica.time_is(watch.now());
+        if !waiting.is_empty() {
+            replica.answer_reads(&mut waiting, now());
         }
         let has_time = replica.shard().is_some();
         if has_time && let Some((change, responder)) = changes.pop_front() {

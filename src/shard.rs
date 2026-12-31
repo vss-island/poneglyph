@@ -240,6 +240,8 @@ pub(crate) struct Shard<S, T> {
     /// decisions of other shards from earlier ones, see [`Self::handle_unwritten`].
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
+    /// Whether it has reserved numbers for attempts since the last [`Self::take_questions`].
+    has_reserved: bool,
     /// The message that it handles in steps, see `src/shard/job.rs`.
     job: Option<Job<T>>,
     /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
@@ -386,6 +388,7 @@ impl<S: Storage, T> Shard<S, T> {
             before: None,
             unwritten: Vec::new(),
             outputs: Vec::new(),
+            has_reserved: false,
             job: None,
             pending: HashMap::new(),
             resting: Vec::new(),
@@ -678,6 +681,22 @@ impl<S: Storage, T> Shard<S, T> {
         }
         let outputs = std::mem::take(&mut self.outputs);
         (outputs, std::mem::take(&mut self.ready))
+    }
+
+    /// Takes the questions out of what the shard has to say that nobody can misunderstand if the batch is lost: whether others
+    /// can hold their parts of new attempts. A shard that has forgotten such an attempt says that it was called off, and never
+    /// uses its number again, if that was reserved before the batch.
+    pub fn take_questions(&mut self) -> Vec<Output<T>> {
+        if std::mem::take(&mut self.has_reserved) {
+            return Vec::new();
+        }
+        let is_question = |output: &mut Output<T>| {
+            let Output::Send { message, .. } = output else {
+                return false;
+            };
+            matches!(message, PeerMessage::Prepare { .. })
+        };
+        self.outputs.extract_if(.., is_question).collect()
     }
 
     /// Whether a transaction rests until a later [`Self::remind`].
