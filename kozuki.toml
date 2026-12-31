@@ -1,0 +1,15 @@
+# The documentation as a website, made by https://github.com/vss-island/kozuki
+title = "Poneglyph"
+repo = "https://github.com/vss-island/poneglyph"
+source = "docs"
+out = "target/docs"
+base = "/poneglyph/"
+logo = "images/symbol.svg"
+
+[[action]]
+label = "Build your first ledger"
+page = "start/first-ledger.md"
+
+[[action]]
+label = "See what SQL works"
+page = "sql/support.md"

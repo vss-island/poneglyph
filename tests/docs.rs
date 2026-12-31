@@ -170,7 +170,7 @@ async fn the_sql_in_the_docs_does_what_they_say() {
     assert!(count > 50, "only {count} examples were found");
 }
 
-/// mdBook makes no page for a file that isn't in the summary, and doesn't say so.
+/// Kozuki makes no page for a file that isn't in the summary, and doesn't say so.
 #[test]
 fn every_page_is_in_the_summary() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
@@ -219,7 +219,7 @@ fn links_in_the_docs_lead_somewhere() {
     }
 }
 
-/// What mdBook and GitHub make of a heading.
+/// What Kozuki and GitHub make of a heading.
 fn anchor(heading: &str) -> String {
     let heading = heading.trim().to_lowercase();
     let kept = heading.chars().filter_map(|c| match c {

@@ -88,6 +88,6 @@ inputs, in other setups and with things going wrong, such as power cuts, failing
 all of them. Whoever changes what users see also changes the pages in `docs/`. Their SQL examples are tests too:
 `cargo test --test docs` runs them and compares the answers.
 
-`mdbook serve --open` shows the documentation as a website, with [mdBook](https://rust-lang.github.io/mdBook/) 0.5.4
-from `cargo install --locked mdbook@0.5.4`. Every change on `main` publishes it at
+[Kozuki](https://github.com/vss-island/kozuki) makes a website of the documentation: `kozuki build` writes it to `target/docs`,
+and `kozuki check` only looks for broken links. Every change on `main` publishes it at
 <https://vss-island.github.io/poneglyph/>.
