@@ -196,7 +196,8 @@ impl Server {
             Ok(port) => server.port = port,
             Err(e) => {
                 let what = "ended or took too long before it was ready";
-                return Err(format!("{command:?} {what}: {e}"));
+                let status = server.process.try_wait();
+                return Err(format!("{command:?} {what}: {e}, {status:?}"));
             }
         }
         Ok(server)
