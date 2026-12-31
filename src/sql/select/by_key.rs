@@ -151,7 +151,7 @@ pub(super) fn look(
     if table.key.iter().all(is_known) {
         return look_by_key(db, select, table, &wanted, (params, now), own);
     }
-    let newest = with_newest_indexes(&db.catalog(), table)?;
+    let newest = with_newest_indexes(&db.catalog(), table, || false)?;
     // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
     // keeps the others as they were, so that isn't rare.
     if newest.version != table.version {

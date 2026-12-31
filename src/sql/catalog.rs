@@ -63,7 +63,7 @@ pub(crate) struct Table {
     #[serde(skip)]
     pub is_new: bool,
     /// The version that others have given it since the transaction that uses it made or altered a table. The transaction goes
-    /// on with the older definition, and reads the rows by that, unless they have more columns now. Its changes of the rows
+    /// on with the older definition, and reads the rows by that, unless new columns are in the way. Its changes of the rows
     /// still have the older version, so that the shards refuse them.
     #[serde(skip)]
     pub newer: Option<Version>,

@@ -2777,6 +2777,7 @@ async fn a_transaction_with_a_new_table_notices_added_columns() {
             "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id) ORDER BY a",
             "10 11",
         ),
+        ("DELETE FROM t WHERE a = 0 RETURNING a", ""),
         (
             "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id) RETURNING a",
             "",
