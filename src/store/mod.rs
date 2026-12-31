@@ -18,6 +18,7 @@ mod near;
 mod run;
 mod scan;
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::log::LogIdentity;
@@ -241,6 +242,27 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// About how many bytes the entries with these keys have. In a file, only whole blocks count.
+    pub fn size_of(&self, keys: &Keys) -> u64 {
+        /// More entries in memory aren't counted. They are on their way to a file.
+        const MOST: usize = 100_000;
+        let range = (Bound::Included(&*keys.start), Bound::Excluded(&*keys.end));
+        let in_memory = self.tables().map(|table| {
+            let entries = table.range(range).take(MOST);
+            let sizes = entries
+                .map(|(key, slot)| key.bytes().len() + table.value(*slot).map_or(0, <[u8]>::len));
+            sizes.sum::<usize>() as u64
+        });
+        let on_disk = self.runs.iter().map(|r| r.run.bytes_in(keys));
+        in_memory.chain(on_disk).sum()
+    }
+
+    /// The bytes of everything.
+    pub fn size(&self) -> u64 {
+        let in_memory = self.tables().map(|table| table.size() as u64);
+        in_memory.chain(self.runs.iter().map(|r| r.run.len)).sum()
     }
 
     /// Newest first.

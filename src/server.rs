@@ -45,7 +45,7 @@ use pgwire::messages::extendedquery::{
     Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
     TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
 };
-use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
+use pgwire::messages::response::{EmptyQueryResponse, NotificationResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::SecretKey;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage, ProtocolVersion};
@@ -56,6 +56,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::block_in_place;
 
 use crate::actor::STACK_SIZE;
+use crate::sql::channels::Notice;
 use crate::sql::clients::Client;
 use crate::sql::copy::CopyFormat;
 use crate::sql::error::{SqlError, code};
@@ -221,6 +222,9 @@ impl Thread {
         access: &Arc<Access>,
     ) {
         let client = Arc::new(Client::default());
+        if let Ok(address) = socket.peer_addr() {
+            client.is_at(address);
+        }
         let session = Session::new(database.clone()).beside(self.open.clone());
         let session = session.with_client(client.clone());
         let handlers = Handlers(Arc::new(Connection::new(session, client, database, access)));
@@ -398,11 +402,11 @@ impl Connection {
     }
 }
 
-/// A prepared statement, and the length of its text.
+/// A prepared statement, and its text.
 #[derive(Clone)]
 struct Statement {
     prepared: Shared<Arc<Prepared>>,
-    len: usize,
+    text: Arc<str>,
 }
 
 /// Statements with more bytes than this get a thread of their own. Reading this many takes a few
@@ -466,7 +470,7 @@ struct Results {
 
 /// Sends the results of a script to the client. Then it can send the next one, unless it has to send the rows for a
 /// `COPY` first.
-async fn send_results<C>(client: &mut C, results: Results) -> PgWireResult<()>
+async fn send_results<C>(client: &mut C, about: &Client, results: Results) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     C::Error: Debug,
@@ -511,7 +515,23 @@ where
     }
     client.set_state(PgWireConnectionState::ReadyForQuery);
     client.set_transaction_status(status);
+    if status == TransactionStatus::Idle {
+        send_notices(client, about).await?;
+    }
     send_ready_for_query(client, status).await
+}
+
+/// Writes what others have said with `NOTIFY` in a channel that the client listens to.
+async fn send_notices<C>(client: &mut C, about: &Client) -> Result<(), C::Error>
+where
+    C: Sink<PgWireBackendMessage> + Unpin,
+{
+    for (from, Notice { channel, payload }) in about.mailbox.take() {
+        let notice = NotificationResponse::new(from, channel.to_string(), payload.to_string());
+        let notice = PgWireBackendMessage::NotificationResponse(notice);
+        client.feed(notice).await?;
+    }
+    Ok(())
 }
 
 /// Sends the rows of a `COPY … TO STDOUT`, each in a message like Postgres does.
@@ -623,7 +643,7 @@ impl Connection {
             return Ok(());
         };
         if !is_extended {
-            return send_results(client, results).await;
+            return send_results(client, &self.client, results).await;
         }
         client.set_transaction_status(results.status);
         if let Some(e) = results.error {
@@ -749,7 +769,7 @@ impl SimpleQueryHandler for Connection {
         }
         client.set_state(PgWireConnectionState::QueryInProgress);
         let results = self.run_script(client.transaction_status(), query).await?;
-        send_results(client, results).await
+        send_results(client, &self.client, results).await
     }
 
     async fn do_query<C>(&self, _: &mut C, _: &str) -> PgWireResult<Vec<Response>>
@@ -943,6 +963,7 @@ impl Connection {
         Box::pin(async move {
             let sql = &query.query;
             let mut session = self.session(status).await;
+            self.client.runs(sql);
             let (outcomes, error) = run(sql.len(), pin!(session.run_script(sql))).await?;
             if error.is_some() && self.client.is_terminated() {
                 return Err(ended());
@@ -982,6 +1003,7 @@ impl Connection {
         Box::pin(async move {
             let mut session = self.session(status).await;
             let statement = &portal.statement.statement;
+            self.client.runs(&statement.text);
             let outcome = {
                 let execute = pin!(async {
                     let known = &statement.prepared.params;
@@ -1000,7 +1022,7 @@ impl Connection {
                         }
                     }
                 });
-                run(statement.len, execute).await?
+                run(statement.text.len(), execute).await?
             };
             Ok((outcome, transaction_status(&session)))
         })
@@ -1034,7 +1056,7 @@ impl Connection {
             let prepared = run(sql.len(), pin!(prepare)).await?;
             Ok(Some(Statement {
                 prepared: Shared::new(prepared.map_err(user_error)?),
-                len: sql.len(),
+                text: sql.into(),
             }))
         })
     }

@@ -88,7 +88,6 @@ impl Before {
             Scope::RowAt(key, at) => {
                 (self.has_passed(*at) && self.is_settled(key, holds)).then_some(*at)
             }
-            #[cfg(test)]
             Scope::Unsettled => None,
         }
     }
@@ -347,7 +346,6 @@ impl<S: Storage, T> Shard<S, T> {
             return holds;
         }
         let holds: Vec<Attempt> = match scope {
-            #[cfg(test)]
             Scope::Unsettled => Vec::new(),
             Scope::Snapshot(_) | Scope::RowAt(..) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),

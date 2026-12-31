@@ -1202,6 +1202,20 @@ impl Table {
         Ok(())
     }
 
+    /// A row of which only the values of the primary key are known. `key` begins with them.
+    pub fn with_key(&self, key: &[Value]) -> Vec<Value> {
+        let mut values = vec![Value::Null; self.columns.len()];
+        for (index, value) in self.key.iter().zip(key) {
+            values[*index] = value.clone();
+        }
+        values
+    }
+
+    /// The key of a row whose values of the primary key are the first ones of `key`.
+    pub fn key_among(&self, key: &[Value]) -> RowKey {
+        self.row_key(&self.with_key(key))
+    }
+
     /// Where a row with this primary key is stored.
     ///
     /// If one UUID decides, that is its last 16 bits, so that `uuidv7_beside` can choose the shard.

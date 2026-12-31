@@ -19,7 +19,7 @@ use crate::numbers::TableNumber;
 use crate::sql::bind::{
     Binder, Scope, Typed, items_of, name_of, split_name, wrong_number_of_values,
 };
-use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
+use crate::sql::catalog::{Column, Default, Numbered, Relation, Table, Unique, UniqueKind};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::needs::{self, Need};
@@ -183,7 +183,10 @@ pub(super) fn plan_insert(
                         )
                     })?
                 }
-                Some(_) => return Err(unsupported_clause(insert)),
+                Some(ast::ConflictTarget::OnConstraint(name)) => {
+                    let (_, name) = split_name(name)?;
+                    constraint_named(&table, &name)?
+                }
             };
             match &conflict.action {
                 ast::OnConflictAction::DoNothing => OnConflict::Skip(on),
@@ -249,6 +252,23 @@ pub(super) fn plan_insert(
         returning,
         looks_up: false,
     })
+}
+
+/// What `ON CONFLICT ON CONSTRAINT` is about. A unique index is no constraint.
+fn constraint_named(table: &Table, name: &str) -> Result<Conflict, SqlError> {
+    if !table.has_hidden_key() && table.key_name().is_some_and(|key| key.plain() == name) {
+        return Ok(Conflict::Key);
+    }
+    let mut uniques = table.uniques().filter(|(_, u)| u.is_filled);
+    let is_it = |(_, u): &(_, &Unique)| u.kind != UniqueKind::Index && u.name.plain() == name;
+    let (index, _) = uniques.find(is_it).ok_or_else(|| {
+        let message = format!(
+            "constraint \"{name}\" for table \"{}\" does not exist",
+            table.name
+        );
+        SqlError::new(code::NO_SETTING, message)
+    })?;
+    Ok(Conflict::Unique(index.number))
 }
 
 /// The tables that `ON CONFLICT DO UPDATE` can name: the one with the row that is there, and `excluded` with the

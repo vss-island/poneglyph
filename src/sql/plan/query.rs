@@ -10,14 +10,14 @@ use super::from::{plan_from, plan_table, qualified};
 use super::group::plan_groups;
 use super::operation::plan_operation_query;
 use super::{
-    Derived, GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, Tables,
-    blank_query, plan_with, unsupported_clause, uses,
+    Derived, GroupPlan, IfTaken, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey,
+    Tables, blank_query, plan_with, unsupported_clause, uses,
 };
 use crate::sql::bind::{
     Around, Binder, Item, NamedTable, Scope, Typed, aggregate_name, column_type, name_of,
     order_options, split_name,
 };
-use crate::sql::catalog::{Catalog, Relation};
+use crate::sql::catalog::Relation;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
@@ -494,14 +494,15 @@ pub(super) fn plan_limits(
     Ok((limit, offset))
 }
 
-/// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end.
+/// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end. `is_last` says that the client gets the rows, not another
+/// part of the statement.
 pub(super) fn plan_for_update(
     query: &ast::Query,
-    catalog: &Catalog,
+    is_last: bool,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    let tables = Tables::new(catalog);
-    let mut rows = plan_query(query, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
+    let mut rows = plan_query(query, tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
     let refuse = |what: &str| {
         let lock = &query.locks[0].lock_type;
         SqlError::new(
@@ -520,11 +521,22 @@ pub(super) fn plan_for_update(
     if rows.grouping.is_some() {
         return Err(refuse("GROUP BY, HAVING or aggregate functions"));
     }
-    for lock in &query.locks {
-        if let Some(nonblock) = &lock.nonblock {
-            let message = format!("FOR {} {nonblock}", lock.lock_type);
-            return Err(SqlError::unsupported(message));
-        }
+    // As in Postgres, NOWAIT counts more, in whatever order they are.
+    let says = |what| {
+        let mut locks = query.locks.iter();
+        locks.any(|lock| lock.nonblock.as_ref() == Some(&what))
+    };
+    let taken = match () {
+        () if says(ast::NonBlock::Nowait) => IfTaken::Fails,
+        () if says(ast::NonBlock::SkipLocked) => IfTaken::Skipped,
+        () => IfTaken::Shown,
+    };
+    let mut locks = query.locks.iter();
+    let is_shared = locks.all(|lock| matches!(lock.lock_type, ast::LockType::Share));
+    let mut bounds = rows.limit.iter().chain(&rows.offset);
+    if taken == IfTaken::Skipped && bounds.any(|e| !e.subqueries().is_empty()) {
+        let what = "SKIP LOCKED with a subquery in LIMIT or OFFSET";
+        return Err(SqlError::unsupported(what));
     }
     let not_found = |of: &ast::ObjectName| {
         let name = of.to_string();
@@ -532,7 +544,9 @@ pub(super) fn plan_for_update(
         let message = format!("relation \"{name}\" in FOR UPDATE clause not found in FROM clause");
         SqlError::new(code::NO_TABLE, message)
     };
-    rows.show_names();
+    if is_last {
+        rows.show_names();
+    }
     let mut named = query.locks.iter().filter_map(|lock| lock.of.as_ref());
     let table = match rows.tables.as_slice() {
         [] => {
@@ -553,7 +567,7 @@ pub(super) fn plan_for_update(
     let SetExpr::Select(select) = &*query.body else {
         unreachable!("it was planned");
     };
-    let (_, name) = plan_table(&select.from[0].relation, &tables)?;
+    let (_, name) = plan_table(&select.from[0].relation, tables)?;
     for of in named {
         if split_name(of)? != (None, name.clone()) {
             return Err(not_found(of));
@@ -572,6 +586,8 @@ pub(super) fn plan_for_update(
         table,
         rows,
         columns,
+        is_shared,
+        taken,
     })))
 }
 

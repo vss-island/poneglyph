@@ -54,6 +54,9 @@ impl Session {
     pub(super) fn open_with(&self, settings: Option<SetHere>) -> Open {
         Open {
             settings,
+            notes_changes: true,
+            // It could write until now.
+            read_only: false,
             ..Open::new(true, &self.numbers)
         }
     }
@@ -81,6 +84,9 @@ impl Session {
     }
 
     pub(super) fn set(&mut self, set: &SetChange, is_local: bool) -> Result<(), SqlError> {
+        if let SetChange::Each(all) = set {
+            return all.iter().try_for_each(|set| self.set(set, is_local));
+        }
         if matches!(set, SetChange::Back(name) if name == ISOLATION) {
             let message = format!("parameter \"{ISOLATION}\" cannot be reset");
             return Err(SqlError::new(code::UNSUPPORTED, message));
@@ -104,6 +110,7 @@ impl Session {
         let is_about_others = match set {
             SetChange::One(name, _) | SetChange::Back(name) => name == FIRST_ISOLATION,
             SetChange::All => true,
+            SetChange::Each(_) => false,
         };
         if is_about_others && self.transaction.is_some() {
             let level = self.settings().get(ISOLATION).map(str::to_string);
@@ -115,6 +122,7 @@ impl Session {
         let change = |settings: &mut Settings| match set {
             SetChange::One(name, value) => settings.set(name, value.as_deref()),
             SetChange::Back(name) => settings.set(name, first.get_set(name)),
+            SetChange::Each(_) => Ok(()),
             SetChange::All => {
                 // Nor do the level and the roles go back.
                 let before = std::mem::replace(settings, first.clone());

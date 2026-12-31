@@ -11,7 +11,7 @@ into the box to search this page.
 | `ALTER TABLE` | Mostly | Add, drop, rename and widen columns, and constraints. See [Change tables in use](../guides/change-tables.md) |
 | `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, `CASCADE` | Yes | |
 | `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CONCURRENTLY` | Mostly | Also with expressions and `WHERE`, but without `INCLUDE` and `DESC`. See [Indexes](indexes.md) |
-| `CREATE TABLE … AS`, `WITH NO DATA` | Yes | At most 24 MiB of rows, and without changes in `WITH` |
+| `CREATE TABLE … AS`, `WITH NO DATA`, `SELECT … INTO` | Yes | At most 24 MiB of rows, and without changes in `WITH` |
 | `CREATE TEMPORARY TABLE`, `ON COMMIT`, `DISCARD TEMP` | Yes | Also temporary views, sequences and types. See [Temporary tables](temporary-tables.md) |
 | `CREATE TABLE (LIKE …)` | Yes | With all of `INCLUDING` and `EXCLUDING`. `COMMENTS` leaves out those on indexes. Not `LIKE` a view |
 | `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
@@ -26,7 +26,7 @@ into the box to search this page.
 | Generated columns | Mostly | Stored ones. See [Columns worked out from others](constraints.md#columns-worked-out-from-others) |
 | `CREATE SCHEMA`, `ALTER SCHEMA`, `DROP SCHEMA`, `SET SCHEMA`, `search_path` | Yes | See [Schemas](schemas.md) |
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
-| `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, expressions and `WHERE`, not with `ON CONSTRAINT` |
+| `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, expressions and `WHERE`, or `ON CONSTRAINT` |
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |
 | `UPDATE … FROM`, `DELETE … USING` | Yes | |
 | `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |
@@ -44,9 +44,9 @@ into the box to search this page.
 | `GROUP BY`, `HAVING`, `FILTER` | Yes | With the primary key in `GROUP BY`, the other columns of the table can be used, too |
 | `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUPING` | Yes | Without `GROUP BY DISTINCT`. See [Subtotals](queries.md#subtotals) |
 | Window functions, `WINDOW` | Mostly | No `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
-| `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
+| `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH FIRST 5 ROWS ONLY` | Yes | Not `WITH TIES` |
 | `(a, b) > (1, 2)`, `(a, b) IN (…)` | Yes | See [Queries](queries.md#page-through-results). A row can't be a value by itself, as in `SELECT (a, b)` |
-| `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. No `SKIP LOCKED` |
+| `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. Also with [`SKIP LOCKED`](queries.md#job-queues) and `NOWAIT` |
 | `VALUES` as a query | Yes | |
 | `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | A default can be an expression, such as `now() + interval '30 days'` |
 | `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
@@ -75,7 +75,7 @@ into the box to search this page.
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | Mostly | No `BINARY` or `WHERE CURRENT OF`. See [Cursors](queries.md#cursors) |
-| `LISTEN`, `NOTIFY` | No | |
+| `LISTEN`, `NOTIFY`, `pg_notify` | Yes | Not in a cluster. See [Tell others](settings.md#tell-others) |
 | `statement_timeout`, Ctrl-C in `psql`, `pg_cancel_backend` | Yes | See [Settings and time limits](settings.md) |
 | `EXPLAIN` | Mostly | Without costs, and only as text. See [EXPLAIN](explain.md) |
 | `ANALYZE`, `VACUUM` | Yes | Accepted, but there is nothing to do |

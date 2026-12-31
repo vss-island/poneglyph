@@ -1,0 +1,164 @@
+# FOR UPDATE with SKIP LOCKED or NOWAIT, and in a part of a statement.
+
+statement ok
+CREATE TABLE q (id int PRIMARY KEY, n int, s text)
+
+statement ok
+INSERT INTO q SELECT i, i % 3, 'new' FROM generate_series(1, 9) AS i
+
+query I
+SELECT id FROM q ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 2
+----
+1
+2
+
+query I
+SELECT id FROM q ORDER BY id LIMIT 2 OFFSET 3 FOR NO KEY UPDATE SKIP LOCKED
+----
+4
+5
+
+query I
+SELECT id FROM q WHERE n = 1 ORDER BY id DESC FOR KEY SHARE NOWAIT
+----
+7
+4
+1
+
+query I
+SELECT id FROM q ORDER BY id LIMIT 0 FOR UPDATE SKIP LOCKED
+----
+
+query I
+SELECT id FROM q AS x ORDER BY id LIMIT NULL OFFSET 7 FOR UPDATE OF x SKIP LOCKED
+----
+8
+9
+
+query IIT
+UPDATE q SET s = 'done' WHERE id = (SELECT id FROM q WHERE s = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *
+----
+1 1 done
+
+query I
+UPDATE q SET s = 'done' WHERE id IN (SELECT id FROM q WHERE s = 'new' ORDER BY id LIMIT 1 OFFSET 1 FOR UPDATE SKIP LOCKED) RETURNING id
+----
+3
+
+query IIT
+WITH next AS (SELECT id AS i FROM q WHERE s = 'new' ORDER BY id LIMIT 2 FOR UPDATE) UPDATE q SET s = 'cte' FROM next WHERE q.id = next.i RETURNING q.*
+----
+2 2 cte
+4 1 cte
+
+query IIT
+WITH next AS MATERIALIZED (SELECT id FROM q WHERE s = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED), gone AS (DELETE FROM q WHERE id IN (SELECT id FROM next) RETURNING *) SELECT * FROM gone
+----
+5 2 new
+
+query I
+DELETE FROM q USING (SELECT id FROM q WHERE s = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) AS x WHERE q.id = x.id RETURNING q.id
+----
+6
+
+query II
+SELECT count(*), sum(id) FROM (SELECT id FROM q FOR UPDATE) AS x
+----
+7 34
+
+statement ok
+CREATE TABLE q2 (id int PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO q2 (id, s) SELECT id, s FROM q WHERE s = 'done' ORDER BY id FOR SHARE
+
+query IT
+SELECT * FROM q2 ORDER BY id
+----
+1 done
+3 done
+
+query IT
+WITH x AS (DELETE FROM q2 WHERE id = 1 RETURNING id) SELECT q.id, q.s FROM q WHERE id < 3 ORDER BY id FOR UPDATE
+----
+1 done
+2 cte
+
+query I
+WITH x AS (SELECT 5 AS a), y AS (SELECT id FROM q WHERE id = (SELECT a FROM x) FOR UPDATE) SELECT * FROM y
+----
+
+query I
+WITH x AS (SELECT id FROM q WHERE id = 1 FOR UPDATE) SELECT 1
+----
+1
+
+query II
+WITH x AS (SELECT id FROM q WHERE id < 6 ORDER BY id FOR UPDATE SKIP LOCKED) SELECT a.id, b.id FROM x a JOIN x b ON a.id = b.id ORDER BY 1
+----
+1 1
+2 2
+3 3
+4 4
+
+statement error (42703)
+SELECT nothing FROM q WHERE id = (SELECT id FROM q WHERE id = 1 FOR UPDATE)
+
+query I
+SELECT id FROM q WHERE EXISTS (SELECT 1 FROM q2 WHERE q2.id = 3 FOR UPDATE) ORDER BY id FOR UPDATE
+----
+1
+2
+3
+4
+7
+8
+9
+
+statement ok
+BEGIN READ ONLY
+
+statement error (25006)
+SELECT id FROM q WHERE id = (SELECT id FROM q WHERE id = 1 FOR UPDATE)
+
+statement ok
+ROLLBACK
+
+statement error (2201W)
+SELECT id FROM q ORDER BY id LIMIT -1 FOR UPDATE SKIP LOCKED
+
+statement ok
+PREPARE p (int) AS UPDATE q SET n = n + 1 WHERE id = (SELECT id FROM q WHERE id >= $1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, n
+
+query II
+EXECUTE p (3)
+----
+3 1
+
+query II
+EXECUTE p (5)
+----
+7 2
+
+# The table can have any name.
+statement ok
+CREATE TABLE a (id int PRIMARY KEY, n int)
+
+statement ok
+INSERT INTO a VALUES (1, 1), (2, 2)
+
+query II
+UPDATE a SET n = 0 WHERE id = (SELECT id FROM a ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, n
+----
+1 0
+
+query I
+SELECT (SELECT id FROM q WHERE id IN (SELECT id FROM q WHERE id < 3 FOR UPDATE) ORDER BY id DESC LIMIT 1 FOR UPDATE)
+----
+2
+
+# What is within the FOR UPDATE keeps its type.
+query T
+WITH x AS (SELECT 'q'::regclass AS t FROM q WHERE id = 1 FOR UPDATE) SELECT pg_typeof(t) FROM x
+----
+regclass

@@ -34,10 +34,40 @@ because nobody could say otherwise whether it was made. In a transaction, you ca
 `SET default_transaction_isolation = 'repeatable read'` lets each transaction
 [read everything as of one time](../guides/transactions.md#read-everything-as-of-one-time). `SHOW transaction_isolation` tells which level the present one has.
 
+## See what others do
+
+```sql
+SELECT pid, usename, state, query FROM pg_stat_activity;
+```
+
+`state` is `active`, `idle` or `idle in transaction`, and `query` is the last statement, or its first 1,024 bytes. Whoever isn't a superuser sees that
+only for their own roles. In a cluster, each node shows the connections to itself.
+
+## Tell others
+
+A connection can wait for what others say, instead of asking again and again:
+
+```sql
+LISTEN jobs;                   -- in one connection
+NOTIFY jobs, 'new: 17';        -- in another one, or SELECT pg_notify('jobs', 'new: 17')
+UNLISTEN jobs;
+```
+
+- What a transaction says goes out when it has committed. If it says the same twice, that counts once.
+- It isn't kept. Whoever isn't connected, or begins to listen later, doesn't get it. So after connecting, look at the table too.
+- A client gets nothing while it is in a transaction, but afterwards. `psql` shows it after the next statement.
+- A text can have 7,999 bytes. If 64 MiB wait for a client that doesn't read, its connection ends.
+- In a cluster, it fails with 0A000.
+
+## Only read
+
+`SET default_transaction_read_only = on`, or `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, lets all later transactions of the connection only
+read. A `BEGIN READ WRITE` is an exception.
+
 ## End a statement or a connection
 
 - **Your own statement:** press Ctrl-C in `psql`, or use what your driver has for it, such as `cancel()`.
-- **That of another connection:** `SELECT pg_cancel_backend(n)`, where `n` is what `pg_backend_pid()` returns there.
+- **That of another connection:** `SELECT pg_cancel_backend(n)`, where `n` is what `pg_backend_pid()` returns there, or the `pid` in `pg_stat_activity`.
 - **Another connection:** `SELECT pg_terminate_backend(n)`. Its transaction is rolled back.
 
 If a client doesn't read the result that it is getting, its connection only ends when it goes on or goes away. It holds up nobody.

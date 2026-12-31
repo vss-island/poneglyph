@@ -6,8 +6,8 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 use sqlparser::ast::{
-    self, BinaryOperator, Expr as Ast, Statement as Sql, UnaryOperator, VisitMut,
-    visit_expressions_mut,
+    self, BinaryOperator, Expr as Ast, SetExpr, Statement as Sql, UnaryOperator, VisitMut,
+    VisitorMut, visit_expressions_mut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -89,7 +89,43 @@ pub(crate) fn backup(sql: &str) -> Option<Result<Plan, SqlError>> {
 
 /// Parses SQL text into statements.
 pub(crate) fn parse(sql: &str) -> Result<Vec<Sql>, SqlError> {
-    parse_with(sql, |parser| parser.parse_statements())
+    let mut statements = parse_with(sql, |parser| parser.parse_statements())?;
+    statements.iter_mut().for_each(select_into);
+    Ok(statements)
+}
+
+/// Makes a `CREATE TABLE … AS` of a `SELECT … INTO`.
+fn select_into(statement: &mut Sql) {
+    let Sql::Query(query) = statement else {
+        return;
+    };
+    let mut body = &mut *query.body;
+    while let SetExpr::SetOperation { left, .. } = body {
+        body = left;
+    }
+    let SetExpr::Select(select) = body else {
+        return;
+    };
+    let name = match select.into.as_ref().map(|into| &into.targets[..]) {
+        Some([Ast::Identifier(name)]) => vec![name.clone()],
+        Some([Ast::CompoundIdentifier(names)]) => names.clone(),
+        _ => return,
+    };
+    let into = select.into.take().expect("it was just there");
+    let kind = match () {
+        () if into.temporary => "TEMPORARY",
+        () if into.unlogged => "UNLOGGED",
+        () => "",
+    };
+    // This has no `INTO`, so it doesn't come back here.
+    let blank = parse(&format!("CREATE {kind} TABLE t AS SELECT 1"));
+    let blank = blank.expect("this is a statement").pop();
+    let Some(Sql::CreateTable(mut create)) = blank else {
+        unreachable!("it makes a table");
+    };
+    create.name = name.into();
+    create.query = Some(query.clone());
+    *statement = Sql::CreateTable(create);
 }
 
 /// Parses an expression that is stored by itself.
@@ -125,9 +161,12 @@ fn parse_with<T: VisitMut>(
     check_depth(tokens.iter().map(|t| &t.token))?;
     let tokens = with_operators(with_signs(with_cursors(tokens)));
     let tokens = with_targets(with_conflicts(tokens));
-    let tokens = with_likes(with_patterns(with_whole_tables(tokens)));
+    let tokens = with_likes(with_patterns(with_whole_tables(with_locks(tokens))));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
+    let is_fetch =
+        |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::FETCH);
+    let has_fetch = tokens.iter().any(is_fetch);
     let has_pattern = tokens.iter().any(|t| is_pattern_operator(&t.token));
     let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
     let tokens = with_items(with_users(with_copies(with_vacuums(with_modes(
@@ -150,6 +189,9 @@ fn parse_with<T: VisitMut>(
             ControlFlow::<()>::Continue(())
         });
     }
+    if has_fetch {
+        let _ = found.visit(&mut Fetches);
+    }
     if has_pattern {
         let _ = visit_expressions_mut(&mut found, |e| {
             put_pattern_into_comparison(e);
@@ -163,6 +205,42 @@ fn parse_with<T: VisitMut>(
         });
     }
     Ok(found)
+}
+
+/// Makes a `LIMIT 5` of each `FETCH FIRST 5 ROWS ONLY`.
+struct Fetches;
+
+impl VisitorMut for Fetches {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+        let Some(fetch) = &query.fetch else {
+            return ControlFlow::Continue(());
+        };
+        let (offset, is_alone) = match query.limit_clause.take() {
+            None => (None, true),
+            Some(ast::LimitClause::LimitOffset {
+                limit: None,
+                offset,
+                limit_by,
+            }) if limit_by.is_empty() => (offset, true),
+            other => {
+                query.limit_clause = other;
+                (None, false)
+            }
+        };
+        if !is_alone || fetch.with_ties || fetch.percent {
+            return ControlFlow::Continue(());
+        }
+        let one = || Ast::Value(ast::Value::Number("1".into(), false).into());
+        query.limit_clause = Some(ast::LimitClause::LimitOffset {
+            limit: Some(fetch.quantity.clone().unwrap_or_else(one)),
+            offset,
+            limit_by: Vec::new(),
+        });
+        query.fetch = None;
+        ControlFlow::Continue(())
+    }
 }
 
 /// How many `COPY` can be in one text. Each means to read the rest of it again.
@@ -890,6 +968,38 @@ pub(super) fn keyword(token: &Token) -> Keyword {
         Token::Word(w) if w.quote_style.is_none() => w.keyword,
         _ => Keyword::NoKeyword,
     }
+}
+
+/// Writes `FOR NO KEY UPDATE` as `FOR UPDATE` and `FOR KEY SHARE` as `FOR SHARE`, which the parser knows. These let nobody change more
+/// than what they stand for.
+fn with_locks(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is_word = |t: &TokenWithSpan| !matches!(t.token, Token::Whitespace(_));
+    let words: Vec<_> = (0..tokens.len()).filter(|i| is_word(&tokens[*i])).collect();
+    let at = |place: usize| {
+        words
+            .get(place)
+            .map_or(Keyword::NoKeyword, |i| keyword(&tokens[*i].token))
+    };
+    let mut extra: HashSet<usize> = HashSet::new();
+    for place in 0..words.len() {
+        if at(place) != Keyword::FOR {
+            continue;
+        }
+        let count = match (at(place + 1), at(place + 2), at(place + 3)) {
+            (Keyword::NO, Keyword::KEY, Keyword::UPDATE) => 2,
+            (Keyword::KEY, Keyword::SHARE, _) => 1,
+            _ => continue,
+        };
+        extra.extend(&words[place + 1..=place + count]);
+    }
+    if !extra.is_empty() {
+        let mut place = 0;
+        tokens.retain(|_| {
+            place += 1;
+            !extra.contains(&(place - 1))
+        });
+    }
+    tokens
 }
 
 /// Writes `ROLLUP ((a + b) * 2, (SELECT 1))` as `ROLLUP (((a + b) * 2), ((SELECT 1)))`, also for `CUBE` and `GROUPING SETS`.

@@ -813,9 +813,16 @@ fn a_read_only_transaction_writes_nothing() {
         client.ok(write);
     }
     let mut client = Client::new();
-    client.ok("BEGIN READ ONLY");
     let writable = "SET TRANSACTION READ WRITE";
-    assert_eq!(client.run(writable), Err(code::ACTIVE_TRANSACTION.into()));
+    let late = Err(code::ACTIVE_TRANSACTION.to_string());
+    client.ok("BEGIN READ ONLY; SELECT id FROM t");
+    assert_eq!(client.run(writable), late);
+    client.ok("ROLLBACK; BEGIN READ ONLY; SAVEPOINT s");
+    assert_eq!(client.run(writable), late);
+    // Nothing has looked at the database yet.
+    client.ok("ROLLBACK; BEGIN READ ONLY");
+    client.ok(writable);
+    client.ok("INSERT INTO t VALUES (4, 0); COMMIT");
 }
 
 #[test]

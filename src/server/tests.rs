@@ -47,9 +47,9 @@ fn parameters_are_read_in_their_format() {
     let sql = "SELECT $1::int, $2::text, $3::bool";
     let prepared = Shared::new(session.prepare(sql, &[]).unwrap());
     let read = |values: &[Option<&[u8]>], format: Format| {
-        let len = sql.len();
+        let text = sql.into();
         let prepared = prepared.clone();
-        let statement = StoredStatement::new(String::new(), Statement { prepared, len }, vec![]);
+        let statement = StoredStatement::new(String::new(), Statement { prepared, text }, vec![]);
         let mut portal = Portal::new_cursor(String::new(), Arc::new(statement));
         let values = values.iter().map(|v| v.map(Bytes::copy_from_slice));
         portal.parameters = values.collect();

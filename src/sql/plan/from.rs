@@ -43,7 +43,7 @@ impl From {
         binder: &mut Binder,
     ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
         let mut lateral = None;
-        let query = query_of_call(relation);
+        let query = query_of_call(relation).or_else(|| query_of_renamed(relation));
         let relation = query.as_ref().unwrap_or(relation);
         let named = match relation {
             TableFactor::Derived { .. } => {
@@ -681,6 +681,29 @@ fn query_of_call(from: &TableFactor) -> Option<TableFactor> {
     }
     Some(TableFactor::Derived {
         lateral: true,
+        subquery: Box::new(query),
+        alias: Some(alias),
+        sample: None,
+    })
+}
+
+/// A table whose columns get other names: `t AS x (a, b)` means `(SELECT * FROM t) AS x (a, b)`. `None` for everything else.
+fn query_of_renamed(from: &TableFactor) -> Option<TableFactor> {
+    let mut plain = from.clone();
+    let TableFactor::Table {
+        alias, args: None, ..
+    } = &mut plain
+    else {
+        return None;
+    };
+    let alias = alias.take_if(|alias| !alias.columns.is_empty())?;
+    let mut query = blank_query("SELECT * FROM t");
+    let SetExpr::Select(select) = &mut *query.body else {
+        unreachable!("it is a SELECT");
+    };
+    select.from[0].relation = plain;
+    Some(TableFactor::Derived {
+        lateral: false,
         subquery: Box::new(query),
         alias: Some(alias),
         sample: None,

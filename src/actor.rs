@@ -34,7 +34,9 @@ use crate::ledger::LOOKING_TIME;
 use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
-use crate::question::{Answer, Ask, EndsBefore, HoldsHaveEnded, Question, ReadFailure, Tables};
+use crate::question::{
+    Answer, Ask, EndsBefore, HoldsHaveEnded, Question, ReadFailure, Size, Tables,
+};
 use crate::record::Entry;
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
@@ -586,6 +588,9 @@ impl Places {
             Request::Read(Question::EndsBefore(at)) => {
                 respond_to(EndsBefore(at), |()| Answer::EndsBefore, responder)
             }
+            Request::Read(Question::Size(tables)) => {
+                respond_to(Size(tables), Answer::Size, responder)
+            }
             Request::Read(Question::Scan(scan)) => respond_to(scan, Answer::Scan, responder),
             Request::Clock => {
                 Input::Clock(Box::new(move |at| responder.respond(Response::Clock(at))))
@@ -633,7 +638,10 @@ impl Places {
                 }
             }
             // The others also ask about what the shard is just doing.
-            Question::Scan(_) | Question::HoldsHaveEnded | Question::EndsBefore(_) => None,
+            Question::Scan(_)
+            | Question::Size(_)
+            | Question::HoldsHaveEnded
+            | Question::EndsBefore(_) => None,
         }
     }
 

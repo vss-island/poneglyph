@@ -86,8 +86,14 @@ pub(crate) enum CatalogFunction {
     Sleep,
     /// `pg_advisory_lock` and the like, with one number or two.
     Lock(LockFunction),
+    /// `pg_notify`
+    Notify,
+    /// All channels that the client listens to, for `pg_listening_channels`.
+    Channels,
     /// `pg_advisory_unlock_all`
     UnlockAll,
+    /// `pg_table_size` and the like.
+    Size(SizeOf),
     /// `pg_backend_pid`
     ClientNumber,
     /// `pg_cancel_backend`
@@ -105,6 +111,17 @@ pub(crate) enum CatalogFunction {
     ExportSnapshot,
     /// What a sequence has in the column with this number, as the only item of an array.
     SequenceColumn,
+}
+
+/// What `pg_table_size` and the like count.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum SizeOf {
+    /// A table without its indexes, or an index.
+    Relation,
+    Indexes,
+    /// A table with its indexes.
+    Everything,
+    Database,
 }
 
 /// What a user can have the right to use.
@@ -186,6 +203,9 @@ impl CatalogFunction {
                 | Self::ClientNumber
                 | Self::SequenceColumn
                 | Self::ExportSnapshot
+                | Self::Size(_)
+                | Self::Notify
+                | Self::Channels
         ) || self.is_about_locks()
             || self.is_about_settings()
             || self.is_about_clients()
@@ -215,14 +235,16 @@ impl CatalogFunction {
 
     /// Whether it changes something, so that each call counts.
     pub fn has_effect(self) -> bool {
-        matches!(self, Self::NextNumber | Self::SetNumber | Self::SetSetting)
-            || self.is_about_locks()
+        matches!(
+            self,
+            Self::NextNumber | Self::SetNumber | Self::SetSetting | Self::Notify
+        ) || self.is_about_locks()
             || self.is_about_clients()
     }
 
     pub fn call(self, known: &Known, args: &[Value]) -> Result<Value, SqlError> {
         // Only these can do without their last argument.
-        let takes_null = [Self::FormatType, Self::SetSetting].contains(&self);
+        let takes_null = [Self::FormatType, Self::SetSetting, Self::Notify].contains(&self);
         if !takes_null && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }

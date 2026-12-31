@@ -298,6 +298,17 @@ impl State {
         Ok((state, Some(checkpoint.position)))
     }
 
+    /// About how many bytes these tables and indexes have here, or everything.
+    pub fn size_of(&self, tables: Option<&[TableNumber]>) -> u64 {
+        let Some(tables) = tables else {
+            return self.store.size();
+        };
+        let mut tables = tables.to_vec();
+        tables.sort_unstable();
+        let keys = entry::all_keys(tables);
+        keys.iter().map(|keys| self.store.size_of(keys)).sum()
+    }
+
     /// Whether a read has found that the store is damaged.
     pub fn is_damaged(&self) -> bool {
         self.store.is_damaged()

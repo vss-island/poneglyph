@@ -39,6 +39,25 @@ pub(crate) enum OnCommit {
     Drop,
 }
 
+/// Options for how Postgres places the rows in its files. They change nothing here, so only their names and numbers are checked.
+pub(super) fn check_storage_option(name: &str, value: &ast::Expr) -> Result<(), SqlError> {
+    let name = name.to_lowercase();
+    let text = value.to_string();
+    let bad = |message: String| Err(SqlError::new(code::INVALID_PARAMETER, message));
+    match &*name {
+        "fillfactor" => match text.trim_matches('\'').parse::<i64>() {
+            Ok(10..=100) => Ok(()),
+            Ok(_) => bad(format!("value {text} out of bounds for option \"{name}\"")),
+            Err(_) => bad(format!(
+                "invalid value for integer option \"{name}\": {text}"
+            )),
+        },
+        _ if name.starts_with("autovacuum_") || name.starts_with("toast.autovacuum_") => Ok(()),
+        "toast_tuple_target" | "parallel_workers" | "deduplicate_items" => Ok(()),
+        _ => bad(format!("unrecognized parameter \"{name}\"")),
+    }
+}
+
 pub(super) fn plan_create_table(
     create: &ast::CreateTable,
     catalog: &Catalog,
@@ -58,6 +77,15 @@ pub(super) fn plan_create_table(
         understood.global = create.global;
     }
     understood.on_commit.clone_from(&create.on_commit);
+    if let ast::CreateTableOptions::With(options) = &create.table_options {
+        for option in options {
+            let ast::SqlOption::KeyValue { key, value } = option else {
+                return Err(unsupported_clause(create));
+            };
+            check_storage_option(&key.to_string(), value)?;
+        }
+        understood.table_options.clone_from(&create.table_options);
+    }
     if understood != *create {
         return Err(unsupported_clause(create));
     }

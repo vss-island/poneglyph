@@ -25,7 +25,7 @@ use super::plan::{
     Tables, plan_subquery,
 };
 use super::settings::is_fixed;
-use super::system::{CatalogFunction, Known, Privilege, type_named};
+use super::system::{CatalogFunction, Known, Privilege, SizeOf, type_named};
 use super::value::{Named, Type, Value};
 use super::view::name_of_gone;
 
@@ -2945,6 +2945,7 @@ impl<'a> Binder<'a> {
                 (Call::Of(F::Setting), types, TEXT)
             }
             ("set_config", 3) => (Call::Of(F::SetSetting), &[TEXT, TEXT, Type::Bool][..], TEXT),
+            ("pg_notify", 2) => (Call::Of(F::Notify), &[TEXT, TEXT][..], TEXT),
             ("pg_advisory_unlock_all", 0) => (Call::Of(F::UnlockAll), &[][..], TEXT),
             (_, 1 | 2) if let Some(function) = LockFunction::named(name) => {
                 let types = match args.len() {
@@ -2964,11 +2965,31 @@ impl<'a> Binder<'a> {
                 let types = &[Type::Int4, Type::Int8][..args.len()];
                 (Call::Of(F::Terminate), types, Type::Bool)
             }
-            // The shards don't say how large a table is.
-            (
-                "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size",
-                1,
-            ) => (nothing(), &[RELATION][..], Type::Int8),
+            ("pg_table_size" | "pg_relation_size", 1) => (
+                Call::Of(F::Size(SizeOf::Relation)),
+                &[RELATION][..],
+                Type::Int8,
+            ),
+            // The other parts that a table has in Postgres aren't here.
+            ("pg_relation_size", 2) => (
+                Call::Of(F::Size(SizeOf::Relation)),
+                &[RELATION, TEXT][..],
+                Type::Int8,
+            ),
+            ("pg_indexes_size", 1) => (
+                Call::Of(F::Size(SizeOf::Indexes)),
+                &[RELATION][..],
+                Type::Int8,
+            ),
+            ("pg_total_relation_size", 1) => (
+                Call::Of(F::Size(SizeOf::Everything)),
+                &[RELATION][..],
+                Type::Int8,
+            ),
+            ("pg_database_size", 1) => {
+                asked.push(either(0, TEXT));
+                (Call::Of(F::Size(SizeOf::Database)), &asked[..], Type::Int8)
+            }
             // There are no triggers, views and so on.
             ("pg_get_triggerdef" | "pg_get_ruledef", 1 | 2) => {
                 (nothing(), &[OID, Type::Bool][..args.len()], TEXT)
@@ -3082,6 +3103,13 @@ impl<'a> Binder<'a> {
         function: SetFunction,
         mut args: Vec<Typed>,
     ) -> Result<(SetFunction, Vec<Expr>, Vec<Type>), SqlError> {
+        if name == LISTENING && args.is_empty() {
+            let channels = CatalogFunction::Channels;
+            let channels = Expr::Catalog(channels, Vec::new(), Known::default());
+            args.push(Typed::new(channels, Type::TEXTS));
+        } else if name == LISTENING {
+            args.clear();
+        }
         let types: Vec<_> = args.iter().map(|e| e.ty).collect();
         let no_function = || {
             let types: Vec<_> = types.iter().map(|ty| type_name(*ty)).collect();
@@ -3636,12 +3664,15 @@ fn refuse_sets(list: &[Typed], what: &str) -> Result<(), SqlError> {
 /// The columns from this one on stand for the results of [`SetCall`]s.
 pub(crate) const FIRST_SET: usize = FIRST_WINDOW + usize::MAX / 4;
 
+/// Its rows are the items of an array.
+const LISTENING: &str = "pg_listening_channels";
+
 /// The functions that return rows, by their names.
 pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
     Some(match name {
         "generate_series" => SetFunction::Series,
         "generate_subscripts" => SetFunction::Subscripts,
-        "unnest" => SetFunction::Unnest,
+        "unnest" | LISTENING => SetFunction::Unnest,
         "json_array_elements" | "jsonb_array_elements" => SetFunction::Json(JsonRows::Items),
         "json_array_elements_text" | "jsonb_array_elements_text" => {
             SetFunction::Json(JsonRows::ItemTexts)
