@@ -14,6 +14,7 @@ impl Session {
     ) -> Result<Outcome, SqlError> {
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let locks = self.numbers.locks.mark();
         loop {
             let open = self
                 .transaction
@@ -35,6 +36,7 @@ impl Session {
                 // Somebody else has made a table meanwhile.
                 Err(e) if can_try_again(&e, started) => {
                     self.transaction = (!alone).then(|| self.open_with(settings));
+                    self.numbers.locks.go_back(locks);
                 }
                 result => return result.map(|_| outcome),
             }

@@ -254,7 +254,7 @@ FROM entries ORDER BY account, id;
   dates and times.
 - What the functions need is computed for every row, even where a function doesn't look at it. So `lag(amount, 1, 1 / (id - 1))` fails if there
   is a row 1, although only the first row needs the third value.
-- `percent_rank`, `cume_dist`, `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.
+- `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.
 
 ## UNION, INTERSECT and EXCEPT
 

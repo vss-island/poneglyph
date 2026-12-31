@@ -17,6 +17,7 @@ use tokio::task::block_in_place;
 
 use super::about::About;
 use super::actor::Actor;
+use super::advisory::{Key, LockCall, Locks, Mark};
 use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
@@ -438,6 +439,8 @@ pub(crate) struct Numbers {
     settings: Mutex<Shown>,
     /// What the server calls the connection.
     client: OnceLock<i32>,
+    /// Those of `pg_advisory_lock`.
+    pub locks: Locks,
 }
 
 /// The settings of a connection as they are now.
@@ -473,7 +476,7 @@ struct OfSession {
 
 /// See [`Numbers::shown_settings`].
 #[derive(Clone)]
-pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>);
+pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>, Mark);
 
 /// See [`Numbers::last`].
 #[derive(Clone)]
@@ -518,6 +521,7 @@ impl Numbers {
             actor: Mutex::new(Actor::first().into()),
             path: Mutex::default(),
             rights: Mutex::default(),
+            locks: Locks::new(db.clone()),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
@@ -538,10 +542,11 @@ impl Numbers {
     pub fn shown_settings(&self) -> ShownSettings {
         let shown = lock(&self.settings);
         let settings = (shown.settings.clone(), shown.afterwards.clone());
-        ShownSettings(settings, shown.changes.clone())
+        ShownSettings(settings, shown.changes.clone(), self.locks.mark())
     }
 
-    pub fn show_again(&self, ShownSettings((now, afterwards), changes): ShownSettings) {
+    pub fn show_again(&self, ShownSettings((now, afterwards), changes, locks): ShownSettings) {
+        self.locks.go_back(locks);
         self.show_settings(now, afterwards);
         lock(&self.settings).changes = changes;
     }
@@ -824,6 +829,23 @@ impl Numbers {
             (CatalogFunction::ClientNumber, _) => {
                 let number = self.client.get().copied();
                 return Ok(Value::Int(number.unwrap_or(0).into()));
+            }
+            (CatalogFunction::Lock(function), args) => {
+                let key = match args {
+                    [Value::Int(number)] => Key::One(*number),
+                    [Value::Int(first), Value::Int(second)] => Key::Two(*first, *second),
+                    other => unreachable!("{other:?} are no numbers of a lock"),
+                };
+                let limit = lock(&self.settings).settings.timeout("lock_timeout");
+                let has = self.locks.call(function, key, limit)?;
+                return Ok(match function.call {
+                    LockCall::Take => Value::Text(String::new()),
+                    LockCall::Try | LockCall::Release => Value::Bool(has),
+                });
+            }
+            (CatalogFunction::UnlockAll, _) => {
+                self.locks.release_session();
+                return Ok(Value::Text(String::new()));
             }
             (CatalogFunction::Sleep, [Value::Double(seconds)]) => {
                 sleep(seconds.0)?;

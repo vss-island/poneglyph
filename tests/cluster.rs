@@ -1227,6 +1227,35 @@ async fn a_value_is_unique_on_all_nodes() {
     );
 }
 
+/// Each node would have advisory locks of its own, so that two clients could have the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_node_gives_out_advisory_locks() {
+    let servers = Servers::start(2).await;
+    let client = servers.connect(0).await;
+    text(&client, "CREATE TABLE notes (id int PRIMARY KEY)")
+        .await
+        .unwrap();
+    text(&client, "INSERT INTO notes VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT pg_advisory_lock(1)",
+        "SELECT pg_try_advisory_xact_lock(1, 2)",
+        "SELECT pg_advisory_unlock(1)",
+        "SELECT id FROM notes WHERE pg_try_advisory_lock(id)",
+        "DELETE FROM notes WHERE pg_try_advisory_xact_lock(id)",
+    ] {
+        let e = text(&client, sql).await.expect_err(sql);
+        assert_eq!(e.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED), "{sql}");
+    }
+    // Connection pools call this, and there is nothing to give back.
+    text(&client, "SELECT pg_advisory_unlock_all()")
+        .await
+        .unwrap();
+    let count = text(&client, "SELECT count(*) FROM notes").await.unwrap();
+    assert_eq!(count, "3");
+}
+
 /// Each node hands out numbers of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_number_their_rows_differently() {

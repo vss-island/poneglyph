@@ -492,7 +492,6 @@ async fn what_is_not_supported_is_refused() {
         "SELECT count(DISTINCT b) OVER () FROM t",
         "SELECT array_agg(b) OVER () FROM t",
         "SELECT row_number() OVER (ORDER BY unnest(ARRAY[a])) FROM t",
-        "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (VALUES (2, 'y'))",
         "CREATE TABLE u (a int PRIMARY KEY, b time with time zone)",
@@ -523,7 +522,7 @@ async fn what_is_not_supported_is_refused() {
         ("SELECT other.t.* FROM t", "42P01"),
         ("ALTER TABLE t OWNER TO somebody", "42704"),
         ("SELECT +true", "42883"),
-        ("SELECT pg_advisory_lock(1)", "42883"),
+        ("SELECT pg_advisory_lock(1.5)", "42883"),
         ("CREATE TABLE u (a int NULL PRIMARY KEY)", "42601"),
         (
             "CREATE TABLE u (a int PRIMARY KEY DEFAULT 1 DEFAULT 2)",
@@ -1857,7 +1856,7 @@ async fn messages_say_what_is_wrong() {
         ("SELECT lower(1)", "lower(integer)"),
         (
             "SELECT * FROM t(1, 'x')",
-            "function t(1, 'x') does not exist",
+            "function t(integer, unknown) does not exist",
         ),
         ("SELECT * FROM t, t x FOR UPDATE", "a statement of its own"),
         ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),

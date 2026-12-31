@@ -216,6 +216,11 @@ pub(super) fn bind_fixed(
             )
         );
     });
+    if bound.has(|e| matches!(e, Expr::Catalog(function, ..) if function.has_effect())) {
+        return Err(SqlError::unsupported(format!(
+            "{what} with a function that does more than compute a value"
+        )));
+    }
     if bound.looks_up() {
         return Err(SqlError::unsupported(format!(
             "{what} that looks at the system tables"

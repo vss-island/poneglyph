@@ -12,12 +12,13 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
 };
 
+use super::advisory::{LockCall, LockFunction};
 use super::catalog::{Column, Limit, Relation, Table};
 use super::enums::Types;
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function, JsonForm};
 use super::float::{Double, Real};
-use super::functions::{OPERATORS, Pure, SIGNATURES, Signature};
+use super::functions::{Float, OPERATORS, Ordered, Pure, SIGNATURES, Signature, Statistic};
 use super::interval::{Fields, Interval};
 use super::plan::{
     Computed, JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind,
@@ -29,7 +30,10 @@ use super::value::{Named, Type, Value};
 use super::view::name_of_gone;
 
 mod rows;
+mod statistics;
 mod window;
+
+use statistics::no_function_of;
 
 pub(super) use rows::items_of;
 
@@ -150,6 +154,14 @@ pub(crate) enum AggregateName {
     JsonAgg(bool),
     /// `json_object_agg`
     JsonObjectAgg(bool),
+    /// Made of others, see [`statistics`]. This is the name that was used.
+    Statistic(&'static str, Statistic),
+    /// `bit_and` and the like.
+    Bits(ArithOp),
+    /// With `WITHIN GROUP`.
+    Ordered(Ordered),
+    /// Which one it is isn't said, so it is the smallest.
+    AnyValue,
 }
 
 impl AggregateName {
@@ -171,6 +183,12 @@ impl AggregateName {
             Self::JsonAgg(true) => "jsonb_agg",
             Self::JsonObjectAgg(false) => "json_object_agg",
             Self::JsonObjectAgg(true) => "jsonb_object_agg",
+            Self::Statistic(name, _) => name,
+            Self::Bits(ArithOp::BitAnd) => "bit_and",
+            Self::Bits(ArithOp::BitOr) => "bit_or",
+            Self::Bits(_) => "bit_xor",
+            Self::Ordered(ordered) => ordered.name(),
+            Self::AnyValue => "any_value",
         }
     }
 }
@@ -397,7 +415,17 @@ pub(crate) fn aggregate_name(name: &ObjectName) -> Option<AggregateName> {
         "jsonb_agg" => AggregateName::JsonAgg(true),
         "json_object_agg" => AggregateName::JsonObjectAgg(false),
         "jsonb_object_agg" => AggregateName::JsonObjectAgg(true),
-        _ => return None,
+        "bit_and" => AggregateName::Bits(ArithOp::BitAnd),
+        "bit_or" => AggregateName::Bits(ArithOp::BitOr),
+        "bit_xor" => AggregateName::Bits(ArithOp::BitXor),
+        "any_value" => AggregateName::AnyValue,
+        name => {
+            if let Some((name, statistic)) = Statistic::named(name) {
+                AggregateName::Statistic(name, statistic)
+            } else {
+                AggregateName::Ordered(Ordered::named(name)?)
+            }
+        }
     })
 }
 
@@ -772,6 +800,23 @@ impl<'a> Binder<'a> {
                     let ones = Typed::new(Expr::Const(Value::Int(-1)), Type::Int2);
                     self.arith(ArithOp::BitXor, "~", e, ones)
                 }
+                UnaryOperator::PGSquareRoot | UnaryOperator::PGCubeRoot | UnaryOperator::PGAbs => {
+                    let e = self.bind(expr)?;
+                    let no_operator = || {
+                        let message = format!("operator does not exist: {op} {}", type_name(e.ty));
+                        SqlError::new(code::NO_FUNCTION, message)
+                    };
+                    let Some(ty) = e.ty.filter(|ty| ty.is_number()) else {
+                        return Err(no_operator());
+                    };
+                    let (function, ty) = match op {
+                        UnaryOperator::PGAbs => (Function::Abs(ty), ty),
+                        UnaryOperator::PGSquareRoot => (Function::Pure(Pure::Sqrt), Type::Double),
+                        _ => (Function::Pure(Pure::Float(Float::CubeRoot)), Type::Double),
+                    };
+                    let e = self.convert(e, ty, false)?;
+                    Ok(Typed::new(Expr::Call(function, vec![e]), ty))
+                }
                 _ => Err(SqlError::unsupported(format!("the operator {op}"))),
             },
             ast::Expr::BinaryOp { left, op, right } => self.bind_binary(left, op, right),
@@ -969,6 +1014,35 @@ impl<'a> Binder<'a> {
                 args.extend(trim_what.as_deref());
                 args.extend(trim_characters.iter().flatten());
                 self.bind_special(name, &args)
+            }
+            ast::Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                let mut args = vec![&**expr, &**overlay_what, &**overlay_from];
+                args.extend(overlay_for.as_deref());
+                self.bind_special("overlay", &args)
+            }
+            ast::Expr::SimilarTo {
+                negated,
+                expr,
+                pattern,
+                escape_char,
+            } => {
+                let (text, pattern) = self.pair_of_texts("SIMILAR TO", expr, pattern)?;
+                let mut args = vec![*pattern];
+                if let Some(escape) = escape_char {
+                    let escape = self.bind(escape)?;
+                    args.push(self.convert(escape, Type::Text, false)?);
+                }
+                let matches = Expr::Matches {
+                    text,
+                    pattern: Expr::Call(Function::Pure(Pure::Similar), args).into(),
+                    ignore_case: false,
+                };
+                boolean(negate(matches, *negated))
             }
             ast::Expr::AtTimeZone {
                 timestamp,
@@ -1686,6 +1760,12 @@ impl<'a> Binder<'a> {
                 };
                 return Ok(Typed::new(matches, Type::Bool));
             }
+            BinaryOperator::PGStartsWith => {
+                let args = [self.bind(left)?, self.bind(right)?];
+                let call = self.bind_pure("starts_with", &args)?;
+                return call.ok_or_else(|| no_operator(&name, args[0].ty, args[1].ty));
+            }
+            BinaryOperator::Overlaps => return self.bind_overlaps(left, right),
             _ => {}
         }
         if let Some(compare) = compare_op(op) {
@@ -1970,6 +2050,38 @@ impl<'a> Binder<'a> {
         Ok(fold(Typed::new(call, *result)))
     }
 
+    /// `(start, end) OVERLAPS (start, length)`: whether two times have a part in common.
+    fn bind_overlaps(&mut self, left: &ast::Expr, right: &ast::Expr) -> Result<Typed, SqlError> {
+        let mut ends = Vec::new();
+        for side in [left, right] {
+            let ast::Expr::Tuple(both) = side else {
+                let what = format!("OVERLAPS with {side}");
+                return Err(SqlError::unsupported(what));
+            };
+            let [start, end] = &both[..] else {
+                let message = "wrong number of parameters on side of OVERLAPS expression";
+                return Err(SqlError::new(code::SYNTAX, message));
+            };
+            let (start, mut end) = (self.bind(start)?, self.bind(end)?);
+            if end.ty == Some(Type::Interval) {
+                // It is in both ends.
+                if start.expr.has(Expr::is_random) {
+                    let what = "OVERLAPS with a random number and an interval";
+                    return Err(SqlError::unsupported(what));
+                }
+                end = self.arith(ArithOp::Add, "+", start.clone(), end)?;
+            }
+            ends.extend([start, end]);
+        }
+        let types: Vec<_> = ends.iter().map(|end| end.ty).collect();
+        let is_time = |ty: Type| ty.is_moment() || ty == Type::Time;
+        if types.iter().flatten().any(|ty| !is_time(*ty)) || types.iter().all(Option::is_none) {
+            return Err(no_function_of("pg_catalog.overlaps", &types));
+        }
+        let (ends, _) = self.unify(ends, "OVERLAPS")?;
+        Ok(Typed::new(Expr::Call(Function::Overlaps, ends), Type::Bool))
+    }
+
     /// Dates know days as whole numbers, so that there are only a few things to compute.
     fn arith_with_date(
         &mut self,
@@ -2135,6 +2247,45 @@ impl<'a> Binder<'a> {
         Ok(Typed::new(value, Type::Int4))
     }
 
+    /// `make_interval(days => 3)`. What isn't there is 0.
+    fn bind_make_interval(&mut self, args: &[FunctionArg]) -> Result<Typed, SqlError> {
+        const NAMES: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+        let place_of = |name: &Ident| {
+            let name = name_of(name);
+            NAMES.iter().position(|known| *known == name)
+        };
+        let mut parts: [Option<Typed>; 7] = Default::default();
+        let mut types = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let (index, e) = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => (Some(index), e),
+                FunctionArg::Named {
+                    name,
+                    arg: FunctionArgExpr::Expr(e),
+                    ..
+                } => (place_of(name), e),
+                FunctionArg::ExprNamed {
+                    name: ast::Expr::Identifier(name),
+                    arg: FunctionArgExpr::Expr(e),
+                    ..
+                } => (place_of(name), e),
+                _ => return Err(SqlError::unsupported("such a call of make_interval")),
+            };
+            let e = self.bind(e)?;
+            types.push(e.ty);
+            let part = index.and_then(|index| parts.get_mut(index));
+            match part {
+                Some(part) if part.is_none() => *part = Some(e),
+                _ => return Err(no_function_of("make_interval", &types)),
+            }
+        }
+        let zero = |e: Option<Typed>| {
+            e.unwrap_or_else(|| Typed::new(Expr::Const(Value::Int(0)), Type::Int4))
+        };
+        let call = self.bind_pure("make_interval", &parts.map(zero))?;
+        call.ok_or_else(|| no_function_of("make_interval", &types))
+    }
+
     fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
         let name = function_name(&function.name).unwrap_or_default();
         if matches!(name.as_str(), "json_object" | "json_array")
@@ -2142,8 +2293,7 @@ impl<'a> Binder<'a> {
         {
             return Ok(json);
         }
-        let plain = function.within_group.is_empty()
-            && function.null_treatment.is_none()
+        let plain = function.null_treatment.is_none()
             && !function.uses_odbc_syntax
             && matches!(function.parameters, FunctionArguments::None);
         let (args, distinct, order) = match &function.args {
@@ -2169,6 +2319,12 @@ impl<'a> Binder<'a> {
         if !plain {
             return Err(SqlError::unsupported(format!("the call {function}")));
         }
+        if !function.within_group.is_empty() {
+            if distinct || !order.is_empty() {
+                return Err(SqlError::unsupported(format!("the call {function}")));
+            }
+            return self.bind_ordered(function, args);
+        }
         let filter = function.filter.as_deref();
         let call = AggregateCall {
             args,
@@ -2180,6 +2336,11 @@ impl<'a> Binder<'a> {
             return self.bind_window_function(function, over, call);
         }
         if let Some(name) = aggregate_name(&function.name) {
+            if let AggregateName::Ordered(ordered) = name {
+                let name = ordered.name();
+                let message = format!("WITHIN GROUP is required for ordered-set aggregate {name}");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
             return self.bind_aggregate(name, call);
         }
         let only_for_aggregates = match (distinct, filter, order) {
@@ -2196,6 +2357,9 @@ impl<'a> Binder<'a> {
         let name = function_name(&function.name).unwrap_or_default();
         if name == "grouping" {
             return self.bind_grouping(args);
+        }
+        if name == "make_interval" {
+            return self.bind_make_interval(args);
         }
         let sets = match set_function(&name) {
             Some(_) => self.sets.take(),
@@ -2300,6 +2464,28 @@ impl<'a> Binder<'a> {
                 call(bound, Function::ByteLength, &[Type::Bytea], Type::Int4)
             }
             ("octet_length", 1) => call(bound, Function::ByteLength, &[Type::Text], Type::Int4),
+            ("bit_length", 1) => {
+                let ty = match bound[0].ty {
+                    Some(Type::Bytea) => Type::Bytea,
+                    _ => Type::Text,
+                };
+                let bytes = call(bound, Function::ByteLength, &[ty], Type::Int4)?;
+                let eight = Typed::new(Expr::Const(Value::Int(8)), Type::Int4);
+                self.arith(ArithOp::Multiply, "*", bytes, eight)
+            }
+            ("string_to_array", 2 | 3) => {
+                let types = &[Type::Text; 3][..bound.len()];
+                call(bound, Function::TextToArray, types, Type::TEXTS)
+            }
+            ("num_nulls" | "num_nonnulls", 1..) => {
+                let args = bound.into_iter().map(|e| {
+                    let ty = e.ty.unwrap_or(Type::Text);
+                    self.convert(e, ty, false)
+                });
+                let args = args.collect::<Result<_, _>>()?;
+                let function = Function::CountNulls(name == "num_nulls");
+                Ok(Typed::new(Expr::Call(function, args), Type::Int4))
+            }
             ("encode", 2) => {
                 let types = [Type::Bytea, Type::Text];
                 call(bound, Function::Encode, &types, Type::Text)
@@ -2435,8 +2621,6 @@ impl<'a> Binder<'a> {
                 Ok(name_of_role(CatalogFunction::CurrentUser))
             }
             ("session_user", 0) => Ok(name_of_role(CatalogFunction::SessionUser)),
-            // There are no such locks. Connection pools call this before they use a connection again.
-            ("pg_advisory_unlock_all", 0) => text(""),
             (name, _) if set_function(name).is_some() => Err(SqlError::unsupported(format!(
                 "{name}, which returns rows, in an expression"
             ))
@@ -2472,7 +2656,7 @@ impl<'a> Binder<'a> {
                 let call = Expr::Call(Function::NullIf(ty, to), vec![*x, *y]);
                 return Ok(Some(Typed::new(call, to)));
             }
-            ("concat", [_, ..]) | ("concat_ws", [_, _, ..]) => {
+            ("concat", [_, ..]) | ("concat_ws", [_, _, ..]) | ("format", [_, ..]) => {
                 let mut list = Vec::new();
                 if name == "concat" {
                     list.push(Expr::Const(Value::Text(String::new())));
@@ -2489,7 +2673,11 @@ impl<'a> Binder<'a> {
                         false => e,
                     });
                 }
-                let call = Expr::Call(Function::ConcatAll, list);
+                let function = match name {
+                    "format" => Function::FormatText,
+                    _ => Function::ConcatAll,
+                };
+                let call = Expr::Call(function, list);
                 return Ok(Some(Typed::new(call, Type::Text)));
             }
             // Until the day of the transaction.
@@ -2574,6 +2762,29 @@ impl<'a> Binder<'a> {
                 (Function::TrimArray, &[Type::Int4][..], ty)
             }
             ("array_ndims", 1) => (Function::ArrayDimensions, &[][..], Type::Int4),
+            ("array_dims", 1) => (Function::ArrayDims, &[][..], Type::Text),
+            ("array_fill", 2) => {
+                let Some(ty) = args[0].ty else {
+                    let message =
+                        "could not determine polymorphic type because input has type unknown";
+                    return Err(SqlError::new(code::TYPE_MISMATCH, message));
+                };
+                let sizes = array_of(Type::Int4)?;
+                if args[1].ty.is_some_and(|ty| !converts(ty, sizes, false)) {
+                    return Ok(None);
+                }
+                let sizes = self.convert(args[1].clone(), sizes, false)?;
+                let args = vec![args[0].expr.clone(), sizes];
+                let call = Expr::Call(Function::ArrayFill, args);
+                return Ok(Some(Typed::new(call, array_of(ty)?)));
+            }
+            ("width_bucket", 2) => {
+                let Some((args, _)) = self.of_one_element(args, &[false, true])? else {
+                    return Ok(None);
+                };
+                let call = Expr::Call(Function::BucketOf, args);
+                return Ok(Some(Typed::new(call, Type::Int4)));
+            }
             ("array_append" | "array_prepend" | "array_cat", 2) => {
                 let shapes = [name != "array_prepend", name != "array_append"];
                 return self.concat([&args[0], &args[1]], shapes);
@@ -2734,6 +2945,18 @@ impl<'a> Binder<'a> {
                 (Call::Of(F::Setting), types, TEXT)
             }
             ("set_config", 3) => (Call::Of(F::SetSetting), &[TEXT, TEXT, Type::Bool][..], TEXT),
+            ("pg_advisory_unlock_all", 0) => (Call::Of(F::UnlockAll), &[][..], TEXT),
+            (_, 1 | 2) if let Some(function) = LockFunction::named(name) => {
+                let types = match args.len() {
+                    1 => &[Type::Int8][..],
+                    _ => &[Type::Int4, Type::Int4],
+                };
+                let result = match function.call {
+                    LockCall::Take => TEXT,
+                    LockCall::Try | LockCall::Release => Type::Bool,
+                };
+                (Call::Of(F::Lock(function)), types, result)
+            }
             ("pg_sleep", 1) => (Call::Of(F::Sleep), &[Type::Double][..], TEXT),
             ("pg_backend_pid", 0) => (Call::Of(F::ClientNumber), &[][..], Type::Int4),
             ("pg_cancel_backend", 1) => (Call::Of(F::Cancel), &[Type::Int4][..], Type::Bool),
@@ -2948,10 +3171,11 @@ impl<'a> Binder<'a> {
                         })
                 });
                 let (function, ty) = match rows {
-                    PatternRows::Matches => (Pure::RegexMatches, Type::TEXTS),
-                    PatternRows::Parts => (Pure::RegexSplitRows, Type::Text),
+                    PatternRows::Matches => (Function::Pure(Pure::RegexMatches), Type::TEXTS),
+                    PatternRows::Parts => (Function::Pure(Pure::RegexSplitRows), Type::Text),
+                    PatternRows::Texts => (Function::TextToArray, Type::Text),
                 };
-                let call = Expr::Call(Function::Pure(function), args.collect::<Result<_, _>>()?);
+                let call = Expr::Call(function, args.collect::<Result<_, _>>()?);
                 Ok((SetFunction::Unnest, vec![call], vec![ty]))
             }
             SetFunction::Options => {
@@ -3039,44 +3263,27 @@ impl<'a> Binder<'a> {
         };
         let windows = self.windows.take();
         let sets = self.sets.take();
-        let aggregate = self.aggregate_of(name, call);
+        let parts = self.parts_of(name, call);
         self.windows = windows;
         self.sets = sets;
-        let aggregate = aggregate.map_err(|e| match &*e.code {
+        let parts = parts.map_err(|e| match &*e.code {
             code::WINDOWING if call.filter.is_none() => {
                 let message = "aggregate function calls cannot contain window function calls";
                 SqlError::new(code::GROUPING, message)
             }
             _ => e,
         });
-        let aggregate = aggregate.and_then(|(mut aggregate, ty)| {
-            if self.is_of_rows_around(&mut aggregate) {
+        let result = parts.and_then(|(mut parts, making)| {
+            if parts
+                .iter_mut()
+                .any(|(part, _)| self.is_of_rows_around(part))
+            {
                 return Err(SqlError::unsupported(
                     "an aggregate function of the rows of the query around it",
                 ));
             }
-            Ok((aggregate, ty))
-        });
-        let result = aggregate.map(|(aggregate, ty)| {
-            let of_json = aggregate.ty.element() == Some(Type::Json);
-            let json_of = match name {
-                AggregateName::JsonObjectAgg(_) => JsonForm::Members,
-                // Rows and arrays are on lines of their own in Postgres.
-                AggregateName::JsonAgg(_) => match ty {
-                    Some(ty) if of_json && ty != Type::Json => JsonForm::Rows,
-                    _ => JsonForm::Array,
-                },
-                _ => return grouping.add(aggregate),
-            };
-            let element = aggregate.ty.element().unwrap_or(Type::Text);
-            let list = grouping.add(aggregate).expr;
-            // Its values are only made JSON here, so that DISTINCT and ORDER BY compare them as they are.
-            let list = match element {
-                Type::Json => list,
-                ty => Expr::Call(Function::ToJsons(ty), vec![list]),
-            };
-            let json = Expr::Call(Function::JsonOfList(json_of), vec![list]);
-            as_json(json, name.name())
+            let parts = parts.into_iter().map(|(part, _)| grouping.add(part));
+            Ok(making.make(parts.collect()))
         });
         self.grouping = Some(grouping);
         result
@@ -3097,14 +3304,9 @@ impl<'a> Binder<'a> {
         } = call;
         let kind = match name {
             AggregateName::Of(kind) => kind,
-            AggregateName::BoolAnd => AggregateKind::Min,
+            AggregateName::BoolAnd | AggregateName::AnyValue => AggregateKind::Min,
             AggregateName::BoolOr => AggregateKind::Max,
-            AggregateName::ArrayAgg
-            | AggregateName::StringAgg
-            | AggregateName::JsonAgg(_)
-            | AggregateName::JsonObjectAgg(_) => {
-                return self.list_of(name, call);
-            }
+            _ => return self.list_of(name, call),
         };
         let is_of_bools = matches!(name, AggregateName::BoolAnd | AggregateName::BoolOr);
         // It doesn't change these, but there may be a mistake in it.
@@ -3151,7 +3353,8 @@ impl<'a> Binder<'a> {
                 Type::Interval
             }
             (AggregateKind::Min | AggregateKind::Max, Some(ty))
-                if !matches!(ty, Type::Json | Type::Jsonb) =>
+                if !matches!(ty, Type::Json | Type::Jsonb)
+                    || matches!(name, AggregateName::AnyValue) =>
             {
                 ty
             }
@@ -3275,7 +3478,33 @@ impl<'a> Binder<'a> {
         }
         let types: Vec<_> = args.iter().map(|e| e.ty).collect();
         let (arg, delimiter, ty) = match (name, &mut args[..]) {
-            (AggregateName::ArrayAgg, [value]) => {
+            (AggregateName::Bits(_), [Typed { ty, .. }]) if !ty.is_some_and(Type::is_integer) => {
+                return Err(no_aggregate(name, &types));
+            }
+            (AggregateName::Statistic(..), [Typed { ty, .. }])
+                if !ty.is_some_and(Type::is_number) =>
+            {
+                return Err(no_aggregate(name, &types));
+            }
+            // These are computed as double precision, except for lengths of time.
+            (AggregateName::Ordered(Ordered::Between) | AggregateName::Statistic(..), [value])
+                if value.ty != Some(Type::Interval)
+                    && (matches!(name, AggregateName::Ordered(_))
+                        || value.ty.is_some_and(Type::is_float)) =>
+            {
+                if value.ty.is_some_and(|ty| !ty.is_number()) {
+                    return Err(no_aggregate(name, &types));
+                }
+                let value = self.convert(value.clone(), Type::Double, false)?;
+                (value, None, array_of(Type::Double)?)
+            }
+            (
+                AggregateName::ArrayAgg
+                | AggregateName::Bits(_)
+                | AggregateName::Ordered(_)
+                | AggregateName::Statistic(..),
+                [value],
+            ) => {
                 let ty = value.ty.unwrap_or(Type::Text);
                 (self.convert(value.clone(), ty, false)?, None, array_of(ty)?)
             }
@@ -3370,13 +3599,7 @@ struct AggregateCall<'a> {
 }
 
 fn no_aggregate(name: AggregateName, types: &[Option<Type>]) -> SqlError {
-    let types: Vec<_> = types.iter().map(|ty| type_name(*ty)).collect();
-    let message = format!(
-        "function {}({}) does not exist",
-        name.name(),
-        types.join(", ")
-    );
-    SqlError::new(code::NO_FUNCTION, message)
+    no_function_of(name.name(), types)
 }
 
 /// A call of a function that returns rows in the output of a query. `E` is how it finds its arguments in a row.
@@ -3428,6 +3651,7 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "json_each_text" | "jsonb_each_text" => SetFunction::Json(JsonRows::EachText),
         "regexp_matches" => SetFunction::Pattern(PatternRows::Matches),
         "regexp_split_to_table" => SetFunction::Pattern(PatternRows::Parts),
+        "string_to_table" => SetFunction::Pattern(PatternRows::Texts),
         "pg_partition_ancestors" => SetFunction::Nothing,
         "pg_options_to_table" => SetFunction::Options,
         _ => return None,

@@ -129,6 +129,9 @@ impl Session {
         params: &[Value],
     ) -> Result<Vec<Value>, SqlError> {
         let mut rows = self.select(&execute.args, params).await?;
+        if self.transaction.is_none() {
+            self.numbers.locks.keep_for_statement();
+        }
         Ok(rows.pop().unwrap_or_default())
     }
 

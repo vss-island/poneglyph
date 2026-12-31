@@ -685,6 +685,7 @@ const WAYS_TO_READ: &[&str] = &[
     "SELECT * FROM t ORDER BY id OFFSET 1",
     "SELECT count(*) FROM t",
     "SELECT max(id) FROM t",
+    "SELECT stddev(n), percentile_cont(0.5) WITHIN GROUP (ORDER BY n) FROM t",
     "SELECT g, sum(n) FROM t GROUP BY g",
     "SELECT g, sum(n) FROM t GROUP BY ROLLUP (g)",
     "SELECT g, n FROM t GROUP BY GROUPING SETS ((g), (n))",
