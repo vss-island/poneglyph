@@ -240,9 +240,14 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 | Sum of all orders for each day | 8.85 | **9.86** | 25.12 |
 | Customers without orders, `NOT EXISTS` | 35.44 | **7.27** | 9.75 |
 | Customers with an open order, `EXISTS` | 20.84 | **6.93** | 6.69 |
-| `IN` with the customers of a country | 2.63 | **1.99** | 1.50 |
-| 200 customers, each with a subquery that counts its orders | 1.42 | **0.95** | 0.38 |
-| 50 orders after the first 10,000, `OFFSET` | 11.15 | **9.71** | 0.70 |
+| `IN` with the customers of a country | 2.63 | **2.04** | 1.55 |
+| 200 customers, each with a subquery that counts its orders | 1.42 | **1.01** | 0.41 |
+| 50 orders after the first 10,000, `OFFSET` | 11.15 | **0.62** | 0.63 |
+| 50 orders after a certain one | 0.20 | **0.14** | 0.12 |
+| Customers with 99 in their name, `LIKE` without an index | 3.24 | **0.97** | 1.15 |
+| Number of all orders | 4.01 | **1.66** | 2.58 |
+| Number of different customers in all orders, `count(DISTINCT)` | 10.30 | **4.39** | 5.36 |
+| Sum of the orders of a day, by an index | 0.63 | **0.44** | 0.24 |
 
 - **`max` and `min` look at one end** of the key or an index, on each shard.
 - **Joins copy no rows.** A joined row is a few numbers, which say where its parts are. The table of keys is made for the smaller side,
@@ -253,8 +258,13 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
   there is a partner. If there are at most three rows, each still looks for itself, and stops at the first one that it finds. That goes
   for up to 100 rows if an index helps with the other conditions.
 - **An index is enough by itself** also in queries of several tables, unless something has changed since the time that they read.
-- Of 48 kinds of statements, 36 take at most 1.25 times as long as in Postgres. The slowest beside `OFFSET` are `LIKE` on a column
-  without an index (2.6 times), ranges in an index (2.3), and adding 100 rows with one statement (2.2).
+- **`OFFSET` counts the rows that it leaves out** without reading more than their keys, or what the condition and computed values need. That takes the
+  shards in the common order of their rows, and lets others have them every 0.2 ms.
+- **A page in the order of the key or an index** reads only as many rows as it has, from all shards together.
+- **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.
+- **A query of a whole table remembers that it was large.** Before, each one first tried for 1 ms to read it in one go.
+- Of 48 kinds of statements, 41 take at most 1.25 times as long as in Postgres. The slowest are a subquery for each of 200 rows (2.5
+  times), adding 100 rows with one statement (2.2), ranges in an index (1.8) and `UNION` (1.7).
 
 ### Totals that may not be there yet
 

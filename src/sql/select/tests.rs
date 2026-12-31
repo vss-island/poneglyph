@@ -940,6 +940,57 @@ fn a_shard_reads_the_same_part_of_an_index_only_once() {
     }
 }
 
+/// What `OFFSET` has left out by an index isn't known without it.
+#[test]
+fn rows_after_an_offset_are_not_read_without_their_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 2).unwrap());
+    let mut connection = db.connect().unwrap();
+    let rows = (0..60).map(|id| format!("({id}, {})", id % 5));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int); CREATE INDEX i ON t (a)";
+    connection.run(sql).unwrap();
+    connection
+        .run(&format!("INSERT INTO t VALUES {rows}"))
+        .unwrap();
+    let query = select(
+        "SELECT id FROM t ORDER BY a, id LIMIT 30 OFFSET 30",
+        &db.catalog(),
+    );
+    let query = Arc::new(query);
+    let table = table_of(&query);
+    let own = OwnRows::default();
+    let count = db.ledger.shard_count();
+    let skipped = || {
+        let mut places = Places::find(table, &query, Some(60), None, None, &own, count).unwrap();
+        let mut scans = places.scans(&query, Some(60), ReadAt::Latest, None, false);
+        let at = db.ledger.time_to_read().unwrap();
+        // A shard can't be looked at as of a time that it hasn't promised to keep yet. Asking it changes that.
+        fetch(&db, &query, None, None, None, &own, Reading::AsOf(at)).unwrap();
+        let skipped = in_order::skip(&db, &query, &mut scans, 30, at).unwrap()?;
+        for (_, scan) in &mut scans {
+            Arc::make_mut(scan).at = ReadAt::AsOf(at);
+        }
+        Some((skipped, scans))
+    };
+    let start = std::time::Instant::now();
+    let (skipped, scans) = loop {
+        // A shard can be busy.
+        match skipped() {
+            Some((30, scans)) => break (30, scans),
+            _ => assert!(start.elapsed().as_secs() < 30),
+        }
+    };
+    let read = || {
+        let (parts, _) = db.ledger.scan_each(scans.clone()).unwrap();
+        let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, SqlError>(parts.iter().map(PartResult::len).sum::<usize>())
+    };
+    assert_eq!(read().unwrap(), 60 - skipped);
+    connection.run("DROP INDEX i").unwrap();
+    assert_eq!(read().unwrap_err().code, code::SERIALIZATION);
+}
+
 /// Entries of an index are cut off, and then their order says nothing about the rows.
 #[test]
 fn long_values_come_in_their_order_too() {

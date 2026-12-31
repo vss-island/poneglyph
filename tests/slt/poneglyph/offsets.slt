@@ -1,0 +1,23 @@
+# An error in a row after the page doesn't count. In Postgres, that depends on the plan: a sort computes all rows.
+
+statement ok
+CREATE TABLE pages (id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO pages SELECT * FROM generate_series(1, 2000)
+
+query ?
+SELECT 1 / (id - 302) FROM pages ORDER BY id LIMIT 1 OFFSET 300
+----
+-1
+
+query ?
+SELECT 1 / (id - 303) FROM pages WHERE id > 1 ORDER BY id LIMIT 1 OFFSET 300
+----
+-1
+
+statement error (22012)
+SELECT 1 / (id - 302) FROM pages ORDER BY id LIMIT 1 OFFSET 301
+
+statement error (22012)
+SELECT 1 / (id - 302) FROM pages ORDER BY id LIMIT 1 OFFSET 302

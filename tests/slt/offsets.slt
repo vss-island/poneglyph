@@ -1,0 +1,247 @@
+# Pages far from the start, whose earlier rows are left out on the shards
+
+statement ok
+CREATE TABLE pages (id bigint PRIMARY KEY, account int NOT NULL, amount numeric, note text)
+
+statement ok
+CREATE INDEX pages_account ON pages (account)
+
+statement ok
+CREATE INDEX pages_amount ON pages (amount)
+
+statement ok
+CREATE INDEX pages_note ON pages (note)
+
+query ?
+SELECT id FROM pages ORDER BY id LIMIT 3 OFFSET 500
+----
+
+statement ok
+INSERT INTO pages SELECT i, i % 7, i % 100 * 0.5, 'note ' || i % 50 FROM generate_series(1, 2000) i
+
+query ?
+SELECT * FROM pages ORDER BY id LIMIT 3 OFFSET 500
+----
+501 4 0.5 "note 1"
+502 5 1.0 "note 2"
+503 6 1.5 "note 3"
+
+query ?
+SELECT id FROM pages ORDER BY id DESC LIMIT 3 OFFSET 500
+----
+1500
+1499
+1498
+
+query ?
+SELECT id FROM pages ORDER BY id LIMIT 3 OFFSET 1998
+----
+1999
+2000
+
+query ?
+SELECT id FROM pages ORDER BY id LIMIT 3 OFFSET 2000
+----
+
+query ?
+SELECT id FROM pages ORDER BY id LIMIT 3 OFFSET 5000
+----
+
+query ?
+SELECT count(*), min(id), max(id) FROM (SELECT id FROM pages ORDER BY id OFFSET 700) p
+----
+1300 701 2000
+
+query ?
+SELECT id FROM pages WHERE id > 1000 ORDER BY id LIMIT 3 OFFSET 300
+----
+1301
+1302
+1303
+
+query ?
+SELECT id FROM pages WHERE id BETWEEN 100 AND 1000 ORDER BY id DESC LIMIT 3 OFFSET 899
+----
+101
+100
+
+query ?
+SELECT id FROM pages WHERE id BETWEEN 100 AND 1000 ORDER BY id LIMIT 3 OFFSET 901
+----
+
+query ?
+SELECT id FROM pages WHERE amount > 40 ORDER BY id LIMIT 3 OFFSET 250
+----
+1384
+1385
+1386
+
+query ?
+SELECT id, note FROM pages WHERE note = 'note 7' OR account = 3 ORDER BY id DESC LIMIT 3 OFFSET 250
+----
+430 "note 30"
+423 "note 23"
+416 "note 16"
+
+query ?
+SELECT id, account FROM pages ORDER BY account, id LIMIT 3 OFFSET 700
+----
+905 2
+912 2
+919 2
+
+query ?
+SELECT id, account FROM pages ORDER BY account DESC, id DESC LIMIT 3 OFFSET 700
+----
+1096 4
+1089 4
+1082 4
+
+query ?
+SELECT id, account, note FROM pages WHERE account = 4 ORDER BY id LIMIT 3 OFFSET 210
+----
+1474 4 "note 24"
+1481 4 "note 31"
+1488 4 "note 38"
+
+query ?
+SELECT id, account FROM pages WHERE account > 2 AND id % 3 = 0 ORDER BY account, id LIMIT 3 OFFSET 210
+----
+411 5
+432 5
+453 5
+
+query ?
+SELECT id, account FROM pages WHERE account IN (2, 4) ORDER BY id LIMIT 3 OFFSET 210
+----
+737 2
+739 4
+744 2
+
+query ?
+SELECT id, amount FROM pages ORDER BY amount, id LIMIT 3 OFFSET 1234
+----
+1461 30.5
+1561 30.5
+1661 30.5
+
+query ?
+SELECT id, note FROM pages ORDER BY note, id LIMIT 3 OFFSET 1234
+----
+1736 "note 36"
+1786 "note 36"
+1836 "note 36"
+
+query ?
+SELECT account, id FROM pages ORDER BY account DESC, id LIMIT 3 OFFSET 700
+----
+4 907
+4 914
+4 921
+
+query ?
+SELECT account, count(*) FROM pages GROUP BY account ORDER BY account LIMIT 3 OFFSET 300
+----
+
+query ?
+SELECT DISTINCT id FROM pages ORDER BY id LIMIT 3 OFFSET 300
+----
+301
+302
+303
+
+query ?
+SELECT p.id, q.id FROM (SELECT id FROM pages ORDER BY id LIMIT 3 OFFSET 300) p JOIN pages q ON q.id = p.id + 1 ORDER BY p.id
+----
+301 302
+302 303
+303 304
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO pages VALUES (0, 1, 1, 'own')
+
+statement ok
+DELETE FROM pages WHERE id = 299
+
+statement ok
+UPDATE pages SET note = 'changed', account = 0 WHERE id = 300
+
+query ?
+SELECT id, note FROM pages ORDER BY id LIMIT 3 OFFSET 298
+----
+298 "note 48"
+300 changed
+301 "note 1"
+
+query ?
+SELECT id, account FROM pages ORDER BY account, id LIMIT 3 OFFSET 298
+----
+78 1
+85 1
+92 1
+
+query ?
+SELECT id FROM pages ORDER BY id DESC LIMIT 2 OFFSET 1998
+----
+1
+0
+
+statement ok
+COMMIT
+
+query ?
+SELECT id, note FROM pages ORDER BY id LIMIT 3 OFFSET 298
+----
+298 "note 48"
+300 changed
+301 "note 1"
+
+query ?
+SELECT id, account FROM pages ORDER BY account, id LIMIT 3 OFFSET 298
+----
+78 1
+85 1
+92 1
+
+query ?
+SELECT id FROM pages ORDER BY id DESC LIMIT 2 OFFSET 1998
+----
+1
+0
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SELECT id, note FROM pages ORDER BY id LIMIT 3 OFFSET 298
+----
+298 "note 48"
+300 changed
+301 "note 1"
+
+query ?
+SELECT id, account FROM pages ORDER BY account, id LIMIT 3 OFFSET 298
+----
+78 1
+85 1
+92 1
+
+query ?
+SELECT id FROM pages ORDER BY id DESC LIMIT 2 OFFSET 1998
+----
+1
+0
+
+statement ok
+COMMIT
+
+statement error (22012)
+SELECT 1 / (id - 100) FROM pages WHERE 1 / (id - 100) >= 0 ORDER BY id LIMIT 1 OFFSET 300
+
+# Also an error in a row that is left out
+
+statement error (22012)
+SELECT 1 / (id - 100) FROM pages ORDER BY id LIMIT 1 OFFSET 300

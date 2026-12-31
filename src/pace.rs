@@ -6,10 +6,16 @@ use std::time::{Duration, Instant};
 /// So many that looking at the time takes no time.
 const ROWS_AT_ONCE: u32 = 16;
 
+/// The same for a read that can meet a few large rows, where so many bytes count as another row.
+const STRICT_ROWS_AT_ONCE: u32 = 8;
+const BYTES_PER_ROW: usize = 512;
+
 /// How long a read may go on before it has to pause.
 pub(crate) struct Pace {
     until: Until,
     rows: Cell<u32>,
+    /// How many of them, also for their size, there were since it last looked at the time.
+    since: Cell<u32>,
     /// How many rows are read between two looks at the time.
     rows_at_once: u32,
 }
@@ -24,10 +30,10 @@ enum Until {
 
 impl Pace {
     fn new(until: Until) -> Self {
-        let rows = Cell::new(0);
         Self {
             until,
-            rows,
+            rows: Cell::new(0),
+            since: Cell::new(0),
             rows_at_once: ROWS_AT_ONCE,
         }
     }
@@ -36,10 +42,10 @@ impl Pace {
         Self::new(Until::Time(Instant::now() + time))
     }
 
-    /// The same, but it looks at the time after every row, because a few large ones can take long.
+    /// The same, but it looks at the time more often, because some rows can take longer than others.
     pub fn strict_time(time: Duration) -> Self {
         Self {
-            rows_at_once: 1,
+            rows_at_once: STRICT_ROWS_AT_ONCE,
             ..Self::time(time)
         }
     }
@@ -56,10 +62,21 @@ impl Pace {
 
     /// Must be called after each row. Whether the read should pause then.
     pub fn is_over(&self) -> bool {
+        self.is_over_after(0)
+    }
+
+    /// The same after a row with so many bytes.
+    pub fn is_over_after(&self, bytes: usize) -> bool {
         let rows = self.rows.get() + 1;
         self.rows.set(rows);
         match self.until {
-            Until::Time(until) => rows.is_multiple_of(self.rows_at_once) && Instant::now() >= until,
+            Until::Time(until) => {
+                let more = u32::try_from(bytes / BYTES_PER_ROW).unwrap_or(u32::MAX);
+                let since = self.since.get().saturating_add(more).saturating_add(1);
+                let is_time = since >= self.rows_at_once;
+                self.since.set(if is_time { 0 } else { since });
+                is_time && Instant::now() >= until
+            }
             #[cfg(test)]
             Until::Rows(count) => rows >= count,
             Until::End => false,

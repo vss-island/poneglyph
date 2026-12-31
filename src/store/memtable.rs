@@ -8,7 +8,7 @@ use std::ops::Bound;
 
 const INLINE: usize = 30;
 
-/// A key that needs no allocation of its own if it is short, as nearly all are.
+/// A key that needs no allocation of its own if it is short, as nearly all are. Those have zeros after their end.
 #[derive(Clone, Debug)]
 pub(super) enum Key {
     Inline(u8, [u8; INLINE]),
@@ -23,6 +23,11 @@ impl Key {
         let mut bytes = [0; INLINE];
         bytes[..key.len()].copy_from_slice(key);
         Self::Inline(key.len() as u8, bytes)
+    }
+
+    /// `None` for one that would need an allocation.
+    fn short(key: &[u8]) -> Option<Self> {
+        (key.len() <= INLINE).then(|| Self::new(key))
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -53,9 +58,21 @@ impl PartialOrd for Key {
     }
 }
 
+/// The same order as that of the bytes. A search spends most of its time here.
 impl Ord for Key {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.bytes().cmp(other.bytes())
+        let (Self::Inline(len, a), Self::Inline(other_len, b)) = (self, other) else {
+            return self.bytes().cmp(other.bytes());
+        };
+        // As numbers, both halves of a key can be compared at once.
+        let first = |key: &[u8; INLINE]| key.first_chunk().map(|c| u128::from_be_bytes(*c));
+        let last = |key: &[u8; INLINE]| key.last_chunk().map(|c| u128::from_be_bytes(*c));
+        first(a)
+            .cmp(&first(b))
+            .then_with(|| last(a).cmp(&last(b)))
+            // Only one of them ends with these zeros.
+            .then_with(|| len.cmp(other_len))
     }
 }
 
@@ -106,7 +123,11 @@ impl Memtable {
 
     /// `Some(None)` is a deleted key.
     pub fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
-        self.entries.get(key).map(|slot| self.value(*slot))
+        let slot = match Key::short(key) {
+            Some(key) => self.entries.get(&key),
+            None => self.entries.get(key),
+        };
+        slot.map(|slot| self.value(*slot))
     }
 
     pub fn value(&self, slot: Slot) -> Option<&[u8]> {
@@ -115,7 +136,17 @@ impl Memtable {
     }
 
     pub fn range(&self, range: (Bound<&[u8]>, Bound<&[u8]>)) -> Range<'_> {
-        self.entries.range::<[u8], _>(range)
+        let short = |bound: Bound<&[u8]>| {
+            Some(match bound {
+                Bound::Included(key) => Bound::Included(Key::short(key)?),
+                Bound::Excluded(key) => Bound::Excluded(Key::short(key)?),
+                Bound::Unbounded => Bound::Unbounded,
+            })
+        };
+        match (short(range.0), short(range.1)) {
+            (Some(start), Some(end)) => self.entries.range::<Key, _>((start, end)),
+            _ => self.entries.range::<[u8], _>(range),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -125,5 +156,29 @@ impl Memtable {
     /// Bytes of memory, roughly.
     pub fn size(&self) -> usize {
         self.size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_have_the_order_of_their_bytes() {
+        let mut keys = vec![vec![]];
+        for len in [1, 2, 13, 14, 15, 16, 17, 29, 30, 31, 40] {
+            for last in [0, 1, 0x7f, 0x80, 0xff] {
+                for others in [0, 1, 0xff] {
+                    let mut key = vec![others; len];
+                    key[len - 1] = last;
+                    keys.push(key);
+                }
+            }
+        }
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(Key::new(a).cmp(&Key::new(b)), a.cmp(b), "{a:?} {b:?}");
+            }
+        }
     }
 }

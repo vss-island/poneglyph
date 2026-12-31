@@ -79,6 +79,14 @@ pub(in crate::sql) struct Part<S> {
     row: StoredRow,
     /// Of the rows that aren't from a shard.
     steps: Steps,
+    /// The number of stored rows, if the query needs nothing else of them. They are only added at the end.
+    counted: Option<u64>,
+}
+
+/// Whether the query only counts all rows.
+fn only_counts(select: &Select) -> bool {
+    let only = |g: &GroupPlan| g.keys.is_empty() && g.aggregates.iter().all(|a| a.arg.is_none());
+    select.filter.is_none() && select.grouping.as_ref().is_some_and(only)
 }
 
 /// The columns that a query reads of a table, each list without what comes after its last one.
@@ -155,6 +163,7 @@ impl Progress {
 impl<S: Deref<Target = Select>> Part<S> {
     pub fn new(select: S, needed: Option<usize>, memory: Option<Reserved>) -> Self {
         Self {
+            counted: only_counts(&select).then_some(0),
             taken: Taken::new(&select),
             select,
             needed,
@@ -183,6 +192,10 @@ impl<S: Deref<Target = Select>> Part<S> {
         stored: &[u8],
         posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
+        if let Some(counted) = &mut self.counted {
+            *counted += 1;
+            return Ok(Progress::More);
+        }
         // Rows have no column for their time, also if the table shows it as its last one.
         let columns = table.columns.len() - usize::from(table.shows_time);
         let reads = self
@@ -424,6 +437,14 @@ impl<S: Deref<Target = Select>> Part<S> {
     /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
     pub fn finish(mut self) -> PartResult {
         self.rows.extend(self.firsts.into_values());
+        if let Some(counted @ 1..) = self.counted
+            && let Some(grouping) = &self.select.grouping
+        {
+            let new = || grouping.aggregates.iter().map(Total::new).collect();
+            for total in self.whole.get_or_insert_with(new) {
+                total.count += counted;
+            }
+        }
         if let Some(totals) = self.whole {
             self.groups.insert(Vec::new(), totals);
         }
@@ -812,10 +833,10 @@ struct Rest {
     interval: interval::Sum,
     float: FloatSum,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
-    values: Option<HashSet<Value>>,
+    values: Option<Distinct>,
     /// What `array_agg` and `string_agg` put together, in no order yet.
     list: Vec<Listed>,
-    /// The memory that these two take.
+    /// The memory that the list takes.
     size: usize,
 }
 
@@ -951,20 +972,11 @@ impl Rest {
         }
     }
 
-    /// Keeps a value for `DISTINCT` if it isn't there yet.
-    fn keep(&mut self, value: Cow<Value>) {
-        let values = self.values.get_or_insert_default();
-        if !values.contains(&*value) {
-            // The set can be half empty.
-            self.size += size_of::<Value>() + size_of_values(std::slice::from_ref(&*value));
-            values.insert(value.into_owned());
-        }
-    }
-
     /// The memory that it takes.
     fn size(&self) -> usize {
         let digits = self.numeric.as_bigint_and_scale().0.bits() as usize / 8;
-        size_of::<Self>() + ALLOCATION + digits + self.size
+        let values = self.values.as_ref().map_or(0, Distinct::size);
+        size_of::<Self>() + ALLOCATION + digits + values + self.size
     }
 }
 
@@ -978,7 +990,7 @@ impl Total {
             best: None,
             rest: (aggregate.distinct && aggregate.listing.is_none()).then(|| {
                 Box::new(Rest {
-                    values: Some(HashSet::new()),
+                    values: Some(Distinct::default()),
                     ..Rest::new()
                 })
             }),
@@ -991,6 +1003,10 @@ impl Total {
 
     fn has_values(&self) -> bool {
         self.rest.as_ref().is_some_and(|rest| rest.values.is_some())
+    }
+
+    fn values(&mut self) -> Option<&mut Distinct> {
+        self.rest.as_mut()?.values.as_mut()
     }
 
     /// Adds a number with so many decimal places. Changes nothing if there is no room for the sum.
@@ -1052,8 +1068,8 @@ impl Total {
         if value.is_null() {
             return Ok(());
         }
-        if self.has_values() {
-            self.rest().keep(value);
+        if let Some(values) = self.values() {
+            values.insert(value);
             return Ok(());
         }
         self.count += 1;
@@ -1153,8 +1169,8 @@ impl Total {
             return Ok(());
         };
         let rest = self.rest();
-        for value in other.values.into_iter().flatten() {
-            rest.keep(Cow::Owned(value));
+        if let Some(values) = other.values {
+            rest.values.get_or_insert_default().merge(values);
         }
         if !other.list.is_empty() {
             rest.list.extend(other.list);
@@ -1170,8 +1186,14 @@ impl Total {
 
     fn result(mut self, aggregate: &Aggregate) -> Result<Value, SqlError> {
         let values = self.rest.as_mut().and_then(|rest| rest.values.take());
-        for value in values.into_iter().flatten() {
-            self.add(Cow::Owned(value))?;
+        match values {
+            Some(values) if self.kind == AggregateKind::Count => self.count = values.len() as u64,
+            Some(values) => {
+                for value in values.into_values() {
+                    self.add(Cow::Owned(value))?;
+                }
+            }
+            None => {}
         }
         Ok(match self.kind {
             AggregateKind::Count => Value::Int(self.count as i64),

@@ -1105,11 +1105,34 @@ impl Value {
         Some(())
     }
 
-    /// Does the same as [`Self::load`]. Integers, which are the most common, are written right to their place.
+    /// Does the same as [`Self::load`]. Integers, which are the most common, are written right to their place, and a text
+    /// or a short numeric takes the memory of the one before.
     pub(crate) fn load_from(&mut self, input: &mut &[u8]) -> Option<()> {
         if let Some((&[2, ref n @ ..], rest)) = input.split_first_chunk::<9>() {
             *input = rest;
             *self = Self::Int(i64::from_le_bytes(*n));
+        } else if let (Self::Text(text), Some((4, rest))) = (&mut *self, input.split_first())
+            && text.capacity() <= MAX_KEPT_TEXT
+        {
+            let (len, rest) = rest.split_first_chunk::<4>()?;
+            let (new, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+            text.clear();
+            text.push_str(std::str::from_utf8(new).ok()?);
+            *input = rest;
+        } else if let Self::Numeric(before) = &mut *self
+            && let Some((digits, scale, rest)) = short_numeric(input)
+        {
+            let (mut kept, _) = std::mem::take(before).into_bigint_and_exponent();
+            let sign = match digits.signum() {
+                -1 => Sign::Minus,
+                0 => Sign::NoSign,
+                _ => Sign::Plus,
+            };
+            let digits = digits.unsigned_abs();
+            let parts = [0, 32, 64, 96].map(|place| (digits >> place) as u32);
+            kept.assign_from_slice(sign, &parts);
+            *before = BigDecimal::new(kept, scale.into());
+            *input = rest;
         } else {
             *self = Self::load(input)?;
         }
@@ -1385,6 +1408,26 @@ fn array_items(bytes: &[u8]) -> Result<Option<Vec<Option<&[u8]>>>, SqlError> {
     };
     Ok(read())
 }
+
+/// Reads a stored numeric whose digits are an `i128`. Returns them, their scale, and what comes after it.
+fn short_numeric(input: &[u8]) -> Option<(i128, i32, &[u8])> {
+    let (&[3, a, b, c, d], rest) = input.split_first_chunk::<5>()? else {
+        return None;
+    };
+    let (value, rest) = rest.split_at_checked(u32::from_le_bytes([a, b, c, d]) as usize)?;
+    let (scale, digits) = value.split_first_chunk::<4>()?;
+    if digits.len() > 16 {
+        return None;
+    }
+    // The first bits of a negative number are all ones.
+    let is_negative = digits.last().is_some_and(|last| *last >= 0x80);
+    let mut whole = [if is_negative { 0xff } else { 0 }; 16];
+    whole[..digits.len()].copy_from_slice(digits);
+    Some((i128::from_le_bytes(whole), i32::from_le_bytes(*scale), rest))
+}
+
+/// A longer text gives its memory back before the next one is read.
+const MAX_KEPT_TEXT: usize = 4 << 10;
 
 /// The most memory that an array takes.
 const MAX_ARRAY: usize = 64 << 20;
@@ -1854,6 +1897,53 @@ mod tests {
 
     fn parse(text: &str, ty: Type) -> Value {
         Value::parse(text, ty).unwrap()
+    }
+
+    #[test]
+    fn a_value_can_take_the_place_of_another() {
+        let mut values = vec![Value::Null, Value::Int(-7), Value::Bool(true)];
+        for text in ["", "a", "é☃", &"long ".repeat(2000)] {
+            values.push(Value::Text(text.into()));
+        }
+        let most = i128::MAX.to_string();
+        let more = format!("{most}0.5");
+        for number in [
+            "0",
+            "0.00",
+            "1",
+            "-1",
+            "127",
+            "128",
+            "-128",
+            "-129",
+            "4294967296",
+        ]
+        .into_iter()
+        .chain(["-18446744073709551616.25", "1e30", "-1e-30", &most, &more])
+        {
+            values.push(parse(number, Type::Numeric));
+            values.push(parse(
+                &format!("-{}", number.trim_start_matches('-')),
+                Type::Numeric,
+            ));
+        }
+        for before in &values {
+            for after in &values {
+                let mut stored = Vec::new();
+                after.store(&mut stored);
+                stored.push(9);
+                let mut input = &stored[..];
+                let mut place = before.clone();
+                place.load_from(&mut input).unwrap();
+                assert_eq!(input, [9]);
+                assert_eq!(place.to_string(), after.to_string(), "{before} {after}");
+                let mut again = Vec::new();
+                place.store(&mut again);
+                assert_eq!(again, stored[..stored.len() - 1]);
+                // It must not read past the end.
+                assert!(place.load_from(&mut &stored[..stored.len() - 2]).is_none());
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub(crate) struct Scan {
     pub(super) hidden: HashSet<Arc<[u8]>>,
     /// Must not pause, however long it takes.
     pub(super) is_whole: bool,
+    /// The range leaves out rows that the filter doesn't, so without the index this would find too many.
+    pub(super) needs_index: bool,
     /// That of the statement, if it runs on this node.
     #[serde(skip)]
     pub(super) interrupt: Option<Interrupt>,
@@ -72,6 +74,7 @@ impl Scan {
             direction: None,
             hidden: HashSet::new(),
             is_whole: false,
+            needs_index: false,
             interrupt: None,
         }
     }
@@ -235,6 +238,18 @@ impl Running {
         shards: impl IntoIterator<Item = (&'a Arc<Scan>, &'a State, Option<Time>)>,
         pace: &Pace,
     ) -> Result<Vec<PartResult>, SqlError> {
+        let shards: Vec<_> = shards.into_iter().collect();
+        if let [(first, ..), _, ..] = &shards[..]
+            && first.direction.is_some()
+        {
+            let at = |(scan, state, confirmed): &(&'a Arc<Scan>, &'a State, _)| {
+                (*scan, *state, scan.time(state, *confirmed))
+            };
+            let shards: Vec<_> = shards.iter().map(at).collect();
+            if let Some(part) = in_order::read(&shards, pace)? {
+                return Ok(vec![part]);
+            }
+        }
         let mut parts = Vec::new();
         let mut running: Option<Self> = None;
         for (scan, state, confirmed) in shards {
@@ -295,15 +310,7 @@ impl Running {
         state: &State,
         pace: &Pace,
     ) -> Result<bool, SqlError> {
-        let time = match self.scan.at {
-            ReadAt::AsOf(time) => time,
-            ReadAt::Latest => confirmed.unwrap_or_else(|| {
-                state.latest_time(match self.scan.accesses.as_slice() {
-                    [Access::Row(key)] => Some(key),
-                    _ => None,
-                })
-            }),
-        };
+        let time = self.scan.time(state, confirmed);
         if !self.scan.is_whole {
             return self.step(state, time, pace);
         }
@@ -314,13 +321,8 @@ impl Running {
 
     fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
-        if let Some(interrupt) = &scan.interrupt {
-            interrupt.check()?;
-        }
+        scan.check(state)?;
         let table = scan.table();
-        if state.is_dropped(table.number) || state.version(table.number) > table.version {
-            return Err(SqlError::no_table(&table.name));
-        }
         if let (Some(_), false, Some(Access::Index { index, .. })) = (
             self.has_begun.then_some(()),
             self.without_index,
@@ -333,14 +335,7 @@ impl Running {
         }
         let part = match &mut self.part {
             Some(part) => part,
-            none => {
-                let memory = if scan.is_limited {
-                    Some(scan.memory.clone().unwrap_or_default().reserve(0)?)
-                } else {
-                    None
-                };
-                none.insert(Part::new(scan.select.clone(), scan.needed, memory))
-            }
+            none => none.insert(scan.new_part()?),
         };
         if !std::mem::replace(&mut self.has_begun, true) {
             self.access = 0;
@@ -351,6 +346,9 @@ impl Running {
             if let Some(Access::Index { index, .. }) = scan.accesses.first() {
                 let usable = state.usable(*index, at);
                 self.without_index = usable != Usable::Yes;
+                if self.without_index && scan.needs_index {
+                    return Err(too_old());
+                }
                 part.lacks_index |= usable == Usable::Unknown;
             }
         }
@@ -401,10 +399,44 @@ impl Running {
 }
 
 impl Scan {
-    fn table(&self) -> &Table {
+    pub(super) fn table(&self) -> &Table {
         match &self.select.tables[0] {
             Relation::Table(table) => table,
             _ => unreachable!("a shard has only ordinary tables"),
+        }
+    }
+
+    /// For the rows that it finds.
+    pub(super) fn new_part(&self) -> Result<Part<Arc<Select>>, SqlError> {
+        let memory = match self.is_limited {
+            true => Some(self.memory.clone().unwrap_or_default().reserve(0)?),
+            false => None,
+        };
+        Ok(Part::new(self.select.clone(), self.needed, memory))
+    }
+
+    /// Whether it may go on, and the shard still has the table.
+    pub(super) fn check(&self, state: &State) -> Result<(), SqlError> {
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.check()?;
+        }
+        let table = self.table();
+        if state.is_dropped(table.number) || state.version(table.number) > table.version {
+            return Err(SqlError::no_table(&table.name));
+        }
+        Ok(())
+    }
+
+    /// The time as of which it reads. `confirmed` is as in [`Running::run_as_of`].
+    fn time(&self, state: &State, confirmed: Option<Time>) -> Time {
+        match self.at {
+            ReadAt::AsOf(time) => time,
+            ReadAt::Latest => confirmed.unwrap_or_else(|| {
+                state.latest_time(match self.accesses.as_slice() {
+                    [Access::Row(key)] => Some(key),
+                    _ => None,
+                })
+            }),
         }
     }
 
@@ -429,6 +461,7 @@ impl Scan {
         }
         let mut entries = state.entries_now(*index, &range, direction)?;
         while let Some(found) = entries.next()? {
+            let mut size = found.entry.len();
             let progress = if self.hidden.contains(found.row_key) {
                 Progress::More
             } else if let Some(covering) = covering.as_mut().filter(|_| !found.is_cut) {
@@ -442,15 +475,17 @@ impl Scan {
                     *is_cut = true;
                     part.is_ordered = false;
                 }
-                match state.row_with_key(table.number, found.row_key, Time::MAX)? {
-                    Some(row) => part.add_stored(table, &row.value, Some(row.posted_at))?,
-                    None => Progress::More,
-                }
+                let add = |at, row: &[u8]| {
+                    size += row.len();
+                    part.add_stored(table, row, Some(at))
+                };
+                let added = state.look_at_row(table.number, found.row_key, add)?;
+                added.transpose()?.unwrap_or(Progress::More)
             };
             if progress.is_full() {
                 return Ok(Step::Full);
             }
-            if pace.is_over() {
+            if pace.is_over_after(size) {
                 return Ok(Step::Pause(Seen::Rows(found.entry.into())));
             }
         }
@@ -487,6 +522,7 @@ impl Scan {
                         *is_cut = true;
                         part.is_ordered = false;
                     }
+                    let size = found.row.as_ref().map_or(0, |(_, row)| row.value.len());
                     if let Some((key, row)) = found.row
                         && !self.hidden.contains(&key)
                         && part
@@ -495,7 +531,7 @@ impl Scan {
                     {
                         return Ok(Step::Full);
                     }
-                    if pace.is_over() {
+                    if pace.is_over_after(size) {
                         return Ok(Step::Pause(Seen::Rows(found.entry)));
                     }
                 }
@@ -518,7 +554,7 @@ impl Scan {
                     {
                         return Ok(Step::Full);
                     }
-                    if pace.is_over() {
+                    if pace.is_over_after(row.map_or(0, |(_, row)| row.len())) {
                         return Ok(Step::Pause(Seen::Rows(key.into())));
                     }
                 }
