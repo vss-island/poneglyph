@@ -163,6 +163,19 @@ impl Client {
         now.transaction_at.get_or_insert(at);
     }
 
+    /// A script goes on with another transaction.
+    pub fn begins_transaction(&self) {
+        lock(&self.now).transaction_at = Some(now());
+    }
+
+    /// What it says that it is.
+    pub fn is_called(&self, application: &str) {
+        let mut now = lock(&self.now);
+        if now.application != application {
+            now.application = application.into();
+        }
+    }
+
     fn activity(&self) -> Option<Activity> {
         let now = lock(&self.now);
         let (address, began_at) = self.address.get().copied().unzip();
@@ -230,11 +243,8 @@ impl Client {
     }
 
     /// A statement begins, which can have to end at `deadline`.
-    pub fn start(&self, deadline: Option<std::time::Instant>, application: &str) -> Interrupt {
+    pub fn start(&self, deadline: Option<std::time::Instant>) -> Interrupt {
         let mut now = lock(&self.now);
-        if now.application != application {
-            now.application = application.into();
-        }
         let reason = now.reason;
         match &mut now.statement {
             Some(statement) => {
@@ -258,7 +268,7 @@ mod tests {
         // Nothing runs.
         clients.cancel(7, &[1, 2]);
         client.begin();
-        let first = client.start(None, "");
+        let first = client.start(None);
         assert!(first.check().is_ok());
         clients.cancel(7, &[1, 3]);
         clients.cancel(8, &[1, 2]);
@@ -266,10 +276,10 @@ mod tests {
         clients.cancel(7, &[1, 2]);
         assert!(first.check().is_err());
         // The rest of a script goes too, but not what comes afterwards.
-        assert!(client.start(None, "").check().is_err());
+        assert!(client.start(None).check().is_err());
         client.end(Status::Idle);
         client.begin();
-        assert!(client.start(None, "").check().is_ok());
+        assert!(client.start(None).check().is_ok());
         client.end(Status::Idle);
 
         assert!(!clients.interrupt(8, Reason::Terminated));
@@ -277,7 +287,7 @@ mod tests {
         assert!(clients.interrupt(7, Reason::Terminated));
         client.begin();
         client.end(Status::Idle);
-        assert!(client.is_terminated() && client.start(None, "").check().is_err());
+        assert!(client.is_terminated() && client.start(None).check().is_err());
         futures::executor::block_on(client.terminated());
         clients.leave(&client);
         assert!(!clients.interrupt(7, Reason::Canceled));

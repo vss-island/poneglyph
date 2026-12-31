@@ -494,9 +494,11 @@ pub(super) fn plan_limits(
     Ok((limit, offset))
 }
 
-/// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end.
+/// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end. `is_last` says that the client gets the rows, not another
+/// part of the statement.
 pub(super) fn plan_for_update(
     query: &ast::Query,
+    is_last: bool,
     tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
@@ -519,10 +521,15 @@ pub(super) fn plan_for_update(
     if rows.grouping.is_some() {
         return Err(refuse("GROUP BY, HAVING or aggregate functions"));
     }
-    let taken = match query.locks.iter().find_map(|lock| lock.nonblock.as_ref()) {
-        None => IfTaken::Shown,
-        Some(ast::NonBlock::Nowait) => IfTaken::Fails,
-        Some(ast::NonBlock::SkipLocked) => IfTaken::Skipped,
+    // As in Postgres, NOWAIT counts more, in whatever order they are.
+    let says = |what| {
+        let mut locks = query.locks.iter();
+        locks.any(|lock| lock.nonblock.as_ref() == Some(&what))
+    };
+    let taken = match () {
+        () if says(ast::NonBlock::Nowait) => IfTaken::Fails,
+        () if says(ast::NonBlock::SkipLocked) => IfTaken::Skipped,
+        () => IfTaken::Shown,
     };
     let mut locks = query.locks.iter();
     let is_shared = locks.all(|lock| matches!(lock.lock_type, ast::LockType::Share));
@@ -537,7 +544,9 @@ pub(super) fn plan_for_update(
         let message = format!("relation \"{name}\" in FOR UPDATE clause not found in FROM clause");
         SqlError::new(code::NO_TABLE, message)
     };
-    rows.show_names();
+    if is_last {
+        rows.show_names();
+    }
     let mut named = query.locks.iter().filter_map(|lock| lock.of.as_ref());
     let table = match rows.tables.as_slice() {
         [] => {

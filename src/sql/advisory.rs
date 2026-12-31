@@ -541,12 +541,21 @@ impl Locks {
 
     /// Notes that the transaction needs a row, unless somebody else does.
     pub fn note_row(&self, key: Key, is_shared: bool) -> Noted {
+        self.note(key, is_shared, false)
+    }
+
+    /// The same for who takes it anyway. So it stays taken until all of them have ended.
+    pub fn note_row_of_several(&self, key: Key, is_shared: bool) {
+        self.note(key, is_shared, true);
+    }
+
+    fn note(&self, key: Key, is_shared: bool, with_others: bool) -> Noted {
         let wanted = Lock { key, is_shared };
         let mut state = lock(&self.db.advisory.state);
         let held = state.held.get(&key).map_or(&[][..], |held| held);
         let mut had = false;
         for Held { owner, lock, .. } in held {
-            if *owner != self.owner && lock.conflicts(wanted) {
+            if !with_others && *owner != self.owner && lock.conflicts(wanted) {
                 return Noted::Taken;
             }
             had |= *owner == self.owner && (is_shared || !lock.is_shared);
@@ -564,7 +573,7 @@ impl Locks {
     /// The same for a row that the transaction has changed.
     pub fn note_change(&self, key: &RowKey) {
         if lock(&self.own).of_transaction.len() < MAX_CHANGED {
-            self.note_row(Key::of_row(key), false);
+            self.note_row_of_several(Key::of_row(key), false);
         }
     }
 

@@ -18,6 +18,8 @@ pub(crate) enum SetChange {
     /// As it was when the client had connected.
     Back(String),
     All,
+    /// One after the other.
+    Each(Vec<SetChange>),
 }
 
 pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
@@ -96,15 +98,14 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             if !session {
                 return Ok(Plan::SetTransaction(modes));
             }
-            let change = match (modes.isolation, modes.read_only) {
-                (Some(_), Some(_)) => return Err(SqlError::unsupported(set)),
-                (Some(level), None) => SetChange::One(FIRST_ISOLATION.into(), Some(level)),
-                (None, Some(read_only)) => {
-                    let value = if read_only { "on" } else { "off" };
-                    SetChange::One(FIRST_READ_ONLY.into(), Some(value.into()))
-                }
-                (None, None) => return Ok(Plan::Accepted("SET")),
-            };
+            let level = modes
+                .isolation
+                .map(|level| SetChange::One(FIRST_ISOLATION.into(), Some(level)));
+            let read_only = modes.read_only.map(|read_only| {
+                let value = if read_only { "on" } else { "off" };
+                SetChange::One(FIRST_READ_ONLY.into(), Some(value.into()))
+            });
+            let change = SetChange::Each(level.into_iter().chain(read_only).collect());
             return Ok(Plan::Set {
                 tag: "SET",
                 change,

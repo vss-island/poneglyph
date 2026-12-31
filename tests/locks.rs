@@ -248,6 +248,69 @@ async fn skip_locked_leaves_out_the_rows_of_others() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_free_when_all_who_have_it_have_ended() {
+    let server = Server::start(2);
+    let (a, b, c) = tokio::join!(server.connect(), server.connect(), server.connect());
+    run(&a, JOBS).await;
+    let first = "SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    for client in [&a, &b] {
+        run(client, "BEGIN; SELECT id FROM jobs WHERE id = 1 FOR UPDATE").await;
+    }
+    assert_eq!(numbers(&c, first).await, ["2"]);
+    run(&a, "ROLLBACK").await;
+    assert_eq!(numbers(&c, first).await, ["2"]);
+    run(&b, "ROLLBACK").await;
+    assert_eq!(numbers(&c, first).await, ["1"]);
+
+    // NOWAIT counts more than SKIP LOCKED.
+    run(&a, "BEGIN; DELETE FROM jobs WHERE id = 1").await;
+    let both = format!("{first} FOR UPDATE NOWAIT");
+    assert_eq!(fails(&c, &both).await, "55P03");
+    run(&a, "ROLLBACK").await;
+
+    // Several statements in one message are a transaction too.
+    let script = "UPDATE jobs SET state = 'x' WHERE id = 1; SELECT pg_sleep(1)";
+    let look = async {
+        let start = Instant::now();
+        while numbers(&c, first).await != ["2"] {
+            assert!(start.elapsed() < SOON);
+        }
+    };
+    tokio::join!(run(&a, script), look);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn others_see_what_a_client_does() {
+    let server = Server::start(1);
+    let (a, b) = tokio::join!(server.connect(), server.connect());
+    let number = numbers(&a, "SELECT pg_backend_pid()").await.remove(0);
+    let see = |what: &str| format!("SELECT {what} FROM pg_stat_activity WHERE pid = {number}");
+    run(&a, "SET application_name = 'worker'").await;
+    assert_eq!(numbers(&b, &see("application_name")).await, ["worker"]);
+    run(&a, "BEGIN; SET application_name = 'other'").await;
+    assert_eq!(numbers(&b, &see("application_name")).await, ["other"]);
+    let began = numbers(&b, &see("xact_start")).await;
+    run(&a, "ROLLBACK; BEGIN").await;
+    assert_eq!(numbers(&b, &see("application_name")).await, ["worker"]);
+    assert_ne!(numbers(&b, &see("xact_start")).await, began);
+
+    // The settings count for the next statement, also if several come together.
+    run(&a, "ROLLBACK; CREATE TABLE t (n int)").await;
+    run(&a, "SET default_transaction_read_only = on").await;
+    let write = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)";
+    assert_eq!(fails(&a, write).await, "25006");
+    run(&a, "SET default_transaction_read_only = off").await;
+    run(&a, write).await;
+
+    // The rows are still in memory.
+    run(&a, "CREATE INDEX i ON t (n)").await;
+    let sizes = "SELECT pg_table_size('t') > 0 AND pg_indexes_size('t') > 0
+        AND pg_total_relation_size('t') = pg_table_size('t') + pg_indexes_size('t')
+        AND pg_database_size(current_database()) >= pg_total_relation_size('t')";
+    assert_eq!(numbers(&a, sizes).await, ["t"]);
+}
+
 /// Every job is done once, and nobody has to try again.
 async fn work(server: &Server, take: &'static str) {
     let setup = server.connect().await;
@@ -412,6 +475,11 @@ async fn nobody_hears_what_was_rolled_back() {
         ("NOTIFY jobs, 'bad'; LISTEN x; SELECT 1 / 0", "22012"),
         ("NOTIFY jobs, 'bad'; INSERT INTO t VALUES (1)", "23503"),
         ("SELECT pg_notify('jobs', 'bad'); SELECT nothing", "42703"),
+        // The table is made at once.
+        (
+            "NOTIFY jobs, 'bad'; CREATE TABLE fresh (id int); SELECT 1 / 0",
+            "22012",
+        ),
         (
             "BEGIN; NOTIFY jobs, 'bad'; INSERT INTO t VALUES (1); COMMIT",
             "23503",
@@ -424,8 +492,16 @@ async fn nobody_hears_what_was_rolled_back() {
     let listening = numbers(&b, "SELECT count(*) FROM pg_listening_channels()").await;
     assert_eq!(listening, ["0"]);
     run(&b, "NOTIFY jobs, 'good'").await;
-    let (_, said, _) = timeout(SOON, heard.recv()).await.unwrap().unwrap();
-    assert_eq!(said, "good");
+    run(&b, "NOTIFY jobs, 'more'; CREATE TABLE fresh2 (id int)").await;
+    run(
+        &b,
+        "BEGIN; NOTIFY jobs, 'last'; COMMIT; BEGIN; NOTIFY jobs, 'bad'; ROLLBACK",
+    )
+    .await;
+    for text in ["good", "more", "last"] {
+        let (_, said, _) = timeout(SOON, heard.recv()).await.unwrap().unwrap();
+        assert_eq!(said, text);
+    }
 }
 
 /// Messages of others don't keep a connection that does nothing.

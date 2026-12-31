@@ -32,7 +32,7 @@ use super::plan::{is_call, key_names, parse_expression};
 use super::rights::{Access, Common};
 use super::schema::SearchPath;
 use super::sequence::{Owner, Sequence};
-use super::settings::{Settings, is_fixed, is_role};
+use super::settings::{IS_READ_ONLY, Settings, is_fixed, is_role};
 use super::user::Users;
 use super::value::{Type, Value};
 use super::view::View;
@@ -244,7 +244,7 @@ const SCHEMAS: [(i64, &str); 2] = [
 /// Of the only user.
 const OWNER: i64 = 10;
 /// Of the only database.
-const DATABASE: i64 = 5;
+pub(super) const DATABASE: i64 = 5;
 /// The ways in which tables and indexes are stored.
 const HEAP: i64 = 2;
 const BTREE: i64 = 403;
@@ -1323,14 +1323,23 @@ impl System {
 
 impl SchemaTable {
     /// The rows of `pg_settings`.
-    pub fn setting_rows(&self, settings: &Settings, at_first: &Settings) -> Vec<Vec<Value>> {
+    pub fn setting_rows(
+        &self,
+        settings: &Settings,
+        at_first: &Settings,
+        is_read_only: bool,
+    ) -> Vec<Vec<Value>> {
         // As in Postgres, those about who the client is are only for SHOW.
         let shown = super::settings::all().filter(|(name, _)| !is_role(name));
         let rows = shown.map(|(name, first)| {
             let own = settings.get_set(name);
+            let value = match name {
+                IS_READ_ONLY if is_read_only => "on",
+                _ => settings.get(name).unwrap_or(first),
+            };
             self.row([
                 ("name", text(name)),
-                ("setting", text(settings.get(name).unwrap_or(first))),
+                ("setting", text(value)),
                 (
                     "context",
                     text(if is_fixed(name) { "internal" } else { "user" }),

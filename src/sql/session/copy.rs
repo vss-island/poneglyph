@@ -187,6 +187,9 @@ impl Session {
                 let result = result.map_err(|e| self.or_altered(e, &copy.table));
                 self.guard(result)?;
             }
+            if self.transaction.is_none() {
+                self.publish();
+            }
             outcomes.push(done);
             return Ok(());
         };

@@ -55,7 +55,7 @@ pub(super) fn plan_with_changes(
         let (named, plan) = if is_part(&cte.query) {
             let plan = match changes_rows(&cte.query) {
                 true => plan_changing(&cte.query, &tables, params)?,
-                false => plan_for_update(&cte.query, &tables, params)
+                false => plan_for_update(&cte.query, false, &tables, params)
                     .map_err(|e| about_inner_lock(&name, e))?,
             };
             let columns = plan.columns();
@@ -98,7 +98,7 @@ pub(super) fn plan_with_changes(
         select.show_names();
         Plan::Select(Arc::new(select))
     } else {
-        plan_for_update(&rest, &tables, params)?
+        plan_for_update(&rest, true, &tables, params)?
     };
     if is_merge {
         for plan in parts.iter_mut().map(|(_, plan)| plan).chain([&mut last]) {

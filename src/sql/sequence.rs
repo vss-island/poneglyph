@@ -30,7 +30,7 @@ use super::schema::SearchPath;
 use super::settings::{
     IS_READ_ONLY, IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting,
 };
-use super::system::{CatalogFunction, SchemaTable, SizeOf, number_of, oid_of};
+use super::system::{CatalogFunction, DATABASE, SchemaTable, SizeOf, number_of, oid_of};
 use super::user::Users;
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
@@ -615,7 +615,7 @@ impl Numbers {
         let shown = lock(&self.settings);
         let (settings, first) = (shown.settings.clone(), shown.first.clone());
         drop(shown);
-        table.setting_rows(&settings, &first)
+        table.setting_rows(&settings, &first, self.is_read_only.load(Ordering::Relaxed))
     }
 
     /// Those from when the client had connected.
@@ -825,6 +825,7 @@ impl Numbers {
                 let message = format!("database \"{name}\" does not exist");
                 return Err(SqlError::new("3D000", message));
             }
+            (SizeOf::Database, [Value::Int(oid)]) if *oid != DATABASE => return Ok(Value::Null),
             (SizeOf::Database, _) => None,
             (_, [Value::Int(_), Value::Text(part), ..]) if part != "main" => {
                 let known = ["fsm", "vm", "init"].contains(&part.as_str());

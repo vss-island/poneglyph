@@ -286,7 +286,7 @@ INSERT INTO jobs VALUES (1), (2), (3);
 BEGIN;
 SELECT id FROM jobs WHERE state = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1;
 -- do the work
-UPDATE jobs SET state = 'done' WHERE id = 1;
+UPDATE jobs SET state = 'done' WHERE id = 1;  -- the id from above
 COMMIT;
 ```
 

@@ -151,3 +151,14 @@ query II
 UPDATE a SET n = 0 WHERE id = (SELECT id FROM a ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, n
 ----
 1 0
+
+query I
+SELECT (SELECT id FROM q WHERE id IN (SELECT id FROM q WHERE id < 3 FOR UPDATE) ORDER BY id DESC LIMIT 1 FOR UPDATE)
+----
+2
+
+# What is within the FOR UPDATE keeps its type.
+query T
+WITH x AS (SELECT 'q'::regclass AS t FROM q WHERE id = 1 FOR UPDATE) SELECT pg_typeof(t) FROM x
+----
+regclass

@@ -193,9 +193,14 @@ statement error (22023)
 SELECT pg_relation_size('r', 'x')
 
 query TTTT
-SELECT pg_relation_size('r', 'fsm') >= 0, pg_table_size('r') >= 0, pg_total_relation_size('r') >= 0, pg_indexes_size('r') >= 0
+SELECT pg_relation_size('r', 'fsm') >= 0, pg_table_size('r') >= 0, pg_total_relation_size('r') >= pg_table_size('r') + pg_indexes_size('r'), pg_indexes_size('r') >= 0
 ----
 t t t t
+
+query T
+SELECT pg_database_size(123456::oid) IS NULL
+----
+t
 
 query TTTTT
 SELECT pg_advisory_lock(5000000000), pg_advisory_lock(-1), pg_advisory_lock(7, 8), pg_advisory_lock_shared(5), pg_advisory_lock(5000000000)
@@ -274,3 +279,14 @@ RESET default_transaction_read_only
 
 statement ok
 DROP TABLE late
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY
+
+query TTT
+SELECT replace(current_setting('default_transaction_isolation'), ' ', '@'), current_setting('default_transaction_read_only'), (SELECT setting FROM pg_settings WHERE name = 'transaction_read_only')
+----
+repeatable@read on on
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE

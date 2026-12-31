@@ -182,6 +182,7 @@ pub(super) async fn serve_client(
                     sent = send => sent?,
                     // It doesn't read them, so there is no way to say that this is the end.
                     () = &mut terminated => return Ok(()),
+                    _ = idle(idle_since, limit.clone()) => return Ok(()),
                 }
             }
             let read = read_more(socket.get_mut(), &mut buffer);

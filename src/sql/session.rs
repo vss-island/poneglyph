@@ -95,6 +95,8 @@ pub(crate) struct Session {
     can_guess: bool,
     /// Whether it has done so since.
     has_guessed: bool,
+    /// Whether the statement that runs now is one of several in one message.
+    is_in_script: bool,
     numbers: Arc<Numbers>,
     _locks: advisory::OfSession,
     _listening: Listening,
@@ -129,6 +131,8 @@ struct Open {
     savepoints: Vec<Savepoint>,
     /// Started by several statements in one message, instead of BEGIN.
     implicit: bool,
+    /// Whether others can ask for a while which rows it has changed, because it can have several statements.
+    notes_changes: bool,
     failed: bool,
     read_only: bool,
     /// Whether it has read or written rows, so that its isolation level is decided.
@@ -521,6 +525,7 @@ impl Open {
         Self {
             savepoints: Vec::new(),
             implicit,
+            notes_changes: !implicit,
             failed: false,
             read_only: numbers.begins_read_only(),
             has_begun: false,
@@ -709,6 +714,7 @@ impl Session {
             transaction: None,
             can_guess: false,
             has_guessed: false,
+            is_in_script: false,
             named: HashMap::new(),
             cursors: Cursors::default(),
             copy: None,
@@ -774,6 +780,7 @@ impl Session {
     pub fn set_client_number(&self, number: i32) {
         self.numbers.set_client(number);
         self.client.has_locks_of(self.numbers.locks.owner());
+        self.tell_application();
     }
 
     /// Must be called after an error that did not come from this session.
@@ -841,6 +848,7 @@ impl Session {
         let mut outcomes = Vec::new();
         let result = self.run_statements(sql, &mut outcomes).await;
         let result = self.guard(result);
+        self.tell_application();
         if outcomes.is_empty() && result.is_ok() {
             outcomes.push(Outcome::Empty);
         }
@@ -924,9 +932,32 @@ impl Session {
         is_script: bool,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<(), SqlError> {
+        self.is_in_script = is_script;
+        let result = self.run_all_of(statements, is_script, outcomes).await;
+        self.is_in_script = false;
+        if result.is_ok() && self.transaction.is_none() {
+            self.publish();
+        }
+        result
+    }
+
+    async fn run_all_of(
+        &mut self,
+        statements: &[Part<'_>],
+        is_script: bool,
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<(), SqlError> {
         for (index, statement) in statements.iter().enumerate() {
             if is_script && self.transaction.is_none() {
-                self.transaction = Some(Open::new(true, &self.numbers));
+                // `numbers` can still have the settings from before the last statement.
+                self.transaction = Some(Open {
+                    notes_changes: true,
+                    read_only: self.settings.is_read_only(),
+                    ..Open::new(true, &self.numbers)
+                });
+                if index > 0 {
+                    self.client.begins_transaction();
+                }
             }
             let outcome = match statement {
                 Part::Planned(prepared, params) => {
@@ -966,11 +997,14 @@ impl Session {
 
     /// For something that begins now, and has as much time as a statement.
     fn start_interrupt(&self) -> Interrupt {
-        let settings = self.settings();
-        let limit = settings.timeout("statement_timeout");
-        let application = settings.get_set("application_name").unwrap_or_default();
-        let deadline = limit.map(|limit| Instant::now() + limit);
-        self.client.start(deadline, application)
+        let limit = self.settings().timeout("statement_timeout");
+        self.client.start(limit.map(|limit| Instant::now() + limit))
+    }
+
+    /// `pg_stat_activity` shows the name.
+    fn tell_application(&self) {
+        let name = self.settings().get_set("application_name");
+        self.client.is_called(name.unwrap_or_default());
     }
 
     /// The types of parameters, with the labels that they have now.
@@ -1142,7 +1176,9 @@ impl Session {
             Ok(None) => self.run(prepared, params).await,
             Err(e) => Err(e),
         };
-        self.guard(result)
+        let result = self.guard(result);
+        self.tell_application();
+        result
     }
 
     /// Runs a statement, which can be ended if it isn't a part of another one.
@@ -1171,6 +1207,8 @@ impl Session {
         self.numbers.locks.end_statement(self.transaction.is_none());
         if self.transaction.is_none() {
             match &result {
+                // A script that makes a table commits that at once, but it can still fail.
+                Ok(_) if self.is_in_script && !matches!(prepared.plan, Some(Plan::Commit)) => {}
                 Ok(_) => self.publish(),
                 Err(_) => self.numbers.events.go_back(0),
             }
@@ -1407,6 +1445,7 @@ impl Session {
                     .transaction
                     .get_or_insert_with(|| Open::new(false, &self.numbers));
                 open.implicit = false;
+                open.notes_changes = true;
                 open.read_only = match modes.read_only {
                     Some(read_only) if is_new => read_only,
                     given => open.read_only || given == Some(true),
@@ -1756,7 +1795,7 @@ impl Session {
             if self.transaction.is_some() {
                 for row in &rows {
                     let key = advisory::Key::of_row(&table.key_among(&row[hidden..]));
-                    locks.note_row(key, select.is_shared);
+                    locks.note_row_of_several(key, select.is_shared);
                 }
             }
             return Ok(rows);
@@ -2714,12 +2753,6 @@ impl Session {
 
     /// Ends the transaction and makes its writes.
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
-        let receipt = self.commit_and_clear().await?;
-        self.publish();
-        Ok(receipt)
-    }
-
-    async fn commit_and_clear(&mut self) -> Result<CommitReceipt, SqlError> {
         let Some(on_commit) = self.on_commit_afterwards() else {
             return self.commit_writes().await;
         };
@@ -4089,7 +4122,7 @@ impl Open {
                 keys.push((key.clone(), values));
             }
             let mut source = Source::Row(table.clone(), old.into());
-            if !self.implicit {
+            if self.notes_changes {
                 self.locks.0.locks.note_change(&key);
             }
             if let (Some((_, step, number)), Some(work)) = (step, work) {

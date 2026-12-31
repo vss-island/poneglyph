@@ -71,6 +71,10 @@ impl Events {
     pub fn add(&self, event: Event) -> Result<(), SqlError> {
         let mut events = lock(&self.0);
         let (all, bytes) = &mut *events;
+        // Triggers and loops often say the same again. The rest of these is found at the commit.
+        if all.last() == Some(&event) {
+            return Ok(());
+        }
         let size = match &event {
             Event::Notify(notice) => notice.size(),
             _ => 0,
@@ -79,11 +83,8 @@ impl Events {
             let message = "a transaction can't have more than 64 MiB of notifications";
             return Err(SqlError::new("54000", message));
         }
-        // Triggers and loops often say the same again. The rest of these is found at the commit.
-        if all.last() != Some(&event) {
-            *bytes += size;
-            all.push(event);
-        }
+        *bytes += size;
+        all.push(event);
         Ok(())
     }
 

@@ -361,3 +361,19 @@ SELECT stddev(a) OVER (ORDER BY a ROWS (random() * 3)::int PRECEDING) FROM t
 
 statement error (0A000)
 SELECT (date '2024-01-01' + (random() * 3)::int, interval '1 day') OVERLAPS (date '2024-01-01', date '2024-01-02')
+
+# With the names of a WITH around it, the query with FOR UPDATE would find a table instead.
+statement ok
+CREATE TABLE chosen (id integer PRIMARY KEY)
+
+statement error (0A000)
+SELECT a FROM t WHERE a IN (WITH chosen AS (SELECT 1 AS id) SELECT a FROM t WHERE a IN (SELECT a FROM t WHERE a IN (SELECT id FROM chosen) FOR UPDATE))
+
+statement ok
+CREATE TABLE "rows for update 1" (id integer PRIMARY KEY)
+
+statement error (0A000)
+SELECT id FROM "rows for update 1" WHERE id IN (SELECT a FROM t FOR UPDATE)
+
+statement ok
+DROP TABLE chosen, "rows for update 1"

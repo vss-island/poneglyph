@@ -765,7 +765,7 @@ fn plan_as_it_is(
                 select.show_names();
                 Ok(Plan::Select(Arc::new(select)))
             }
-            _ => plan_for_update(query, &Tables::new(catalog), params),
+            _ => plan_for_update(query, true, &Tables::new(catalog), params),
         },
         Sql::Merge(merge) => plan_merge(merge, None, catalog, params),
         Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {

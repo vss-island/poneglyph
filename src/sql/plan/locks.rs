@@ -5,7 +5,9 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{self, VisitMut, VisitorMut};
 
+use super::with::uses;
 use super::{Sql, blank_query};
+use crate::sql::bind::name_of;
 use crate::sql::error::{SqlError, code};
 
 /// Begins the names of the queries that this moves.
@@ -28,6 +30,10 @@ pub(super) fn without_inner_locks(sql: &Sql) -> Option<Sql> {
         }
         _ => return None,
     };
+    // Somebody could have called something the same.
+    if query.to_string().contains(PREFIX) {
+        return None;
+    }
     let mut moved = Moved::default();
     let mut blank = blank_with().with.expect("it has one");
     // The name in it could be that of a table.
@@ -62,9 +68,10 @@ pub(super) fn about_inner_lock(name: &str, e: SqlError) -> SqlError {
 struct Moved {
     count: usize,
     queries: Vec<ast::Cte>,
-    /// How many queries are around this place.
-    depth: usize,
-    /// Whether one of them is a side of a `UNION` or the like, which can't lock.
+    /// The names in the `WITH` of each query around this place.
+    around: Vec<Vec<String>>,
+    /// Whether one of them is a side of a `UNION` or the like, which can't lock, or needs one of those names. It would find a table
+    /// with that name instead.
     is_refused: bool,
 }
 
@@ -90,22 +97,32 @@ impl VisitorMut for Moved {
 
     fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
         self.is_refused |= locks_in_operation(&query.body);
-        if self.depth > 0 && !query.locks.is_empty() {
+        if !self.around.is_empty() && !query.locks.is_empty() {
+            let mut names = self.around.iter().flatten();
+            self.is_refused |= names.any(|name| uses(&*query, name) > 0);
             self.count += 1;
+            let name = format!("{PREFIX}{}", self.count);
+            let reader = blank_query(&format!("SELECT * FROM \"{name}\""));
+            let mut own = std::mem::replace(query, reader);
+            // Those within it come first.
+            let around = std::mem::take(&mut self.around);
+            self.look_in(&mut own);
+            self.around = around;
             let mut with = blank_with();
-            let reader = blank_query(&format!("SELECT * FROM \"{PREFIX}{}\"", self.count));
             let ast::With { cte_tables, .. } = with.with.as_mut().expect("it has one");
             let mut cte = cte_tables.pop().expect("it has one");
-            cte.alias.name = ast::Ident::with_quote('"', format!("{PREFIX}{}", self.count));
-            cte.query = Box::new(std::mem::replace(query, reader));
+            cte.alias.name = ast::Ident::with_quote('"', name);
+            cte.query = Box::new(own);
             self.queries.push(cte);
         }
-        self.depth += 1;
+        let with = query.with.iter().flat_map(|with| &with.cte_tables);
+        let names = with.map(|cte| name_of(&cte.alias.name));
+        self.around.push(names.collect());
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
-        self.depth -= 1;
+        self.around.pop();
         ControlFlow::Continue(())
     }
 }
