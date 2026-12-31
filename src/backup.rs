@@ -23,6 +23,7 @@
 //!
 //! `docs/backup-format.md` describes the files.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,8 +39,8 @@ use crate::ledger::{
 use crate::log::{
     Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, Replay, USUAL_PAYLOAD,
 };
-use crate::numbers::{Lsn, ShardCount, Time};
-use crate::record::{Cut, Entry, LoggedWrite, Record, take};
+use crate::numbers::{AttemptNumber, Lsn, ShardCount, Time};
+use crate::record::{Attempt, Cut, Entry, LoggedWrite, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
 use crate::types::{Error, ShardId};
@@ -642,8 +643,10 @@ impl Backup {
 
         let tables = self.contents.tables.iter();
         let mut kept = Kept {
+            shard,
             cut: Cut::new(self.until),
             tables: tables.filter(|at| **at <= self.until).count(),
+            held: HashMap::new(),
             entries: Vec::new(),
             bytes: 0,
         };
@@ -681,9 +684,13 @@ impl Backup {
 
 /// Collects the records up to a time.
 struct Kept {
+    shard: ShardId,
     cut: Cut,
     /// How many tables there were at that time.
     tables: usize,
+    /// The holds about other tables, with their records. That is fine as long as they aren't made: a transaction can make a
+    /// table and rows, and then be called off.
+    held: HashMap<Attempt, Lsn>,
     entries: Vec<Entry>,
     /// About how long they are in a log.
     bytes: usize,
@@ -694,10 +701,11 @@ impl Replay for Kept {
         if !self.cut.keeps(entry) {
             return Ok(());
         }
+        // Programs from before there were backups could give a row an earlier time than its table, if
+        // the clocks of two shards differed. The next table would get the same number.
+        let mut unknown = None;
         for write in entry.record.writes() {
             self.bytes += write.encoded_len();
-            // Programs from before there were backups could give a row an earlier time than its table, if
-            // the clocks of two shards differed. The next table would get the same number.
             let table = match write {
                 LoggedWrite::InsertRow { key, .. } | LoggedWrite::ChangeRow { key, .. } => {
                     Some(key.table)
@@ -706,11 +714,40 @@ impl Replay for Kept {
                 _ => None,
             };
             if table.is_some_and(|table| table.get() as usize >= self.tables) {
-                return Err(StorageError::Corrupt(format!(
-                    "record {lsn} is about a table that didn't exist at that time. Restore to a time \
-                     a little later or earlier"
-                )));
+                unknown = Some(lsn);
             }
+        }
+        let own = |number| Attempt {
+            coordinator: self.shard,
+            number,
+        };
+        let made = match entry.record {
+            Record::Held { attempt, .. } | Record::Staged { attempt, .. } => {
+                self.held.extend(unknown.map(|lsn| (attempt, lsn)));
+                None
+            }
+            Record::Prepared { .. } => {
+                let attempt = own(AttemptNumber::of_record(lsn));
+                self.held.extend(unknown.map(|lsn| (attempt, lsn)));
+                None
+            }
+            Record::Posted { attempt, .. } => self.held.remove(&attempt),
+            Record::Committed { hold } => self.held.remove(&own(hold)),
+            Record::Released { attempt } => {
+                self.held.remove(&attempt);
+                None
+            }
+            Record::Aborted { hold } => {
+                self.held.remove(&own(hold));
+                None
+            }
+            _ => unknown,
+        };
+        if let Some(lsn) = made {
+            return Err(StorageError::Corrupt(format!(
+                "record {lsn} is about a table that didn't exist at that time. Restore to a time \
+                 a little later or earlier"
+            )));
         }
         self.bytes += 64;
         let mut entry = entry.clone();
@@ -852,6 +889,39 @@ mod tests {
         let on_3 = insert(3).await;
         let on_1 = insert(1).await;
         assert!(on_3 > start + 2 * HOUR && on_1 > on_3);
+    }
+
+    /// Its log has the rows of a table that never came to be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_that_was_called_off_does_not_spoil_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Database::create(dir.path().join("db"), 4).unwrap());
+        let [mut one, mut other] = [(); 2].map(|()| Session::new(database.clone()));
+        let rows = "VALUES (1), (2), (3), (4), (5), (6), (7), (8)";
+        let scripts = [
+            "CREATE TABLE notes (id int PRIMARY KEY)".to_owned(),
+            format!(
+                "BEGIN; CREATE TABLE lost (id int PRIMARY KEY); INSERT INTO lost {rows};
+                 INSERT INTO notes {rows}"
+            ),
+        ];
+        for sql in scripts {
+            assert_eq!(one.run_script(&sql).await.1, None);
+        }
+        let (_, error) = other.run_script("INSERT INTO notes VALUES (5)").await;
+        assert_eq!(error, None);
+        assert!(one.run_script("COMMIT").await.1.is_some());
+
+        let folder = dir.path().join("backup");
+        database.ledger.back_up(&folder).unwrap();
+        let backup = Backup::open(&folder).unwrap();
+        assert_eq!(backup.contents.tables.len(), 1);
+        backup.restore(dir.path().join("new")).unwrap();
+        let restored = Arc::new(Database::open(dir.path().join("new")).unwrap());
+        let mut session = Session::new(restored);
+        // The next table gets the number of the one that was lost.
+        let sql = "CREATE TABLE next (id int PRIMARY KEY); INSERT INTO next VALUES (1)";
+        assert_eq!(session.run_script(sql).await.1, None);
     }
 
     /// Databases from before [`Database::back_up`](crate::Database::back_up) was there can have such rows.
