@@ -2808,3 +2808,25 @@ async fn a_transaction_with_a_new_table_notices_added_columns() {
         one.batch_execute("ROLLBACK").await.unwrap();
     }
 }
+
+/// The planner has names with a zero byte, which would end the text in the message to the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_have_no_names_of_the_planner() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE lists (id int PRIMARY KEY, a int[])";
+    client.batch_execute(sql).await.unwrap();
+    for (sql, expected) in [
+        (
+            "INSERT END lists VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET a[3] = 1",
+            "0A000",
+        ),
+        ("UPDATE lists SET a[1] = 2 b", "42601"),
+        ("UPDATE lists SET a[1] = ()", "42601"),
+        ("UPDATE lists SET a[1] = 1 LIMIT 1", "42601"),
+    ] {
+        let (code, message) = failure(&client, sql).await;
+        assert_eq!(code, expected, "{sql}");
+        assert!(!message.contains("put"), "{sql}: {message}");
+    }
+}
