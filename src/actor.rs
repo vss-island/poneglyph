@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -68,18 +68,41 @@ const MAX_READING_TIME: Duration = Duration::from_millis(2);
 /// How often a shard sends messages again that have got no answer.
 const REMIND: Duration = Duration::from_secs(1);
 
+/// How long the shard of the first row coordinates again after transactions have got in each other's way.
+const CROWDED: Duration = Duration::from_secs(5);
+
 /// Where the answer to a commit goes.
 pub(crate) enum ReplyTo {
     /// A client of this node. It blocks no thread meanwhile.
-    Client(oneshot::Sender<CommitResult>),
+    Client {
+        channel: oneshot::Sender<CommitResult>,
+        /// The shard that coordinates the transaction now. If there is no answer, that is the one that has failed.
+        coordinator: Arc<AtomicU16>,
+    },
     /// Another node.
     Node(Responder),
 }
 
 impl ReplyTo {
+    /// For a transaction that `coordinator` gets.
+    pub fn client(channel: oneshot::Sender<CommitResult>, coordinator: ShardId) -> Self {
+        Self::Client {
+            channel,
+            coordinator: Arc::new(AtomicU16::new(coordinator.0)),
+        }
+    }
+
+    /// Notes that another shard coordinates the transaction from now on. Clients of other nodes don't hear of that, but they
+    /// only give theirs to the shard of the first row, which never passes it on.
+    fn goes_to(&self, shard: ShardId) {
+        if let Self::Client { coordinator, .. } = self {
+            coordinator.store(shard.0, Ordering::Release);
+        }
+    }
+
     fn reply(self, result: CommitResult) {
         match self {
-            Self::Client(channel) => {
+            Self::Client { channel, .. } => {
                 let _ = channel.send(result);
             }
             Self::Node(responder) => responder.respond(Response::Commit(result)),
@@ -122,6 +145,9 @@ pub(crate) struct Places {
     journal: Option<Journal>,
     combiner: Combiner,
     signs: Signs,
+    /// For each shard, until when it only coordinates what begins with one of its rows, in milliseconds since `started`.
+    crowded: Vec<AtomicU64>,
+    started: Instant,
 }
 
 struct Place {
@@ -154,6 +180,33 @@ enum At {
 }
 
 impl Place {
+    /// Gives a transaction to the shard that is here, to coordinate it.
+    fn commit(&self, shard: ShardId, transaction: Transaction, reply_to: ReplyTo) {
+        match &self.at {
+            // A shard that has failed drops the message, and then the client hears why.
+            At::Here(_) if self.is_running || self.failure.is_some() => self.send(Input::Commit {
+                reply_to,
+                transaction,
+            }),
+            // Not worth sending, and it may not even fit into a message.
+            At::Node(_) if is_too_large(&transaction) => {
+                reply_to.reply(Err(Reject::TransactionTooLarge));
+            }
+            At::Node(link) if self.is_running => {
+                let on_response = move |response| {
+                    if let Response::Commit(result) = response {
+                        reply_to.reply(result);
+                    }
+                };
+                link.ask(shard, Request::Commit(transaction), Box::new(on_response));
+            }
+            _ => {
+                // Nothing was sent, so nothing can have happened.
+                reply_to.reply(Err(Reject::ShardUnavailable(shard)));
+            }
+        }
+    }
+
     fn send(&self, input: Input<ReplyTo>) {
         if let At::Here(mailbox) = &self.at {
             if let Some(glass) = &self.glass
@@ -330,6 +383,15 @@ impl Places {
         for output in outputs {
             match output {
                 Output::Reply { to, result } => to.reply(result),
+                Output::Forward {
+                    to,
+                    reply_to,
+                    transaction,
+                } => {
+                    self.note_crowd(from);
+                    reply_to.goes_to(to);
+                    places[usize::from(to.0)].commit(to, transaction, reply_to);
+                }
                 Output::Send { to, at, message } => {
                     let place = &places[usize::from(to.0)];
                     match &place.at {
@@ -575,6 +637,37 @@ impl Places {
         }
     }
 
+    /// The shard that should coordinate a transaction. One on this node saves the way to another one and back.
+    ///
+    /// If clients of several nodes want the same rows, it is the shard of the first one again. Then transactions that have
+    /// these rows in the same order wait for each other in one place.
+    pub fn coordinator(&self, transaction: &Transaction) -> ShardId {
+        let places = self.read();
+        let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
+        let count = count.expect("that many shards");
+        let first = transaction.coordinator(count);
+        let is_here = |shard: &ShardId| {
+            let place = &places[usize::from(shard.0)];
+            place.is_running && matches!(place.at, At::Here(_))
+        };
+        if is_here(&first) {
+            return first;
+        }
+        let some = transaction.writes.iter().take(MAX_WRITES_HERE);
+        let here = some.map(|w| w.shard(count)).find(is_here);
+        let is_free = |shard: &ShardId| {
+            let until = self.crowded[usize::from(shard.0)].load(Ordering::Relaxed);
+            until == 0 || self.started.elapsed().as_millis() as u64 >= until
+        };
+        here.filter(is_free).unwrap_or(first)
+    }
+
+    /// Notes that others got in the way of a transaction that this shard has coordinated.
+    fn note_crowd(&self, shard: ShardId) {
+        let until = (self.started.elapsed() + CROWDED).as_millis() as u64;
+        self.crowded[usize::from(shard.0)].store(until, Ordering::Relaxed);
+    }
+
     /// Commits a transaction on the shard that must coordinate it. If the shard has stopped,
     /// `reply_to` is dropped without an answer.
     ///
@@ -645,31 +738,7 @@ impl Places {
                 return;
             }
         }
-        match &place.at {
-            // A shard that has failed drops the message, and then the client hears why.
-            At::Here(_) if place.is_running || place.failure.is_some() => {
-                place.send(Input::Commit {
-                    reply_to,
-                    transaction,
-                })
-            }
-            // Not worth sending, and it may not even fit into a message.
-            At::Node(_) if is_too_large(&transaction) => {
-                reply_to.reply(Err(Reject::TransactionTooLarge));
-            }
-            At::Node(link) if place.is_running => {
-                let on_response = move |response| {
-                    if let Response::Commit(result) = response {
-                        reply_to.reply(result);
-                    }
-                };
-                link.ask(shard, Request::Commit(transaction), Box::new(on_response));
-            }
-            _ => {
-                // Nothing was sent, so nothing can have happened.
-                reply_to.reply(Err(Reject::ShardUnavailable(shard)));
-            }
-        }
+        place.commit(shard, transaction, reply_to);
     }
 
     /// Asks a shard. If it has stopped, `on_answer` is dropped.
@@ -1594,6 +1663,8 @@ impl ActorSystem {
                 journal,
                 combiner: Combiner::default(),
                 signs: Signs::default(),
+                crowded: shard_count.shards().map(|_| AtomicU64::new(0)).collect(),
+                started: Instant::now(),
             }),
             threads: Mutex::default(),
         };
@@ -1923,6 +1994,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_shard_on_this_node_coordinates_if_there_is_one() {
+        let count = ShardCount::new(3).unwrap();
+        let actors = ActorSystem::start::<File>(Vec::new(), count, Vec::new(), None).unwrap();
+        let places = actors.places();
+        let coordinator = |shards: &[usize]| {
+            let writes = shards.iter().map(|shard| insert(*shard, 1, 1));
+            places.coordinator(&all_of(Vec::from_iter(writes))).0
+        };
+        assert_eq!(coordinator(&[2, 0, 1]), 2);
+        for shard in [0, 1] {
+            let mut places = places.write();
+            (places[shard].at, places[shard].is_running) = (At::Here(channel().0), true);
+        }
+        assert_eq!(coordinator(&[2, 1, 0]), 1);
+        assert_eq!(coordinator(&[0, 1]), 0);
+        assert_eq!(coordinator(&[2]), 2);
+        // Others want the same rows.
+        places.note_crowd(ShardId(1));
+        assert_eq!(coordinator(&[2, 1, 0]), 2);
+        assert_eq!(coordinator(&[2, 0, 1]), 0);
+        assert_eq!(coordinator(&[1, 2]), 1);
+        places.crowded[1].store(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(2));
+        assert_eq!(coordinator(&[2, 1, 0]), 1);
+        // It could not answer.
+        places.write()[1].is_running = false;
+        assert_eq!(coordinator(&[2, 1, 0]), 0);
+        assert_eq!(coordinator(&[2, 1]), 2);
+        assert_eq!(coordinator(&[]), 0);
+    }
+
+    /// Otherwise its client would hear that a shard without problems has failed.
+    #[test]
+    fn a_transaction_that_was_passed_on_knows_which_shard_has_it() {
+        let count = ShardCount::new(2).unwrap();
+        let link = Arc::new(Link::new(2));
+        let links = vec![link.clone()];
+        let actors = ActorSystem::start::<File>(Vec::new(), count, links, None).unwrap();
+        let places = actors.places();
+        let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        places.connected(&link, outgoing.clone(), oneshot::channel().0);
+        places.running_on(&link, &outgoing, &[(ShardId(0), Epoch::FIRST)]);
+        while frames.try_recv().is_ok() {}
+        let (channel, mut reply) = oneshot::channel();
+        let coordinator = Arc::new(AtomicU16::new(1));
+        let output = Output::Forward {
+            to: ShardId(0),
+            reply_to: ReplyTo::Client {
+                channel,
+                coordinator: coordinator.clone(),
+            },
+            transaction: all_of([insert(0, 1, 1), insert(1, 1, 1)]),
+        };
+        places.deliver(ShardId(1), vec![output]);
+        assert!(frames.try_recv().is_ok());
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        places.disconnected(&link, &outgoing);
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        let failed = ShardId(coordinator.load(Ordering::Acquire));
+        assert_eq!(failed, ShardId(0));
+        assert_eq!(places.failure(failed).unwrap(), "node 2 can't be reached");
+    }
+
     /// The news that it has stopped on the old node may come later, or never.
     #[test]
     fn a_shard_that_appears_on_another_node_has_stopped_in_between() {
@@ -2037,7 +2172,12 @@ mod tests {
                 let (channel, reply) = oneshot::channel();
                 let change = all_of([insert(0, 1, 1)]);
                 // Not on this thread, so the actor does it.
-                (system.places()).commit(ShardId(0), change, ReplyTo::Client(channel), false);
+                (system.places()).commit(
+                    ShardId(0),
+                    change,
+                    ReplyTo::client(channel, ShardId(0)),
+                    false,
+                );
                 assert!(reply.blocking_recv().is_err());
             });
         }
@@ -2060,7 +2200,12 @@ mod tests {
                 let change = all_of(Vec::from_iter(
                     (0..count).map(|n| insert(0, 100 * count + n, 1)),
                 ));
-                places.commit(ShardId(0), change, ReplyTo::Client(channel), false);
+                places.commit(
+                    ShardId(0),
+                    change,
+                    ReplyTo::client(channel, ShardId(0)),
+                    false,
+                );
                 reply
             });
             switches[0].store(true, Ordering::SeqCst);
@@ -2153,7 +2298,7 @@ mod tests {
                     places.commit(
                         transaction.coordinator(shard_count),
                         transaction,
-                        ReplyTo::Client(channel),
+                        ReplyTo::client(channel, ShardId(0)),
                         n % 5 > 0,
                     );
                     let Ok(result) = reply.blocking_recv() else {
@@ -2188,7 +2333,12 @@ mod tests {
             for shard in 0..2 {
                 let (channel, reply) = oneshot::channel();
                 let again = all_of([insert(shard.into(), 0, 1)]);
-                places.commit(ShardId(shard), again, ReplyTo::Client(channel), true);
+                places.commit(
+                    ShardId(shard),
+                    again,
+                    ReplyTo::client(channel, ShardId(0)),
+                    true,
+                );
                 assert_eq!(reply.blocking_recv().unwrap().unwrap().duplicates.len(), 1);
             }
         }
@@ -2220,7 +2370,7 @@ mod tests {
                     ]);
                     let (channel, reply) = oneshot::channel();
                     let coordinator = change.coordinator(shard_count);
-                    let reply_to = ReplyTo::Client(channel);
+                    let reply_to = ReplyTo::client(channel, ShardId(0));
                     places.commit(coordinator, change, reply_to, n % 3 > 0);
                     match reply.blocking_recv() {
                         Ok(Ok(_)) => {}
@@ -2254,7 +2404,7 @@ mod tests {
                 ActorSystem::start(failing_shards(&switches), count, Vec::new(), None).unwrap();
             let (channel, reply) = oneshot::channel();
             let transaction = all_of([insert(0, 1, 1), insert(1, 1, 1)]);
-            let reply_to = ReplyTo::Client(channel);
+            let reply_to = ReplyTo::client(channel, ShardId(0));
             (system.places()).commit(ShardId(0), transaction, reply_to, true);
             assert!(reply.blocking_recv().unwrap().is_ok());
             system
@@ -2289,7 +2439,7 @@ mod tests {
             places.commit(
                 transaction.coordinator(ShardCount::new(2).unwrap()),
                 transaction,
-                ReplyTo::Client(channel),
+                ReplyTo::client(channel, ShardId(0)),
                 can_wait,
             );
             reply.blocking_recv().ok()
@@ -2317,7 +2467,12 @@ mod tests {
                 let before: Vec<_> = states.iter().map(has).collect();
                 let (channel, reply) = oneshot::channel();
                 let change = all_of([insert(0, 5, 1), insert(1, 5, 2)]);
-                places.commit(ShardId(0), change, ReplyTo::Client(channel), false);
+                places.commit(
+                    ShardId(0),
+                    change,
+                    ReplyTo::client(channel, ShardId(0)),
+                    false,
+                );
                 std::thread::sleep(Duration::from_millis(20));
                 assert_eq!(states.iter().map(has).collect::<Vec<_>>(), before);
                 (before, reply)
@@ -2353,7 +2508,7 @@ mod tests {
             };
             let (channel, reply) = oneshot::channel();
             let mut inputs = Some(vec![Input::Commit {
-                reply_to: ReplyTo::Client(channel),
+                reply_to: ReplyTo::client(channel, ShardId(0)),
                 transaction: all_of([insert(1, 6, 1)]),
             }]);
             while let Some(refused) = inputs {

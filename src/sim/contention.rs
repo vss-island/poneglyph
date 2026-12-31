@@ -32,18 +32,20 @@ impl Cluster {
         for inbox in &mut self.inboxes {
             inbox.push_back(Input::PeerStopped(stopped));
         }
-        let shard_count = self.shard_count();
+        let coordinators = &self.coordinators;
         self.unanswered
-            .retain(|_, t| t.coordinator(shard_count) != stopped);
+            .retain(|token, _| coordinators[*token] != stopped);
     }
 }
 
 /// Transactions that share keys send each other back to the start. That must come to an end.
 #[test]
 fn contended_keys_do_not_keep_transactions_going_in_circles() {
+    let mut forwarded = 0;
     for seed in 0..300 {
         println!("seed {seed}"); // Shown only if the test fails.
         let mut c = Cluster::new(seed, 2 + seed as usize % 6);
+        c.goes_anywhere = seed % 2 == 0;
         for _ in 0..100 {
             let transaction = c.contended_transaction();
             c.submit(transaction);
@@ -55,9 +57,11 @@ fn contended_keys_do_not_keep_transactions_going_in_circles() {
             steps += 1;
             assert!(steps < 20_000, "the shards never finish");
         }
+        forwarded += c.forwarded;
         c.drain();
         c.check_settled();
     }
+    assert!(forwarded > 100, "{forwarded} went to another shard");
 }
 
 /// If everything happens in a regular order, a few of them can send each other back forever, unless
@@ -67,6 +71,7 @@ fn a_regular_order_does_not_keep_them_going_in_circles_either() {
     let mut rested = 0;
     for seed in seeds(20_000) {
         let mut c = Cluster::new(seed, 2 + seed as usize % 3);
+        c.goes_anywhere = seed % 2 == 0;
         for _ in 0..3 + seed % 4 {
             let transaction = c.contended_transaction();
             c.submit(transaction);
@@ -94,12 +99,13 @@ fn a_regular_order_does_not_keep_them_going_in_circles_either() {
 /// left waiting, and everything must be whole after a restart.
 #[test]
 fn a_shard_that_stops_at_any_time_hangs_nobody() {
-    let (mut stops, mut posted) = (0, 0);
+    let (mut stops, mut posted, mut forwarded) = (0, 0, 0);
     for seed in 0..500 {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::new(seed, shards);
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         let failing = c.rng.below(shards as u64) as usize;
         let operations = 1 + c.rng.below(40);
         c.set_shard_fuse(failing, &Countdown::new(Fault::Crash, operations));
@@ -124,7 +130,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                         0 => c.random_transaction(),
                         _ => c.contended_transaction(),
                     };
-                    let coordinator = transaction.coordinator(c.shard_count());
+                    let coordinator = c.coordinator(&transaction);
                     if live(coordinator.0 as usize) {
                         c.submit(transaction);
                     }
@@ -156,6 +162,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
             }
         }
         assert!(c.unanswered.is_empty(), "a client never got its answer");
+        forwarded += c.forwarded;
         assert_eq!(answered.load(Ordering::Relaxed), asked, "a read never ran");
 
         c.set_shard_fuse(failing, &None);
@@ -168,6 +175,6 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         posted += c.acknowledged.len();
     }
     // Guards against a change that quietly stops this from testing anything.
-    println!("{stops} stopped, {posted} rows");
-    assert!(stops > 400 && posted > 3_000);
+    println!("{stops} stopped, {posted} rows, {forwarded} went to another shard");
+    assert!(stops > 400 && posted > 3_000 && forwarded > 100);
 }

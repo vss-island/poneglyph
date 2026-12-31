@@ -293,6 +293,7 @@ fn a_row_is_there_as_long_as_others_refer_to_it() {
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         let mut deleters = [(); 2].map(|()| Deleter::default());
         let mut made = 0;
         for _ in 0..600 {

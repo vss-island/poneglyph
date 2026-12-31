@@ -39,7 +39,7 @@ impl Cluster {
             match self.rng.below(5) {
                 0 | 1 if step <= 150 => {
                     let transaction = self.random_transaction();
-                    let coordinator = transaction.coordinator(self.shard_count());
+                    let coordinator = self.coordinator(&transaction);
                     if live(coordinator.0 as usize) {
                         self.submit(transaction);
                     }
@@ -84,6 +84,7 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
         let shards = 1 + seed as usize % 3;
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 5));
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         c.is_looking = false;
         for _ in 0..8 {
             let failing = c.rng.below(shards as u64) as usize;

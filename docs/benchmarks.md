@@ -279,6 +279,9 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 - **Rows by an index are often near each other.** Then a scan goes from one to the next, and only the others are searched.
 - **Several places in an index are read in their order.** Those next to each other become one, such as the customers 7 and 8, and a scan
   goes on to one that is near. If they are further apart, each shard has to search its own index for each, where Postgres has only one index.
+- **The first rows for each of many values** are read without the others, such as the latest entries of each account. For 1,000 accounts with 100 entries
+  each, a `LATERAL` query of the latest 3 takes 10 ms instead of 60, and a subquery of the latest one 4.3 ms instead of 54. That is
+  still more than the 2.6 and 2.0 ms of Postgres, because each of the four shards looks for the first ones of its own.
 - **`UNION` puts rows straight from each shard into the set of all,** if a side only reads a table.
 - **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.
 - **A query of a whole table remembers that it was large.** Before, each one first tried for 1 ms to read it in one go.
@@ -366,6 +369,13 @@ Two changes brought the last part of that. Compared with a release from right be
 - The threads of clients look at a leading copy themselves, and the thread that receives a question of another node answers it.
 - An `UPDATE` by key in a transaction finds its row in the copy on its own node, if that is recent enough. Not with other conditions, with
   `RETURNING`, or after `FOR UPDATE`: see [how it works](how-it-works.md).
+
+Two more came later. With the same delay, a payment with two `UPDATE`s by one client that uses psycopg took 4.8 to 6.0 ms if one of its rows or both
+belonged to a shard that another node leads, and now takes 2.6 to 3.9 ms. With `pgbench`, that is only about 3% more payments.
+
+- A shard on the client's own node coordinates the `COMMIT`, if the transaction has a row there. Before, it was always the shard of the first row.
+- Clients such as psycopg send a small number as a `smallint`, also for a `bigint` key. That now takes the same short ways as a `bigint`. On one
+  node, an `UPDATE` by key in a transaction from Python so takes 60 µs instead of 85. In Postgres it is 58.
 
 ## Indexes
 

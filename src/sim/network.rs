@@ -275,9 +275,9 @@ impl Cluster {
         }
         let rng = &mut self.rng;
         self.inboxes[shard].retain(|i| matches!(i, Input::Peer { .. }) && rng.below(2) == 0);
-        let shard_count = self.shard_count();
+        let coordinators = &self.coordinators;
         self.unanswered
-            .retain(|_, t| t.coordinator(shard_count).0 as usize != shard);
+            .retain(|token, _| coordinators[*token].0 as usize != shard);
     }
 
     /// Lets a shard handle something, but takes that back. That is what happens if the node with the
@@ -362,6 +362,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::with_memory(seed, shards, 1_000 << (seed % 6));
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         // Shards can notice that another one is away, or messages just disappear.
         let notices = seed % 2 == 0;
         // What each shard has been told, by its number and that of the other shard.

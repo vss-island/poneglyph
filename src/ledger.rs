@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -343,13 +343,14 @@ impl Ledger {
         can_wait: bool,
     ) -> Result<CommitReceipt, Error> {
         let (shard, changed, reply) = self.start_commit(transaction, can_wait);
-        self.end_commit(shard, changed, reply.await.ok())
+        let reply = reply.await.ok();
+        self.end_commit(&shard, changed, reply)
     }
 
     /// The same for a thread that can wait.
     pub(crate) fn commit_and_wait(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
         let (shard, changed, reply) = self.start_commit(transaction, true);
-        self.end_commit(shard, changed, reply.blocking_recv().ok())
+        self.end_commit(&shard, changed, reply.blocking_recv().ok())
     }
 
     fn start_commit(
@@ -357,21 +358,26 @@ impl Ledger {
         transaction: Transaction,
         can_wait: bool,
     ) -> (
-        ShardId,
+        Arc<AtomicU16>,
         Option<Changed>,
         oneshot::Receiver<Result<CommitReceipt, Reject>>,
     ) {
-        let shard = transaction.coordinator(self.shard_count());
+        let shard = self.places().coordinator(&transaction);
         let has_copies = self.places().has_copies();
         let changed = has_copies.then(|| Changed::by(&transaction, &self.recent));
         let (channel, reply) = oneshot::channel();
-        self.send(shard, transaction, ReplyTo::Client(channel), can_wait);
-        (shard, changed, reply)
+        let coordinator = Arc::new(AtomicU16::new(shard.0));
+        let reply_to = ReplyTo::Client {
+            channel,
+            coordinator: coordinator.clone(),
+        };
+        self.send(shard, transaction, reply_to, can_wait);
+        (coordinator, changed, reply)
     }
 
     fn end_commit(
         &self,
-        shard: ShardId,
+        coordinator: &AtomicU16,
         changed: Option<Changed>,
         reply: Option<Result<CommitReceipt, Reject>>,
     ) -> Result<CommitReceipt, Error> {
@@ -384,7 +390,10 @@ impl Ledger {
             };
             self.recent.note(&changed, at);
         }
-        let result = reply.ok_or_else(|| self.unavailable(shard))?;
+        let result = reply.ok_or_else(|| {
+            // Another shard can have taken it over meanwhile.
+            self.unavailable(ShardId(coordinator.load(Ordering::Acquire)))
+        })?;
         let receipt = result.map_err(Error::Rejected)?;
         self.saw(receipt.posted_at);
         Ok(receipt)
@@ -392,11 +401,11 @@ impl Ledger {
 
     /// The same, but nobody hears of the outcome.
     pub(crate) fn commit_unseen(&self, transaction: Transaction) {
-        let shard = transaction.coordinator(self.shard_count());
+        let shard = self.places().coordinator(&transaction);
         self.send(
             shard,
             transaction,
-            ReplyTo::Client(oneshot::channel().0),
+            ReplyTo::client(oneshot::channel().0, shard),
             false,
         );
     }

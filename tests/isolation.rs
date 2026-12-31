@@ -670,6 +670,8 @@ fn serializable_transactions_are_like_one_after_the_other() {
 
 /// Statements that read `t` in all kinds of ways. The result of each depends on row 2 and on whether there is a row 3.
 const WAYS_TO_READ: &[&str] = &[
+    "SELECT (SELECT id FROM t WHERE g = x ORDER BY id DESC LIMIT 1) FROM generate_series(0, 5) x",
+    "SELECT * FROM generate_series(0, 5) x CROSS JOIN LATERAL (SELECT n FROM t WHERE g = x ORDER BY id LIMIT 9) t",
     "SELECT * FROM t WHERE id IN (2, 3)",
     "SELECT * FROM t WHERE id > 1",
     "SELECT * FROM t WHERE g = 1",
@@ -759,6 +761,45 @@ fn every_way_to_read_is_checked_at_the_commit() {
 
 fn database_in(dir: &tempfile::TempDir, shards: u16) -> Arc<Database> {
     Arc::new(Database::create(dir.path().join("db"), shards).unwrap())
+}
+
+/// The latest rows of each account come from an index, and the other rows aren't read. An account without rows has to stay so.
+#[test]
+fn looks_for_the_latest_rows_of_each_account_notice_new_ones() {
+    let read = "SELECT * FROM generate_series(4, 9) a CROSS JOIN LATERAL \
+                (SELECT id FROM t WHERE k = a ORDER BY id DESC LIMIT 1) t";
+    for (change, matters) in [
+        ("INSERT INTO t VALUES (8, 5)", true), // The first one of this account.
+        ("INSERT INTO t VALUES (8, 4)", true),
+        ("INSERT INTO t VALUES (8, 20)", false),
+        ("DELETE FROM t WHERE id = 2", true),
+        ("UPDATE t SET k = 7 WHERE id = 3", true),
+        ("DELETE FROM t WHERE id = 3", false),
+    ] {
+        for shards in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = database_in(&dir, shards);
+            let mut reader = database.connect().unwrap();
+            let mut writer = database.connect().unwrap();
+            writer
+                .run(
+                    "CREATE TABLE t (id int PRIMARY KEY, k int); CREATE INDEX ON t (k); \
+                     CREATE TABLE log (n int); INSERT INTO t VALUES (1, 4), (2, 4), (3, 20)",
+                )
+                .unwrap();
+            reader.run("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+            reader.run(read).unwrap();
+            writer.run(change).unwrap();
+            reader.run("INSERT INTO log VALUES (0)").unwrap();
+            let result = reader.run("COMMIT").map(|_| ());
+            let expected = match matters {
+                true => Err(CONFLICT.to_string()),
+                false => Ok(()),
+            };
+            let code = result.map_err(|e| e.code.to_string());
+            assert_eq!(code, expected, "{change}");
+        }
+    }
 }
 
 /// A row can also enter or leave an index with a condition, without a change of the values in it.

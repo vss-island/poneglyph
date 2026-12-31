@@ -1056,6 +1056,7 @@ impl<'a> Join<'a> {
             limit: None,
             offset: None,
             subqueries: Vec::new(),
+            first_of_each: None,
             with: Vec::new(),
         };
         // One more shows that there are too many.

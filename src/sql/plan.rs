@@ -459,6 +459,18 @@ pub(crate) struct Select {
     /// the rest.
     #[serde(skip)]
     pub subqueries: Vec<Subquery>,
+    /// Not all rows are needed, see there.
+    #[serde(skip)]
+    pub first_of_each: Option<Arc<FirstOfEach>>,
+}
+
+/// Of all rows with the same values in some columns, only the first ones are needed. The others may come too.
+#[derive(Clone, Debug)]
+pub(crate) struct FirstOfEach {
+    pub columns: Vec<usize>,
+    /// What decides about which ones are first, by the columns of the table. Without it, any will do.
+    pub order: Vec<Order>,
+    pub most: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -75,7 +75,7 @@ COMMIT;
 | | |
 | --- | --- |
 | Start | [Install](docs/start/install.md), [your first ledger](docs/start/first-ledger.md), [connect your application](docs/start/connect.md) |
-| Guides | [Design your tables](docs/guides/design-tables.md), [transactions and retries](docs/guides/transactions.md), [ledger recipes](docs/guides/ledger-recipes.md), [change tables in use](docs/guides/change-tables.md) |
+| Guides | [Design your tables](docs/guides/design-tables.md), [transactions and retries](docs/guides/transactions.md), [ledger template](docs/guides/ledger-template.md), [ledger recipes](docs/guides/ledger-recipes.md), [change tables in use](docs/guides/change-tables.md) |
 | SQL | [What is supported](docs/sql/support.md), [types](docs/sql/types.md), [functions](docs/sql/functions.md), [queries](docs/sql/queries.md), [changes](docs/sql/changes.md), [constraints](docs/sql/constraints.md), [indexes](docs/sql/indexes.md), [errors](docs/sql/errors.md), [limits](docs/sql/limits.md) |
 | Run it | [Command line](docs/run/command-line.md), [passwords and encryption](docs/run/passwords.md), [several machines](docs/run/cluster.md), [backups](docs/run/backups.md), [when something goes wrong](docs/run/troubleshooting.md) |
 | In Rust | [The library](docs/rust.md) |

@@ -11,8 +11,8 @@
 //!
 //! # Transactions across shards
 //!
-//! Each row is on the shard that its key belongs to, which knows whether the key is taken. The shard of
-//! the first write coordinates.
+//! Each row is on the shard that its key belongs to, which knows whether the key is taken. One of
+//! these shards coordinates, best one on the client's node.
 //!
 //! 1. The coordinator checks its part, holds it in memory and sends every other shard its part.
 //! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.
@@ -40,6 +40,10 @@
 //! go of its holds and starts again as the later one. So nobody waits in a circle. When a hold ends,
 //! the parts of other shards that wait for it go before new transactions, so that starting again
 //! comes to an end too.
+//!
+//! That needs one place where they wait. Clients of different nodes prefer different coordinators for the same rows, and those of
+//! one node could wait or be sent back for as long as others keep coming. So a coordinator that isn't on the shard of the first
+//! write hands the transaction over to that one as soon as another transaction is in the way, see [`Output::Forward`].
 //!
 //! Across several shards it may not. Transactions with the same keys and different coordinators can
 //! send each other back again and again, if their messages keep arriving in the same order. So one
@@ -516,7 +520,7 @@ impl<S: Storage, T> Shard<S, T> {
         self.take_in(inputs, now)?;
         let is_for_member = |output: &mut Output<T>| match output {
             Output::Send { to, .. } => is_member(*to),
-            Output::Reply { .. } => false,
+            Output::Reply { .. } | Output::Forward { .. } => false,
         };
         Ok(self.outputs.extract_if(.., is_for_member).collect())
     }

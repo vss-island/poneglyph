@@ -127,7 +127,7 @@ pub(crate) type TellTime = Box<dyn FnOnce(Time) + Send + Sync>;
 
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
-    /// Must be sent to [`Transaction::coordinator`].
+    /// Best goes to a shard that the transaction writes to, see `Places::coordinator`.
     Commit {
         reply_to: T,
         transaction: Transaction,
@@ -167,10 +167,17 @@ pub(crate) enum Output<T> {
         at: Time,
         message: PeerMessage,
     },
+    /// Another shard should coordinate this transaction, because it has come in the way of others here. It was called off, so
+    /// it is as if this shard had never got it.
+    Forward {
+        to: ShardId,
+        reply_to: T,
+        transaction: Transaction,
+    },
 }
 
 impl Transaction {
-    /// Retries go to the same shard as the original, so it can recognise them.
+    /// The shard that coordinates, unless one on the client's node can do it.
     pub(crate) fn coordinator(&self, shard_count: ShardCount) -> ShardId {
         let first = self.writes.first();
         first.map_or(ShardId(0), |w| w.shard(shard_count))

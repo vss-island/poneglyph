@@ -106,6 +106,7 @@ struct Machines {
 impl Machines {
     fn new(seed: u64, shards: usize, memory: usize) -> Self {
         let mut c = Cluster::with_memory(seed, shards, memory);
+        c.goes_anywhere = goes_anywhere(seed);
         for shard in &mut c.shards {
             shard.close_log().unwrap(); // Only a log without copies has space ahead.
         }
@@ -556,7 +557,9 @@ impl Machines {
                 }
                 Event::Says(outputs) => {
                     for output in &outputs {
-                        if let Output::Reply { to, .. } = output {
+                        if let Output::Reply { to, .. } | Output::Forward { reply_to: to, .. } =
+                            output
+                        {
                             self.groups[shard].copies[i].tokens.remove(to);
                         }
                     }

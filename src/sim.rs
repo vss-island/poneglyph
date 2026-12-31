@@ -350,6 +350,12 @@ struct Cluster {
     /// Goes up when a shard is replaced.
     epochs: Vec<Epoch>,
     sent: Vec<Transaction>,
+    /// The shard that each of them went to.
+    coordinators: Vec<ShardId>,
+    /// How often one has handed a transaction over to another.
+    forwarded: usize,
+    /// Whether any shard of a transaction can be its coordinator, and not only the one of the first write.
+    goes_anywhere: bool,
     unanswered: HashMap<Token, Transaction>,
     answers: HashMap<Token, Result<CommitReceipt, Reject>>,
     /// Rows that a client was told are there for good, with the time it was given.
@@ -422,6 +428,9 @@ impl Cluster {
             recovered: Vec::new(),
             epochs: vec![Epoch::FIRST; shard_count],
             sent: Vec::new(),
+            coordinators: Vec::new(),
+            forwarded: 0,
+            goes_anywhere: false,
             unanswered: HashMap::new(),
             answers: HashMap::new(),
             acknowledged: BTreeMap::new(),
@@ -511,6 +520,30 @@ impl Cluster {
                     let sent = self.unanswered.remove(&to).expect("one reply per request");
                     self.answers.insert(to, result.clone());
                     self.on_reply(&sent, result);
+                }
+                Output::Forward {
+                    to,
+                    reply_to,
+                    transaction,
+                } => {
+                    assert_eq!(transaction, self.unanswered[&reply_to]);
+                    self.coordinators[reply_to] = to;
+                    self.forwarded += 1;
+                    if self.stopped == Some(to) {
+                        let result = Err(Reject::ShardUnavailable(to));
+                        self.deliver(
+                            from,
+                            vec![Output::Reply {
+                                to: reply_to,
+                                result,
+                            }],
+                        );
+                        continue;
+                    }
+                    self.inboxes[to.0 as usize].push_back(Input::Commit {
+                        reply_to,
+                        transaction,
+                    });
                 }
             }
         }
@@ -618,6 +651,18 @@ impl Cluster {
         self.inboxes[shard.0 as usize].push_back(input);
     }
 
+    /// The shard that a transaction goes to if it is sent next.
+    fn coordinator(&self, transaction: &Transaction) -> ShardId {
+        let count = self.shard_count();
+        let first = transaction.coordinator(count);
+        if !self.goes_anywhere {
+            return first;
+        }
+        let nth = self.sent.len() * 7 / 5 % transaction.writes.len().max(1);
+        let write = transaction.writes.get(nth);
+        write.map_or(first, |w| w.shard(count))
+    }
+
     /// The input for a new transaction, and the shard that gets it.
     fn send(&mut self, mut transaction: Transaction) -> (ShardId, Input<Token>) {
         for write in &transaction.writes {
@@ -630,10 +675,11 @@ impl Cluster {
                 until.or_insert(Time::MAX);
             }
         }
+        let shard = self.coordinator(&transaction);
+        self.coordinators.push(shard);
         let token = self.sent.len();
         self.sent.push(transaction.clone());
         self.unanswered.insert(token, transaction.clone());
-        let shard = transaction.coordinator(self.shard_count());
         let input = Input::Commit {
             reply_to: token,
             transaction,
@@ -646,7 +692,7 @@ impl Cluster {
         let count = self.shard_count();
         let ids = transactions.iter().flat_map(|t| {
             let ids = t.writes.iter().map(|w| w.shard(count));
-            ids.chain([t.coordinator(count)])
+            ids.chain([t.coordinator(count)]) // It has no writes perhaps.
         });
         let ids: BTreeSet<_> = ids.collect();
         for shard in &ids {
@@ -1350,6 +1396,11 @@ fn has_jobs(seed: u64) -> bool {
     (seed / 24) % 2 == 1
 }
 
+/// Whether the transactions of a simulation have any of their shards as coordinator.
+fn goes_anywhere(seed: u64) -> bool {
+    (seed / 12).is_multiple_of(2)
+}
+
 /// The seeds to try. Follows the same variables as `tests/common`.
 fn seeds(count: u64) -> Range<u64> {
     let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
@@ -1369,6 +1420,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         // From a few rows to a few hundred.
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 8));
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         for _ in 0..12 {
             c.run_until_crash();
             if c.rng.below(3) == 0 {
