@@ -16,6 +16,8 @@ pub(crate) struct Pending<T> {
     pub(super) duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
+    /// The writes that aren't in `writes` any more, because they are in `duplicates` or `repeated`.
+    left_out: Part,
     must_be_new: Positions,
     pub(super) votes: Votes,
     /// How often another shard has sent this back to start again.
@@ -78,7 +80,7 @@ impl<T> Pending<T> {
             return Err((reply_to, Reject::TransactionTooLarge));
         }
         let mut writes = Vec::<(usize, Write)>::with_capacity(transaction.len());
-        let mut repeated = Vec::new();
+        let (mut repeated, mut left_out) = (Vec::new(), Part::new());
         // Where the first write of each key is in `writes`. Many rows often come in the order of their keys, and as long as
         // they do, none of them can be there twice, and this stays empty.
         let mut first = KeyMap::<Key, usize>::new();
@@ -123,6 +125,7 @@ impl<T> Pending<T> {
                     (earlier, write) => earlier == write,
                 } {
                     repeated.push((index, earlier.0));
+                    left_out.push((index, write));
                 } else {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 }
@@ -138,6 +141,7 @@ impl<T> Pending<T> {
             writes,
             duplicates: Vec::new(),
             repeated,
+            left_out,
             must_be_new: transaction.must_be_new,
             steps: transaction.steps,
             unreferenced: transaction.unreferenced,
@@ -178,6 +182,35 @@ impl<T> Pending<T> {
         self.writes.sort_by_key(|(index, _)| *index);
     }
 
+    /// The shard of the first write, if that isn't the `current` one. That includes writes that were left out, so that it is
+    /// always the same shard, and a transaction can't go back and forth.
+    pub(super) fn better_coordinator(
+        &self,
+        current: ShardId,
+        shard_count: ShardCount,
+    ) -> Option<ShardId> {
+        let all = self.writes.iter().chain(&self.left_out);
+        let (_, first) = all.min_by_key(|(index, _)| *index)?;
+        Some(first.shard(shard_count)).filter(|first| *first != current)
+    }
+
+    /// Gives the transaction back as it came. Whoever gets it finds out again what to leave out.
+    pub(super) fn into_transaction(mut self) -> (T, Transaction) {
+        if !self.left_out.is_empty() {
+            self.writes.append(&mut self.left_out);
+            self.writes.sort_by_key(|(index, _)| *index);
+        }
+        let transaction = Transaction {
+            writes: self.writes.into_iter().map(|(_, write)| write).collect(),
+            must_be_new: self.must_be_new,
+            steps: self.steps,
+            unreferenced: self.unreferenced,
+            versions: self.versions,
+            after: self.after,
+        };
+        (self.reply_to, transaction)
+    }
+
     /// Leaves out writes that were already made, unless they had to be new.
     pub(super) fn leave_out(&mut self, duplicates: Vec<Duplicate>) -> Result<(), Reject> {
         let mut indexes = duplicates.iter().map(|d| d.index);
@@ -188,7 +221,12 @@ impl<T> Pending<T> {
         let mut new: BTreeMap<usize, Duplicate> =
             duplicates.into_iter().map(|d| (d.index, d)).collect();
         new.retain(|index, _| !known.contains(index));
-        self.writes.retain(|(index, _)| !new.contains_key(index));
+        if !new.is_empty() {
+            let writes = std::mem::take(&mut self.writes).into_iter();
+            let (made, left) = writes.partition(|(index, _)| new.contains_key(index));
+            self.writes = left;
+            self.left_out.extend::<Part>(made);
+        }
         self.duplicates.extend(new.into_values());
         Ok(())
     }
@@ -270,6 +308,21 @@ mod tests {
                     pending.put_back(parts.into_values());
                     assert_eq!(pending.writes, before);
                     assert_eq!(pending.len(), repeated.iter().filter(|is| !**is).count());
+                    // Another shard gets all of it, also what is already there.
+                    if !must_be_new {
+                        let there = before.iter().filter(|_| random.below(3) == 0);
+                        let there = there.map(|(index, _)| Duplicate {
+                            index: *index,
+                            posted_at: Time::new(1),
+                        });
+                        pending.leave_out(there.collect()).unwrap();
+                    }
+                    let to = writes[0].shard(count);
+                    for shard in count.shards() {
+                        let better = pending.better_coordinator(shard, count);
+                        assert_eq!(better, (shard != to).then_some(to));
+                    }
+                    assert_eq!(pending.into_transaction().1.writes, writes);
                 }
             }
         }

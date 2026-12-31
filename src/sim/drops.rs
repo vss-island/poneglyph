@@ -487,7 +487,7 @@ fn check(c: &Cluster, clients: &Clients) {
             if let (Ok(receipt), Some(used)) = (answer, used)
                 && *used < wait.version
             {
-                let shard = transaction.coordinator(c.shard_count());
+                let shard = c.coordinators[*token];
                 assert!(
                     receipt.posted_at <= clocks[usize::from(shard.0)],
                     "{transaction:?} came later than all that was held"
@@ -587,11 +587,12 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
     let (mut tables, mut void, mut garbage, mut kept) = (0, 0, 0, 0);
     let (mut waited, mut refused, mut numbered) = (0, [0; 2], [0; 2]);
     let reads = Arc::new([const { AtomicUsize::new(0) }; 2]);
-    for seed in seeds(400) {
+    for seed in seeds(440) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
         c.has_jobs = has_jobs(seed);
+        c.goes_anywhere = goes_anywhere(seed);
         let first = (0..FIRST).map(|n| Write::CreateTable {
             number: None,
             name: format!("first{n}").into(),

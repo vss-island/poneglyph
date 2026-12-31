@@ -51,6 +51,7 @@ fn wanted(select: &Select, table: &Table, params: &[Value]) -> Option<Wanted> {
         limit,
         offset: None,
         subqueries,
+        first_of_each: None,
     } = select
     else {
         return None;
@@ -116,6 +117,15 @@ fn known_value<'a>(
         (Expr::Column(column), value) | (value, Expr::Column(column)) => (*column, value),
         _ => return None,
     };
+    // Many clients send a small number as a small type. It is the same value in a larger one.
+    let mut value = value;
+    while let Expr::Cast(e, from, to) = value
+        && from.is_integer()
+        && to.is_integer()
+        && value.cannot_fail()
+    {
+        value = e;
+    }
     let value = match value {
         Expr::Const(value) => value,
         Expr::Param(number) => &params[*number],
@@ -550,4 +560,36 @@ fn look_by_index(
         rows.truncate(limit);
     }
     Some(rows.into_iter().map(|(_, row)| row).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::testing::{select, shop};
+    use super::*;
+
+    /// psycopg sends 5 as a smallint, for example.
+    #[test]
+    fn a_key_of_a_smaller_type_is_known() {
+        let params = [Value::Int(5)];
+        for (key, is_known) in [
+            ("$1", true),
+            ("$1::smallint", true),
+            ("$1::smallint::int", true),
+            ("5::smallint", true),
+            // It can fail, or be another value.
+            ("$1::bigint::smallint", false),
+            ("$1::numeric", false),
+            ("$1::smallint + 1", false),
+        ] {
+            let sql = format!("SELECT day FROM sales WHERE shop = {key}");
+            let select = select(&sql, &shop());
+            let Relation::Table(table) = &select.tables[0] else {
+                panic!("{select:?}");
+            };
+            let wanted = wanted(&select, table, &params);
+            let values = wanted.filter(|w| !w.has_more).map(|w| w.values);
+            let found = values.is_some_and(|values| values.contains(&params[0]));
+            assert_eq!(found, is_known, "{sql}");
+        }
+    }
 }

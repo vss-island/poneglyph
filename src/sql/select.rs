@@ -525,6 +525,7 @@ pub(super) fn next_rows(
         hidden: HashSet::new(),
         is_whole: false,
         needs_index: false,
+        first_of_each: None,
         interrupt: Interrupt::current(),
     };
     let parts = db.ledger.ask_each(vec![(shard, Arc::new(scan))]);
@@ -1166,6 +1167,8 @@ fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
 struct Places {
     /// See [`Scan::direction`].
     direction: Option<Direction>,
+    /// See [`Scan::first_of_each`].
+    first_of_each: Option<(usize, Direction)>,
     /// What the transaction has written itself.
     own_part: PartResult,
     shards: BTreeMap<ShardId, Vec<Access>>,
@@ -1192,6 +1195,7 @@ impl Places {
         let Choice {
             accesses,
             direction,
+            first_of_each,
             ..
         } = choose_places(table, select, needed, lookup);
         for access in accesses {
@@ -1248,6 +1252,7 @@ impl Places {
         }
         Ok(Self {
             direction,
+            first_of_each,
             own_part: own_part.finish(),
             shards,
             hidden,
@@ -1289,6 +1294,7 @@ impl Places {
                 hidden: self.hidden.remove(&shard).unwrap_or_default(),
                 is_whole,
                 needs_index: false,
+                first_of_each: self.first_of_each,
                 interrupt: interrupt.clone(),
             };
             (shard, Arc::new(scan))
@@ -1327,6 +1333,7 @@ impl Select {
             limit: None,
             offset: None,
             subqueries: Vec::new(),
+            first_of_each: None,
         }
     }
 

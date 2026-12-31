@@ -62,6 +62,10 @@ impl<S: Storage, T> Shard<S, T> {
             }
             Err(Problem::HeldBy(other)) => other,
         };
+        // Here, the parts of other shards would always go first.
+        let Some(pending) = self.hand_over(pending) else {
+            return Ok(());
+        };
         let coordinator = wait_for.coordinator;
         if self.stopped_peers.contains(&coordinator) {
             let reject = Reject::ShardUnavailable(coordinator);
@@ -134,6 +138,20 @@ impl<S: Storage, T> Shard<S, T> {
         }
         self.pending.insert(hold, pending);
         Ok(())
+    }
+
+    /// Gives a transaction that has to wait for another one to the shard of its first write. Returns it if it has to stay here.
+    fn hand_over(&mut self, pending: Pending<T>) -> Option<Pending<T>> {
+        let Some(to) = pending.better_coordinator(self.id, self.shard_count) else {
+            return Some(pending);
+        };
+        let (reply_to, transaction) = pending.into_transaction();
+        self.outputs.push(Output::Forward {
+            to,
+            reply_to,
+            transaction,
+        });
+        None
     }
 
     /// Answers the client. `Ok` holds the time of the commit, or `None` if nothing was left to do.
@@ -293,6 +311,12 @@ impl<S: Storage, T> Shard<S, T> {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold)?;
             pending.sent_back += u32::from(votes.start_again);
+            if votes.start_again {
+                pending = match self.hand_over(pending) {
+                    Some(pending) => pending,
+                    None => return Ok(()),
+                };
+            }
             match pending.leave_out(votes.duplicates) {
                 Ok(()) if votes.start_again && pending.sent_back.is_multiple_of(MAX_TRIES) => {
                     let time = self.resting_time(hold, pending.sent_back / MAX_TRIES);

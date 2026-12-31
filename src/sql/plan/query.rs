@@ -263,6 +263,7 @@ pub(super) fn plan_body(
         limit,
         offset,
         subqueries: binder.subqueries,
+        first_of_each: None,
     };
     if !windows.is_empty() || !sets.is_empty() {
         let subqueries = std::mem::take(&mut planned.subqueries);
