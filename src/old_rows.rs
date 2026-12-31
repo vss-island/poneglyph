@@ -95,9 +95,11 @@ struct Part {
     /// Some of these changes can be forgotten already.
     times: BTreeSet<(InStore, Time)>,
     latest: Time,
+    /// Roughly the memory that they take.
+    size: usize,
 }
 
-/// How many changes a [`Part`] has.
+/// How many changes a [`Part`] has, unless their keys are long.
 const PART: usize = if cfg!(test) { 3 } else { 1 << 14 };
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
@@ -154,12 +156,15 @@ impl OldRows {
     /// Notes that `row` was replaced or deleted at a time.
     pub fn add(&mut self, key: &RowKey, row: Row, at: Time) {
         self.size += size(key, &row);
-        if self.parts.back().is_none_or(|p| p.times.len() >= PART) {
+        // A part keeps the keys of changes that are forgotten until all of its changes are, so it can't be large.
+        let is_full = |part: &Part| part.times.len() >= PART || part.size >= self.max_size / 4;
+        if self.parts.back().is_none_or(is_full) {
             self.parts.push_back(Part::default());
         }
         if let Some(part) = self.parts.back_mut() {
             part.times.insert((in_store(key), at));
             part.latest = part.latest.max(at);
+            part.size += key_size(key);
         }
         self.changes.insert((at, key.clone()), row);
         while self.size > self.limit()
@@ -168,14 +173,18 @@ impl OldRows {
             self.size -= size(&key, &row);
             self.forgotten = self.forgotten.max(at);
         }
-        // Two for each new one, so nothing is left when the next part isn't needed any more.
+        // Two for each new one, so there is mostly nothing left when the next part isn't needed any more.
         self.unneeded.by_ref().take(2).for_each(drop);
         let first = self.changes.first_key_value().map(|((at, _), _)| *at);
         let is_unneeded = |part: &Part| first.is_none_or(|first| part.latest < first);
-        if self.parts.front().is_some_and(is_unneeded)
-            && let Some(part) = self.parts.pop_front()
-        {
-            self.unneeded = part.times.into_iter();
+        // Two parts, because this change can have begun one. And those that are noted late can be forgotten before the ones
+        // in the parts in front of theirs.
+        for _ in 0..2 {
+            if let Some(unneeded) = self.parts.iter().position(is_unneeded)
+                && let Some(part) = self.parts.remove(unneeded)
+            {
+                self.unneeded = part.times.into_iter();
+            }
         }
     }
 
@@ -319,7 +328,11 @@ impl OldRows {
 
 /// Roughly the memory that an entry takes.
 fn size(key: &RowKey, row: &Row) -> usize {
-    200 + key.key.len() + row.value.len()
+    key_size(key) + row.value.len()
+}
+
+fn key_size(key: &RowKey) -> usize {
+    200 + key.key.len()
 }
 
 #[cfg(test)]
@@ -488,6 +501,26 @@ mod tests {
     }
 
     #[test]
+    fn forgotten_keys_take_little_memory() {
+        // Each long key has a part of its own, which goes with it.
+        let mut old = OldRows::new(20_000, t(0));
+        for at in 1..20 {
+            let mut key = key(1, at as u8);
+            key.key = vec![at as u8; 10_000].into();
+            old.add(&key, row(at - 1), t(at));
+            let noted: usize = old.parts.iter().map(|part| part.times.len()).sum();
+            assert_eq!(noted, old.changes.len());
+        }
+        // Many that are noted late, behind some that stay.
+        let mut old = OldRows::new(1_000, t(0));
+        for at in (1_000..1_003).chain(1..100) {
+            old.add(&key(1, 1), row(at - 1), t(at));
+            assert!(old.parts.len() <= 4, "{} parts", old.parts.len());
+        }
+        assert_eq!(old.row_at(&key(1, 1), t(1_001)), Some(&row(1_001)));
+    }
+
+    #[test]
     fn the_oldest_changes_go_first() {
         let mut old = OldRows::new(1_000, t(0));
         // It depends on the memory of the machine.
@@ -510,7 +543,10 @@ mod tests {
         old.max_size = 0;
         old.add(&key(1, 1), row(103), t(104));
         assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == t(104));
-        old.add(&key(1, 1), row(104), t(105));
-        assert!(old.parts.len() <= 1);
+        // Each new one has a part, and frees two.
+        for at in 105..125 {
+            old.add(&key(1, 1), row(at - 1), t(at));
+        }
+        assert!(old.parts.is_empty());
     }
 }

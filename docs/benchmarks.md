@@ -65,7 +65,9 @@ Postgres / **Poneglyph**, by turns, as the middle one of three runs of two secon
 | `SELECT … WHERE ref = $1`, by an index | 24,300 / **22,700** | 69,200 / **65,100** | 80,100 / **80,700** | 73,700 / **81,900** | |
 | `UPDATE … WHERE id = $1`, of 2,000 rows | 10,300 / **9,800** | 21,900 / **21,600** | 28,400 / **27,000** | 33,300 / **46,900** | |
 
-So up to 8 clients both are about as fast. With more, Poneglyph gets faster, and Postgres doesn't.
+So up to 8 clients both are about as fast: Postgres is up to 7% ahead in most lines, and Poneglyph by 15% in searches by the primary
+key with 8. With 32 clients Poneglyph is 11% to 43% ahead, and with 90, in the two lines that were measured, 82% and 91%. Runs this short
+differ from each other, so a few percent mean nothing.
 
 ### Without looking first
 
