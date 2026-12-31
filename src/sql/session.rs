@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -989,14 +990,15 @@ impl Session {
         // Not in each part, which may need what another one has set.
         let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
         self.numbers.show_settings(now, afterwards);
-        interrupt::with(self.start_interrupt(), async {
+        let interrupt = self.start_interrupt();
+        let statement = pin!(async {
             // The client can have said so before it began.
             interrupt::check()?;
             let outcome = self.run_part(prepared, params).await?;
             self.keep_changed_settings();
             Ok(outcome)
-        })
-        .await
+        });
+        interrupt::with(interrupt, statement).await
     }
 
     async fn run_part(

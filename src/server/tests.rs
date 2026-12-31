@@ -155,8 +155,9 @@ fn an_error_keeps_its_code_and_hint() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bug_in_a_statement_ends_only_its_connection() {
     for len in [1, LARGE_STATEMENT + 1] {
-        assert_eq!(run(len, async { 5 }).await.unwrap(), 5);
-        let result: PgWireResult<()> = run(len, async { panic!("a bug, as the test wants") }).await;
+        assert_eq!(run(len, pin!(async { 5 })).await.unwrap(), 5);
+        let result: PgWireResult<()> =
+            run(len, pin!(async { panic!("a bug, as the test wants") })).await;
         match result {
             Err(PgWireError::UserError(info)) => {
                 assert_eq!((&*info.severity, &*info.code), ("FATAL", code::INTERNAL));
