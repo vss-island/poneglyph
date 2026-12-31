@@ -25,6 +25,8 @@ use tokio_postgres::{Client, Error, NoTls, SimpleQueryMessage};
 const SHARDS: u16 = 6;
 /// The cluster notices a stalled connection after five seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// A leader without the other copies must have stopped to answer reads by then.
+const SURE: Duration = Duration::from_millis(600);
 
 /// Every transfer has an entry in each of its two accounts, whose balance is the sum of its entries.
 const TABLES: &str = "
@@ -51,6 +53,8 @@ enum Wire {
     Stalled,
     /// Only so many bytes get through in a second.
     Slow(u32),
+    /// All arrives a bit later.
+    Late(Duration),
 }
 
 /// Where a program listens, once it has said so.
@@ -69,6 +73,9 @@ async fn proxy(listener: TcpListener, target: Address, wire: watch::Receiver<Wir
             let Ok(far) = TcpStream::connect(target).await else {
                 return;
             };
+            // As the nodes do themselves, or messages wait 40 ms.
+            near.set_nodelay(true).unwrap();
+            far.set_nodelay(true).unwrap();
             let (near_in, near_out) = near.into_split();
             let (far_in, far_out) = far.into_split();
             tokio::select! {
@@ -94,6 +101,9 @@ async fn forward(
             let least = Instant::now() - Duration::from_millis(20);
             free = free.max(least) + Duration::from_secs(1) * n as u32 / speed;
             tokio::time::sleep_until(free.into()).await;
+        }
+        if let Wire::Late(delay) = speed {
+            tokio::time::sleep(delay).await;
         }
         if wire.wait_for(|w| *w != Wire::Stalled).await.is_err()
             || to.write_all(&bytes[..n]).await.is_err()
@@ -329,6 +339,13 @@ impl Servers {
 
     async fn connect(&self, node: usize) -> Client {
         connect(self.ready(node).await).await.unwrap()
+    }
+
+    /// So that copies are often behind when a client asks.
+    fn delay_all(&self) {
+        for wire in self.wires.values() {
+            wire.send_replace(Wire::Late(Duration::from_millis(3)));
+        }
     }
 
     fn set(&self, a: usize, b: usize, wire: Wire) {
@@ -2556,14 +2573,21 @@ async fn a_lost_machine_loses_nothing_and_the_others_go_on() {
         sleep(Duration::from_millis(50)).await;
     }
 
-    // One of three is not enough, not even to read.
+    // One of three is not enough, soon not even to read.
     servers.kill(1);
     let client = servers.connect(0).await;
     let start = Instant::now();
     let error = loop {
-        let e = text(&client, count)
-            .await
-            .expect_err("others may know more");
+        let asked = start.elapsed();
+        let e = match text(&client, count).await {
+            // For half a second after the last answer of another copy, nobody else can lead, so it knows everything.
+            Ok(rows) => {
+                assert!(asked < SURE, "others may know more after {asked:?}");
+                assert_eq!(rows, expected.len().to_string());
+                continue;
+            }
+            Err(e) => e,
+        };
         assert!(is_outage(&e), "{e:?}");
         if message(&e).contains("too few of the nodes") {
             break e;
@@ -3112,5 +3136,258 @@ async fn key_ranges_work_across_nodes_with_copies() {
                 }
             }
         }
+    }
+}
+
+/// Each node has a copy of every shard, and most of them follow. An UPDATE in a transaction finds its row there, although the
+/// copy can be behind. A client must not notice that as long as nobody else changes its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_finds_its_own_changes_on_a_node_that_follows() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL CHECK (n >= 0))";
+    client.batch_execute(sql).await.unwrap();
+    let others = [1, 2].map(|node| {
+        let (servers, seed) = (&servers, node as u64);
+        async move {
+            // They only change rows of their own, so that the copies always have something to do.
+            let other = servers.connect(node).await;
+            let mut random = Random(seed);
+            for i in 0..400 {
+                let row = 1_000 * node + random.below(20);
+                let sql = match i % 2 {
+                    0 => format!("INSERT INTO stock VALUES ({row}, 5) ON CONFLICT DO NOTHING"),
+                    _ => format!("UPDATE stock SET n = n + 1 WHERE id = {row}"),
+                };
+                other.batch_execute(&sql).await.unwrap();
+            }
+        }
+    });
+    let own = async {
+        let mut random = Random(9);
+        let mut rows = BTreeMap::<usize, i32>::new();
+        let update = client.prepare("UPDATE stock SET n = n + $2 WHERE id = $1");
+        let update = update.await.unwrap();
+        for _ in 0..600 {
+            let id = random.below(5);
+            let key = id as i32;
+            match random.below(6) {
+                0 => {
+                    let sql = format!("DELETE FROM stock WHERE id = {id}");
+                    let count = client.execute(&sql, &[]).await.unwrap();
+                    assert_eq!(count, u64::from(rows.remove(&id).is_some()));
+                }
+                1 => {
+                    let sql = format!("INSERT INTO stock VALUES ({id}, 1) ON CONFLICT DO NOTHING");
+                    let count = client.execute(&sql, &[]).await.unwrap();
+                    assert_eq!(count, u64::from(!rows.contains_key(&id)));
+                    rows.entry(id).or_insert(1);
+                }
+                2 if rows.get(&id) == Some(&0) => {
+                    client.batch_execute("BEGIN").await.unwrap();
+                    let e = client.execute(&update, &[&key, &-1]).await.unwrap_err();
+                    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION));
+                    client.batch_execute("ROLLBACK").await.unwrap();
+                }
+                kind => {
+                    client.batch_execute("BEGIN").await.unwrap();
+                    let by = if kind == 2 { -1 } else { 1 };
+                    let count = client.execute(&update, &[&key, &by]).await.unwrap();
+                    assert_eq!(count, u64::from(rows.contains_key(&id)));
+                    if let Some(n) = rows.get_mut(&id) {
+                        *n += by;
+                    }
+                    if kind == 3 {
+                        let sql = format!("SELECT n FROM stock WHERE id = {id}");
+                        let row = client.query_opt(&sql, &[]).await.unwrap();
+                        assert_eq!(row.map(|row| row.get(0)), rows.get(&id).copied());
+                    }
+                    client.batch_execute("COMMIT").await.unwrap();
+                }
+            }
+        }
+    };
+    let [first, second] = others;
+    tokio::join!(own, first, second);
+}
+
+/// Clients of different nodes take turns, so nobody ever changes a row beside somebody else. The copy on the node of the next one
+/// can still be behind, but nobody may notice that: no transaction fails, and none sees what was there before.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_of_different_nodes_can_take_turns() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL CHECK (n >= 0));
+        INSERT INTO stock SELECT i, 0 FROM generate_series(0, 5) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
+    let mut expected = [0; 6];
+    for i in 0..252 {
+        let id = i / 2 % 6;
+        let client = &clients[i % 2];
+        let number = async |sql: String| {
+            let row = client.query_one(&sql, &[]).await;
+            row.map(|row| row.get::<_, i32>(0))
+        };
+        let read = format!("SELECT n FROM stock WHERE id = {id}");
+        let add = async |n: i32| {
+            let sql = format!("UPDATE stock SET n = n + {n} WHERE id = {id}");
+            assert_eq!(client.execute(&sql, &[]).await.unwrap(), 1);
+        };
+        let kind = i / 12 % 7;
+        let begin = match kind {
+            4 => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            5 => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            _ => "BEGIN",
+        };
+        client.batch_execute(begin).await.unwrap();
+        match kind {
+            0 => {
+                let n = number(format!("{read} FOR UPDATE")).await;
+                assert_eq!(n.unwrap(), expected[id]);
+                add(1).await;
+            }
+            1 => {
+                add(1).await;
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+            // With the old value, this could be too much.
+            2 => {
+                add(1).await;
+                add(-expected[id] - 1).await;
+                add(expected[id] + 1).await;
+            }
+            6 => {
+                let one = format!("UPDATE stock SET n = n + 1 WHERE id = {id}");
+                // Like Postgres, it changes the row once.
+                let twice = format!("WITH a AS ({one}) {one}");
+                client.batch_execute(&twice).await.unwrap();
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+            3 => {
+                add(1).await;
+                client.batch_execute("SAVEPOINT s").await.unwrap();
+                add(1).await;
+                client.batch_execute("ROLLBACK TO s").await.unwrap();
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+            _ => {
+                add(1).await;
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+        }
+        let result = client.batch_execute("COMMIT").await;
+        result.unwrap_or_else(|e| panic!("round {i}: {e:?}"));
+        expected[id] += 1;
+    }
+}
+
+/// The copy on the node of a client may not know yet that a client of another node has made or deleted a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_another_node_has_made_or_deleted_is_noticed() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL)";
+    clients[0].batch_execute(sql).await.unwrap();
+    for i in 0..60 {
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        let update = format!("UPDATE stock SET n = n + 1 WHERE id = {i}");
+        let read = format!("SELECT n FROM stock WHERE id = {i}");
+        let sql = format!("INSERT INTO stock VALUES ({i}, 0)");
+        one.batch_execute(&sql).await.unwrap();
+        two.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(two.execute(&update, &[]).await.unwrap(), 1);
+        two.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(text(one, &read).await.unwrap(), "1");
+
+        let sql = format!("DELETE FROM stock WHERE id = {i}");
+        one.batch_execute(&sql).await.unwrap();
+        // It may hear of the row, but only once, and not in a transaction that is committed.
+        let mut tries = 0;
+        loop {
+            two.batch_execute("BEGIN").await.unwrap();
+            let count = two.execute(&update, &[]).await.unwrap();
+            let rest = match i % 4 < 2 {
+                true => format!("{read}; COMMIT"),
+                false => "COMMIT".into(),
+            };
+            let result = two.batch_execute(&rest).await;
+            if count == 0 {
+                result.unwrap();
+                break;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE));
+            two.batch_execute("ROLLBACK").await.unwrap();
+            tries += 1;
+            assert_eq!(tries, 1, "the copy was asked again");
+        }
+    }
+}
+
+/// A row whose `UNIQUE` value somebody else has just given to another row must not take it away from that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_row_that_was_behind_leaves_unique_values_alone() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE names (id int PRIMARY KEY, name int UNIQUE, n int NOT NULL);
+        INSERT INTO names SELECT i, NULL, 0 FROM generate_series(1, 400) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
+    // Until the copies are trusted after the start.
+    sleep(Duration::from_secs(1)).await;
+    for i in 0..60 {
+        let (first, second) = (2 * i + 1, 2 * i + 2);
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        let before = if i % 4 < 2 { i } else { 1_000 + i };
+        let sql = format!("UPDATE names SET name = {before} WHERE id = {first}");
+        one.batch_execute(&sql).await.unwrap();
+        // So that the other copies have this.
+        sleep(Duration::from_millis(20)).await;
+        let sql = format!(
+            "BEGIN; UPDATE names SET name = NULL WHERE id = {first};
+            UPDATE names SET name = {i} WHERE id = {second}; COMMIT"
+        );
+        one.batch_execute(&sql).await.unwrap();
+        two.batch_execute("BEGIN").await.unwrap();
+        let sql = format!("UPDATE names SET n = n + 1 WHERE id = {first}");
+        two.batch_execute(&sql).await.unwrap();
+        if i % 4 >= 2 {
+            // The value is free by now.
+            let sql = format!("INSERT INTO names VALUES (2000 + {i}, 1000 + {i}, 0)");
+            two.batch_execute(&sql).await.unwrap();
+        }
+        let sql = format!("SELECT name, n FROM names WHERE id = {first}");
+        assert_eq!(text(two, &sql).await.unwrap(), "null|1");
+        two.batch_execute("COMMIT").await.unwrap();
+        let sql = format!("INSERT INTO names VALUES (1000 + {i}, {i}, 0)");
+        let error = one.batch_execute(&sql).await.unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION), "{i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_check_sees_where_a_row_that_was_behind_refers_to() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE parents (id int PRIMARY KEY);
+        CREATE TABLE children (id int PRIMARY KEY, n int NOT NULL,
+            parent int REFERENCES parents DEFERRABLE INITIALLY DEFERRED);
+        INSERT INTO parents SELECT i FROM generate_series(0, 100) i;
+        INSERT INTO children SELECT i, 0, i FROM generate_series(1, 100) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
+    // Until the copies are trusted after the start.
+    sleep(Duration::from_secs(1)).await;
+    for i in 1..=20 {
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        two.batch_execute(&format!("BEGIN; DELETE FROM parents WHERE id = {i}"))
+            .await
+            .unwrap();
+        let sql = format!("UPDATE children SET parent = 0 WHERE id = {i}");
+        one.batch_execute(&sql).await.unwrap();
+        let sql = format!("UPDATE children SET n = n + 1 WHERE id = {i}");
+        two.batch_execute(&sql).await.unwrap();
+        two.batch_execute("COMMIT").await.unwrap();
     }
 }

@@ -21,6 +21,7 @@ mod old_rows;
 mod pace;
 mod positions;
 mod question;
+mod recent;
 mod record;
 mod references;
 mod replica;
