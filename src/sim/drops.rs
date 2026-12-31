@@ -314,7 +314,8 @@ impl Clients {
         self.submit(c, transaction);
     }
 
-    /// Makes a row on two shards, or changes one there, sometimes in two tables.
+    /// Makes a row on two shards, or changes one there, sometimes in two tables. New rows of two tables can also be apart, so
+    /// that each shard only has rows of one of them.
     fn write(&mut self, c: &mut Cluster, id: u64) {
         let mut writes = Vec::new();
         let mut steps = Steps::new();
@@ -324,7 +325,16 @@ impl Clients {
         }
         let old = c.rng.below(id + 1);
         let action = c.rng.below(5);
-        for table in tables {
+        let shards = u64::from(c.shard_count().get());
+        for (n, table) in tables.into_iter().enumerate() {
+            if action == 0 {
+                let first = id + n as u64;
+                writes.extend([first, first + shards].map(|place| Write::InsertRow {
+                    key: key_in(table, place, id),
+                    value: numbers(&[id as i64, 1]),
+                }));
+                continue;
+            }
             // Both rows or none, so that they always stay the same.
             let olds = [old, old + 1].map(|place| {
                 let key = key_in(table, place, old);
