@@ -377,6 +377,10 @@ belonged to a shard that another node leads, and now takes 2.6 to 3.9 ms. With `
 - Clients such as psycopg send a small number as a `smallint`, also for a `bigint` key. That now takes the same short ways as a `bigint`. On one
   node, an `UPDATE` by key in a transaction from Python so takes 60 µs instead of 85. In Postgres it is 58.
 
+After that, a `COMMIT` across shards came to wait for other copies only once. With one client and the same delay, it takes 2.5 ms instead of 3.4 if one of
+the rows belongs to a shard that another node leads, and 2.2 to 3.1 ms instead of 3.3 to 4.2 if both do. If the client's node leads both shards, it
+stays at 1.4 ms. With `pgbench`, there are about 7% more payments with 1 or 8 clients and 3% more with 32.
+
 ## Indexes
 
 Statements per second with 1 / 4 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is

@@ -80,12 +80,12 @@ impl Ask for Tables {
     }
 }
 
-/// Not really a question: the answer comes once all transactions of other shards have ended that the shard held
+/// Not really a question: the answer comes once all transactions across shards have ended that the shard held
 /// something for when this arrived.
 ///
 /// If all shards have answered after a change of a table, whoever knew only the old one is done. A transaction that was held
-/// on another shard than its coordinator has ended. One that wasn't will be refused: either where it gets to a shard with
-/// rows of the table, or by its coordinator, which looks at the tables again before it decides.
+/// on a shard with rows of the table has ended, whether or not that shard coordinates. One that wasn't will be refused when it
+/// gets there.
 pub(crate) struct HoldsHaveEnded;
 
 impl Ask for HoldsHaveEnded {

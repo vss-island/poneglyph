@@ -70,25 +70,29 @@ the Unix epoch and strictly increase within a shard.
 | 3 | Held, which holds a participant's part | attempt, time when the coordinator started it (8), writes |
 | 4 | Committed, which makes the coordinator's part (older versions) | position of the "prepared" record (8) |
 | 5 | Aborted, which releases the coordinator's part (older versions) | position of the "prepared" record (8) |
-| 6 | Posted, which makes a participant's part | attempt, posting time (8) |
-| 7 | Released, which releases a participant's part | attempt |
+| 6 | Posted, which makes the part that the shard held | attempt, posting time (8) |
+| 7 | Released, which releases the part that the shard held | attempt |
 | 8 | Ceiling, a promise to post nothing up to a time | that time (8) |
-| 9 | Decided, which commits an attempt and makes the coordinator's part | number of the attempt (8), writes |
+| 9 | Decided, which makes a large transaction within the shard, or in older versions commits an attempt and makes the coordinator's part | number of the attempt (8), writes |
 | 10 | Attempts, which covers all numbers below its own | that number (8) |
 | 11 | Leader, with which a copy of the shard begins to lead | none |
 | 12 | Copies, which says on which nodes the copies of the shard are from now on | the nodes whose copies count, the nodes that are joining |
+| 13 | Staged, which holds the coordinator's part | attempt, time when it started (8), number of participants (2), their shards (2 each), writes |
+| 14 | Refused, a promise to never hold a part of an attempt | attempt |
 
 - An attempt is the coordinating shard (2) and a number that this shard never uses twice (8). A shard
   logs "attempts" before it uses a number that the last such record doesn't cover, and goes on after
   all covered ones when it restarts. In older versions the number is the position of the "prepared"
   record. So the first number is at least the position after the log's last record.
-- The coordinator keeps its own hold in memory, and logs nothing when it calls an attempt off. An attempt
-  that a participant holds and the coordinator doesn't know was called off.
+- An attempt is final as soon as "staged" and the "held" of every participant are on disk. Its posting time is one more than the
+  latest of their timestamps. After a crash, the coordinator asks the participants about each attempt that it still holds.
+  If one of them doesn't hold its part, it logs "refused" and says so, and the attempt is called off.
+- An attempt that a participant holds and the coordinator neither holds nor has made was called off.
 - Writes are a count (4), then each write as a type (1) and its fields. A shard stores only the
   writes that it has a part in, so the coordinator's list can be empty.
-- A transaction across shards is posted at the timestamp of its "decided" record. The other shards
-  store that time in "posted", which has a later timestamp of its own. So the order of a log is not
-  the order in which transactions became final.
+- All shards of a transaction store its posting time in "posted", which has a later timestamp of its own. So the order of a
+  log is not the order in which transactions became final. In a log of an older version, the coordinator has "decided" instead, whose
+  timestamp is the posting time.
 - After a restart, a shard gives new records timestamps after its highest ceiling. A read of a certain
   time needs that, because the clock of the machine may have been set back in the meantime.
 

@@ -4,11 +4,14 @@ use super::*;
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
 
-/// Yes if there are no duplicates. Otherwise why the shard can't hold its part.
-pub(super) type Vote = Result<Checked, No>;
+/// Since when the shard has logged that it holds its part, or why it can't. Once all have voted yes, the transaction is final,
+/// so the posting time follows from these times.
+pub(super) type Vote = Result<Time, No>;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum No {
+    /// Writes that were already made. They must be left out, and the rest checked again.
+    Duplicates(Vec<Duplicate>),
     Rejected(usize, Reject),
     /// Something later than this attempt is in its way, so it must start again.
     StartAgain,
@@ -69,6 +72,17 @@ pub(crate) enum PeerMessage {
     Query {
         hold: AttemptNumber,
     },
+    /// Asks a participant whether it holds its part, because a crash has hidden the votes from the coordinator. If not, it must
+    /// never do so from then on.
+    Ask {
+        hold: AttemptNumber,
+        prepared_at: Time,
+    },
+    /// Since when it does.
+    Answer {
+        hold: AttemptNumber,
+        held_at: Option<Time>,
+    },
 }
 
 impl PeerMessage {
@@ -77,6 +91,8 @@ impl PeerMessage {
             Self::Prepare { hold, .. }
             | Self::Vote { hold, .. }
             | Self::Resolve { hold, .. }
+            | Self::Ask { hold, .. }
+            | Self::Answer { hold, .. }
             | Self::Query { hold } => *hold,
         }
     }

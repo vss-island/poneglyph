@@ -1496,14 +1496,17 @@ impl<S: Storage> Shared<S> {
         send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
     ) -> Result<(), StorageError> {
         // Those who get an answer can look at the shard again at once.
-        let (mut unwritten, outputs) = self.change(|shard| {
+        let (mut unwritten, outputs, early) = self.change(|shard| {
             let unwritten = work(shard)?;
             if !unwritten.is_empty() {
-                return Ok((Some(unwritten), None));
+                return Ok((Some(unwritten), None, shard.take_early()));
             }
             shard.written(unwritten);
-            Ok((None, Some(shard.confirm_changes())))
+            Ok((None, Some(shard.confirm_changes()), Vec::new()))
         })?;
+        if !early.is_empty() {
+            send(early);
+        }
         // Others can look at what was there before while the disk works.
         if let Some(unwritten) = &mut unwritten {
             unwritten.write()?;

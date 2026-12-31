@@ -14,20 +14,21 @@
 //! Each row is on the shard that its key belongs to, which knows whether the key is taken. One of
 //! these shards coordinates, best one on the client's node.
 //!
-//! 1. The coordinator checks its part, holds it in memory and sends every other shard its part.
+//! 1. The coordinator checks its part, logs a hold and sends every other shard its part, at the same time.
 //! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.
-//! 3. If all votes are yes, the coordinator logs `Decided`, which also makes its own part. That is
-//!    the only decision. Otherwise it forgets its hold. The client gets its answer here.
+//! 3. Once all shards have logged their holds, the transaction is final, and the client gets its answer. No record says so: it
+//!    follows from the holds, and so does the posting time, which is just after the last of them. The coordinator logs that
+//!    it made its part. If there was a no, it logs that it has released its part, and the client hears of that afterwards.
 //! 4. Each participant receives `Resolve` and logs that it made or released its part.
 //!
-//! So a client waits for two disk syncs in a row, one in step 2 and one in step 3. If one thread has all of these shards to
+//! So a client waits for one disk sync, or two that go on at about the same time. If one thread has all of these shards to
 //! itself, it does all steps with one sync, see `src/together.rs`. If nothing is in the way then, it needs no holds or votes:
 //! each shard logs `Applied` for its part, all with the same time.
 //!
 //! What step 4 logs isn't synced on its own, but with the next batch that has something else to write, or at the next
-//! [`Shard::remind`], so that a shard that is good doesn't depend on another one's disk for long. The coordinator never
-//! forgets a decision, so if a crash comes first, the participant still has its hold and asks again. Others can see the part
-//! before it is in this log, because the decision is on disk already.
+//! [`Shard::remind`], so that a shard that is good doesn't depend on another one's disk for long. `Resolve` only leaves once
+//! the outcome is in the coordinator's log, which never forgets it. So if a crash comes first, the participant still has its hold
+//! and asks again. Others can see the part before it is in this log, because the outcome is on disk already.
 //!
 //! If a shard finds that a write was already made, the coordinator starts again without that write.
 //!
@@ -50,9 +51,14 @@
 //! rests after every [`MAX_TRIES`] times that it was sent back. It holds nothing meanwhile, so
 //! the others can finish. Each rest has another length, and they get longer.
 //!
-//! After a crash, a coordinator has forgotten every attempt it had not decided, so those are aborted. A
-//! participant asks the coordinator about each hold it still has, and hears "aborted" unless the log
-//! says otherwise.
+//! After a crash, a coordinator doesn't know the votes of the attempts that it still holds, but a client can have its answer
+//! already. So it asks the participants whether they hold their parts. If all do, the transaction is made. If one doesn't, nobody
+//! can have an answer, and it is called off. That participant first logs that it has [refused](Record::Refused) the attempt,
+//! because its part can still be on its way. Otherwise a leader that was replaced and doesn't know it could get its vote later, and tell
+//! the client that all is well. While a participant can't be reached, the coordinator has to wait, and refuses whatever needs the same rows.
+//!
+//! The attempts that the coordinator has no hold for and hasn't made were called off, or it crashed before the hold was in the log. A
+//! participant asks about each hold it still has, and hears "aborted" then.
 //!
 //! That is only right if the coordinator never gives a new attempt the number of a forgotten one. A
 //! participant that still holds a part of the old attempt would hear about the new one. So the
@@ -243,13 +249,17 @@ pub(crate) struct Shard<S, T> {
     /// Records that are already applied to `state` but not on disk yet: those of the current batch, and before them
     /// decisions of other shards from earlier ones, see [`Self::handle_unwritten`].
     unwritten: Vec<Entry>,
+    /// What stays true even if the batch is lost.
+    certain: Vec<Output<T>>,
     outputs: Vec<Output<T>>,
-    /// Whether it has reserved numbers for attempts since the last [`Self::take_questions`].
+    /// Whether it has reserved numbers for attempts since the last [`Self::take_early`].
     has_reserved: bool,
     /// The message that it handles in steps, see `src/shard/job.rs`.
     job: Option<Job<T>>,
     /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
     pending: HashMap<AttemptNumber, Pending<T>>,
+    /// Attempts of this shard that were undecided at a crash, with the answers of the others. Nobody waits for their outcome.
+    recovering: BTreeMap<AttemptNumber, Votes>,
     /// Transactions that were sent back too often, with the calls of [`Shard::remind`] until they
     /// start again.
     resting: Vec<(u64, Pending<T>)>,
@@ -383,7 +393,8 @@ impl<S: Storage, T> Shard<S, T> {
     /// `state` must be exactly what the log has. Call [`Self::recover`] before anything else.
     pub fn new(log: Log<S>, state: State, identity: &LogIdentity) -> Self {
         Self {
-            clock: Clock::new(log.position().last_at.max(state.ceiling())),
+            // The last record can be a hold, see `Self::write`.
+            clock: Clock::new(log.position().last_at.next().max(state.ceiling())),
             next_attempt: AttemptNumber::of_record(log.position().next_lsn).max(state.attempts()),
             id: identity.shard,
             shard_count: identity.shard_count,
@@ -392,9 +403,11 @@ impl<S: Storage, T> Shard<S, T> {
             before: None,
             unwritten: Vec::new(),
             outputs: Vec::new(),
+            certain: Vec::new(),
             has_reserved: false,
             job: None,
             pending: HashMap::new(),
+            recovering: BTreeMap::new(),
             resting: Vec::new(),
             is_unconfirmed: false,
             ready: Vec::new(),
@@ -428,11 +441,7 @@ impl<S: Storage, T> Shard<S, T> {
         let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
         for attempt in holds {
             if attempt.coordinator == self.id {
-                // Only older versions logged these.
-                let participants = self.participants(attempt.number);
-                let hold = attempt.number;
-                self.write(Record::Aborted { hold })?;
-                self.resolve(hold, participants, None);
+                self.recover_own(attempt.number)?;
             } else {
                 let hold = attempt.number;
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
@@ -491,8 +500,13 @@ impl<S: Storage, T> Shard<S, T> {
         self.before = Some(Before::new(self));
         work(self)?;
         self.is_unconfirmed = true;
-        let can_wait =
-            |e: &Entry| matches!(e.record, Record::Posted { .. } | Record::Released { .. });
+        let id = self.id;
+        let can_wait = |e: &Entry| match e.record {
+            Record::Posted { attempt, .. } | Record::Released { attempt } => {
+                attempt.coordinator != id
+            }
+            _ => false,
+        };
         let entries = match self.ends.is_empty()
             && self.unwritten.len() < MAX_UNWRITTEN
             && self.unwritten.iter().all(can_wait)
@@ -588,9 +602,13 @@ impl<S: Storage, T> Shard<S, T> {
                     self.stopped_peers.remove(&peer);
                     let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
                     for attempt in holds {
+                        let hold = attempt.number;
                         if attempt.coordinator == peer {
-                            let hold = attempt.number;
                             self.send(peer, PeerMessage::Query { hold });
+                        } else if attempt.coordinator == self.id
+                            && self.recovering.contains_key(&hold)
+                        {
+                            self.ask_again(hold, Some(peer));
                         }
                     }
                 }
@@ -611,7 +629,8 @@ impl<S: Storage, T> Shard<S, T> {
                     coordinator: *from,
                     number: *hold,
                 }),
-                PeerMessage::Query { .. } => 0,
+                PeerMessage::Query { .. } | PeerMessage::Ask { .. } => 0,
+                PeerMessage::Answer { hold, .. } => of_hold(self.own(*hold)),
             },
             _ => 0,
         }
@@ -690,16 +709,20 @@ impl<S: Storage, T> Shard<S, T> {
         for (read, stopped) in std::mem::take(&mut self.failed) {
             read(Err(stopped), &Pace::to_the_end());
         }
-        let outputs = std::mem::take(&mut self.outputs);
+        let mut outputs = std::mem::take(&mut self.certain);
+        outputs.append(&mut self.outputs);
         (outputs, std::mem::take(&mut self.ready))
     }
 
-    /// Takes the questions out of what the shard has to say that nobody can misunderstand if the batch is lost: whether others
-    /// can hold their parts of new attempts. A shard that has forgotten such an attempt says that it was called off, and never
-    /// uses its number again, if that was reserved before the batch.
-    pub fn take_questions(&mut self) -> Vec<Output<T>> {
+    /// Takes out what the shard has to say that doesn't have to wait for the batch.
+    ///
+    /// That is the answer to a client once all shards have logged their holds, because that alone makes the transaction final. And
+    /// it is the question whether others can hold their parts of new attempts. A shard that has forgotten such an attempt says
+    /// that it was called off, and never uses its number again, if that was reserved before the batch.
+    pub fn take_early(&mut self) -> Vec<Output<T>> {
+        let mut early = std::mem::take(&mut self.certain);
         if std::mem::take(&mut self.has_reserved) {
-            return Vec::new();
+            return early;
         }
         let is_question = |output: &mut Output<T>| {
             let Output::Send { message, .. } = output else {
@@ -707,7 +730,8 @@ impl<S: Storage, T> Shard<S, T> {
             };
             matches!(message, PeerMessage::Prepare { .. })
         };
-        self.outputs.extract_if(.., is_question).collect()
+        early.extend(self.outputs.extract_if(.., is_question));
+        early
     }
 
     /// Whether a transaction rests until a later [`Self::remind`].
@@ -727,6 +751,11 @@ impl<S: Storage, T> Shard<S, T> {
             before.note(&entry.record, &self.state);
         }
         self.state.apply(lsn, &entry)?;
+        if let Record::Held { .. } | Record::Staged { .. } = entry.record {
+            // If this is the last hold, the transaction is final once it is written, with the next time. Whoever asks all shards
+            // for theirs from then on must not get an earlier one, even if the coordinator doesn't know yet.
+            self.clock.raise(at.next());
+        }
         self.unwritten.push(entry);
         Ok((lsn, at))
     }
@@ -768,7 +797,8 @@ impl<S: Storage, T> Shard<S, T> {
         assert!(!self.is_unconfirmed, "one batch at a time");
         // Without this, what starts again would get the time of the last request before its rest.
         self.clock.raise(now);
-        let undecided = self.pending.keys().map(|hold| self.own(*hold));
+        let undecided = self.pending.keys().chain(self.recovering.keys());
+        let undecided = undecided.map(|hold| self.own(*hold));
         let holds = self.state.holds();
         let foreign = holds.into_keys().filter(|a| a.coordinator != self.id);
         let waiting: BTreeSet<Attempt> = undecided.chain(foreign).collect();
@@ -779,7 +809,11 @@ impl<S: Storage, T> Shard<S, T> {
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
                 continue;
             }
-            let prepared_at = self.state.hold(attempt).expect("undecided").prepared_at;
+            if self.recovering.contains_key(&hold) {
+                self.ask_again(hold, None);
+                continue;
+            }
+            let prepared_at = self.own_hold(hold).prepared_at;
             let pending = &self.pending[&hold];
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));

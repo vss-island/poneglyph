@@ -38,7 +38,7 @@ use crate::log::{
     Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, Replay, USUAL_PAYLOAD,
 };
 use crate::numbers::{Lsn, ShardCount, Time};
-use crate::record::{Entry, LoggedWrite, Record, take};
+use crate::record::{Cut, Entry, LoggedWrite, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
 use crate::types::{Error, ShardId};
@@ -638,22 +638,21 @@ impl Backup {
 
         let tables = self.contents.tables.iter();
         let mut kept = Kept {
-            until: self.until,
+            cut: Cut::new(self.until),
             tables: tables.filter(|at| **at <= self.until).count(),
             entries: Vec::new(),
             bytes: 0,
-            has_later: false,
         };
         let mut chain = Chain::new(&identity, None);
         let mut copy = copy.take(end.offset - FILE_HEADER_LEN as u64);
         let mut unchecked = Vec::new();
-        while !kept.has_later && chain.position().offset < end.offset {
+        while !kept.cut.is_done() && chain.position().offset < end.offset {
             let mut chunk = copy.by_ref().take(CHUNK as u64);
             if chunk.read_to_end(&mut unchecked)? == 0 {
                 return Err(corrupt("the end is missing".into()));
             }
             let mut checked = 0;
-            while !kept.has_later
+            while !kept.cut.is_done()
                 && let Some(len) = chain
                     .read(&unchecked[checked..], &mut kept)
                     .map_err(in_copy)?
@@ -668,7 +667,7 @@ impl Backup {
             }
             unchecked.drain(..checked);
         }
-        if !kept.has_later && chain.position() != end {
+        if !kept.cut.is_done() && chain.position() != end {
             return Err(corrupt("it doesn't end where it should".into()));
         }
         log.append(&kept.entries)?;
@@ -678,21 +677,17 @@ impl Backup {
 
 /// Collects the records up to a time.
 struct Kept {
-    until: Time,
+    cut: Cut,
     /// How many tables there were at that time.
     tables: usize,
     entries: Vec<Entry>,
     /// About how long they are in a log.
     bytes: usize,
-    has_later: bool,
 }
 
 impl Replay for Kept {
     fn record(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError> {
-        if entry.at > self.until {
-            self.has_later = true;
-        }
-        if self.has_later {
+        if !self.cut.keeps(entry) {
             return Ok(());
         }
         for write in entry.record.writes() {

@@ -332,6 +332,9 @@ impl Replay for History {
             }
             Record::Held {
                 attempt, writes, ..
+            }
+            | Record::Staged {
+                attempt, writes, ..
             } => {
                 self.held.insert(*attempt, writes.clone());
             }

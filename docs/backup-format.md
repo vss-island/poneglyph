@@ -43,4 +43,5 @@ All integers are little-endian.
 The records up to the chosen time are written into new logs, in the same order and with the same positions
 and timestamps. The new database has another id, so all checksums are different and the frames can be too.
 The stores are made from the logs. Transactions that were not decided at that time are ended in the same way
-as after a crash.
+as after a crash. A hold with exactly that time is left out, because its transaction can only be later. If the log says that the coordinator called one
+of them off afterwards, that record is kept too.
