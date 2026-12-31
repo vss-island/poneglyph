@@ -1110,7 +1110,11 @@ impl Session {
                     };
                     let needs = if prepared.is_free { &[] } else { needs };
                     let actor = self.numbers.actor();
+                    // What it has changed itself could give it rights that somebody else has taken away meanwhile.
+                    let open = self.transaction.as_ref();
+                    let is_too_old = open.is_some_and(|open| open.own.is_too_old(&self.db));
                     let is_allowed = match plan.changes_a_definition() {
+                        _ if is_too_old && !plan.can_end_failure() => Err(tables_changed()),
                         true => needs::check_schema(&rights, &actor),
                         false => Ok(()),
                     };

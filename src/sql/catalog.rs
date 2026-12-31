@@ -1764,20 +1764,16 @@ impl Catalog {
     }
 
     /// The same tables with the rights that others have changed meanwhile, or `None` if nobody has changed anything. This
-    /// one is of a transaction that has changed `pending`, and `newest` is the shared one.
+    /// one is of a transaction, and `newest` is the shared one.
     ///
-    /// Without this, a transaction that makes a table would keep the rights from when it did.
-    pub fn with_rights_of(&self, newest: &Self, pending: &Pending) -> Option<Self> {
+    /// Without this, a transaction that makes a table would keep the rights from when it did. One that has changed something
+    /// older can't go on when this returns something, see [`Self::is_too_old`].
+    pub fn with_rights_of(&self, newest: &Self) -> Option<Self> {
         if newest.changes == self.changes {
             return None;
         }
-        let known = self.first_new.map_or(self.list.len(), |n| n.get() as usize);
         // Later numbers can stand for something else there.
-        let is_same = |number: TableNumber| {
-            (number.get() as usize) < known
-                && !pending.dropped.contains(&number)
-                && !pending.redefined.contains_key(&number)
-        };
+        let is_same = |number: TableNumber| self.place_among_new(number).is_none();
         let mut new = self.clone();
         new.changes = newest.changes;
         new.users = Users::default();
@@ -1820,6 +1816,13 @@ impl Catalog {
             }
         }
         Some(new)
+    }
+
+    /// Whether the commit of a transaction that has changed `pending` will fail, because others have changed something as
+    /// well. This one is the transaction's own.
+    pub fn is_too_old(&self, newest: &Self, pending: &Pending) -> bool {
+        let mut numbers = pending.dropped.iter().chain(pending.redefined.keys());
+        newest.changes != self.changes && numbers.any(|n| self.place_among_new(*n).is_none())
     }
 
     /// Which of the new tables and indexes this is, from 0, or `None` if it isn't new.

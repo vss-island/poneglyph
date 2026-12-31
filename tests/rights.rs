@@ -283,6 +283,45 @@ async fn what_is_revoked_is_gone_in_open_transactions() {
         assert_eq!(state(&error), "42501", "{sql}");
         run(&boss, "ROLLBACK TO a").await;
     }
+    run(&boss, "ROLLBACK").await;
+    run(&first, "CREATE TABLE u (id int PRIMARY KEY)").await;
+    // What it has changed about the same user or table can't be committed any more, and must not count either.
+    let cases = [
+        (
+            "ALTER USER boss PASSWORD 'new'",
+            "ALTER USER boss NOSUPERUSER",
+        ),
+        ("ALTER USER boss CREATEDB", "ALTER USER boss NOSUPERUSER"),
+        ("ALTER TABLE t ADD n int", "ALTER USER boss NOSUPERUSER"),
+        (
+            "GRANT SELECT ON v TO boss",
+            "REVOKE SELECT ON v FROM boss; ALTER USER boss NOSUPERUSER",
+        ),
+        ("DROP VIEW v", "ALTER USER boss NOSUPERUSER"),
+    ];
+    for (own, theirs) in cases {
+        run(&first, "ALTER USER boss SUPERUSER NOCREATEDB").await;
+        run(
+            &boss,
+            &format!("BEGIN; SAVEPOINT a; {own}; SELECT * FROM u"),
+        )
+        .await;
+        run(&first, theirs).await;
+        for sql in ["SELECT * FROM u", "CREATE ROLE other"] {
+            let error = simple(&boss, sql).await.expect_err(sql);
+            let expected = if sql.starts_with("SELECT") {
+                "40001"
+            } else {
+                "25P02"
+            };
+            assert_eq!(state(&error), expected, "{own}: {sql}");
+        }
+        // Without its own change, it can go on, with the rights that it has now.
+        run(&boss, "ROLLBACK TO a; SELECT 1").await;
+        let error = simple(&boss, "SELECT * FROM u").await.expect_err(own);
+        assert_eq!(state(&error), "42501", "{own}");
+        run(&boss, "ROLLBACK").await;
+    }
 }
 
 /// `SET ROLE` chooses a role, and not whoever has its name later.

@@ -569,12 +569,18 @@ impl OwnRows {
     pub fn rights(&self, db: &Database) -> Arc<Catalog> {
         let newest = db.catalog();
         match &self.changed {
-            Some((pending, catalog)) => match catalog.with_rights_of(&newest, pending) {
+            Some((_, catalog)) => match catalog.with_rights_of(&newest) {
                 Some(newer) => newer.into(),
                 None => catalog.clone(),
             },
             None => newest,
         }
+    }
+
+    /// Whether the commit will fail, because others have changed the tables, users or rights since the transaction did.
+    pub fn is_too_old(&self, db: &Database) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|(pending, catalog)| catalog.is_too_old(&db.catalog(), pending))
     }
 
     /// Whether the transaction makes, drops or alters tables.
