@@ -352,6 +352,8 @@ struct Cluster {
     sent: Vec<Transaction>,
     /// The shard that each of them went to.
     coordinators: Vec<ShardId>,
+    /// How often one has handed a transaction over to another.
+    forwarded: usize,
     /// Whether any shard of a transaction can be its coordinator, and not only the one of the first write.
     goes_anywhere: bool,
     unanswered: HashMap<Token, Transaction>,
@@ -427,6 +429,7 @@ impl Cluster {
             epochs: vec![Epoch::FIRST; shard_count],
             sent: Vec::new(),
             coordinators: Vec::new(),
+            forwarded: 0,
             goes_anywhere: false,
             unanswered: HashMap::new(),
             answers: HashMap::new(),
@@ -517,6 +520,30 @@ impl Cluster {
                     let sent = self.unanswered.remove(&to).expect("one reply per request");
                     self.answers.insert(to, result.clone());
                     self.on_reply(&sent, result);
+                }
+                Output::Forward {
+                    to,
+                    reply_to,
+                    transaction,
+                } => {
+                    assert_eq!(transaction, self.unanswered[&reply_to]);
+                    self.coordinators[reply_to] = to;
+                    self.forwarded += 1;
+                    if self.stopped == Some(to) {
+                        let result = Err(Reject::ShardUnavailable(to));
+                        self.deliver(
+                            from,
+                            vec![Output::Reply {
+                                to: reply_to,
+                                result,
+                            }],
+                        );
+                        continue;
+                    }
+                    self.inboxes[to.0 as usize].push_back(Input::Commit {
+                        reply_to,
+                        transaction,
+                    });
                 }
             }
         }

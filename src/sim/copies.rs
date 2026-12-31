@@ -557,7 +557,9 @@ impl Machines {
                 }
                 Event::Says(outputs) => {
                     for output in &outputs {
-                        if let Output::Reply { to, .. } = output {
+                        if let Output::Reply { to, .. } | Output::Forward { reply_to: to, .. } =
+                            output
+                        {
                             self.groups[shard].copies[i].tokens.remove(to);
                         }
                     }

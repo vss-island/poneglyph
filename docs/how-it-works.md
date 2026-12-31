@@ -35,6 +35,8 @@ it says (`src/sql/session/guesses.rs`). So clients of different nodes that take 
 
 If a transaction has rows on several shards, one of these shards coordinates it. That can be any of them, so a node takes one that it leads
 itself, if there is one (`Places::coordinator` in `src/actor.rs`). It saves a way to another node and back.
+If somebody else is changing one of its rows at that moment, it hands the transaction over to the shard of the first row, which then coordinates
+all transactions for the next five seconds. So clients of several nodes that change the same rows in the same order take turns.
 
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards

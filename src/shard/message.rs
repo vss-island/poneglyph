@@ -167,6 +167,13 @@ pub(crate) enum Output<T> {
         at: Time,
         message: PeerMessage,
     },
+    /// Another shard should coordinate this transaction, because it has come in the way of others here. It was called off, so
+    /// it is as if this shard had never got it.
+    Forward {
+        to: ShardId,
+        reply_to: T,
+        transaction: Transaction,
+    },
 }
 
 impl Transaction {

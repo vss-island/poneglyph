@@ -2358,3 +2358,27 @@ fn a_node_knows_its_tables_when_the_time_is_over() {
     assert_eq!(client.ok(left), "0");
     client.ok("INSERT INTO t VALUES (4, 10)");
 }
+
+/// With several columns, there would be a place for every combination of their values.
+#[test]
+fn the_first_rows_by_several_columns_are_the_same_with_and_without_an_index() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, k int, l int, m int); \
+         CREATE TABLE e (id int PRIMARY KEY, k int, l int, m int); CREATE INDEX i ON e (k, l, m); \
+         INSERT INTO a SELECT n, n % 7, n % 5, n % 3 FROM generate_series(0, 60) n; \
+         INSERT INTO e SELECT n, n % 7, n % 6, n % 4 FROM generate_series(0, 500) n");
+    for rows in [4, 30, 61] {
+        for same in [
+            "e.k = a.k AND e.l = a.l",
+            "e.k = a.k AND e.l = a.l AND e.m = a.m",
+        ] {
+            let query = format!(
+                "SELECT a.id, e.id FROM a CROSS JOIN LATERAL \
+                 (SELECT * FROM e WHERE {same} ORDER BY e.m DESC, e.id DESC LIMIT 2) e \
+                 WHERE a.id < {rows} ORDER BY 1, 2"
+            );
+            let sorted = query.replace("e.id DESC LIMIT", "e.id + 0 DESC LIMIT");
+            assert_eq!(client.ok(&query), client.ok(&sorted), "{query}");
+        }
+    }
+}

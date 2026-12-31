@@ -178,6 +178,29 @@ impl<T> Pending<T> {
         self.writes.sort_by_key(|(index, _)| *index);
     }
 
+    /// Gives the transaction back for the shard of its first write, if that isn't the `current` one. Not if some writes were left
+    /// out, because then the other one couldn't tell the client about them.
+    pub(super) fn for_first(
+        self,
+        current: ShardId,
+        shard_count: ShardCount,
+    ) -> Result<(ShardId, T, Transaction), Self> {
+        let first = self.writes.first().map(|(_, w)| w.shard(shard_count));
+        let is_whole = self.duplicates.is_empty() && self.repeated.is_empty();
+        let Some(first) = first.filter(|first| is_whole && *first != current) else {
+            return Err(self);
+        };
+        let transaction = Transaction {
+            writes: self.writes.into_iter().map(|(_, write)| write).collect(),
+            must_be_new: self.must_be_new,
+            steps: self.steps,
+            unreferenced: self.unreferenced,
+            versions: self.versions,
+            after: self.after,
+        };
+        Ok((first, self.reply_to, transaction))
+    }
+
     /// Leaves out writes that were already made, unless they had to be new.
     pub(super) fn leave_out(&mut self, duplicates: Vec<Duplicate>) -> Result<(), Reject> {
         let mut indexes = duplicates.iter().map(|d| d.index);

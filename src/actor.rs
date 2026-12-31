@@ -68,6 +68,9 @@ const MAX_READING_TIME: Duration = Duration::from_millis(2);
 /// How often a shard sends messages again that have got no answer.
 const REMIND: Duration = Duration::from_secs(1);
 
+/// How long the shard of the first row coordinates again after transactions have got in each other's way.
+const CROWDED: Duration = Duration::from_secs(5);
+
 /// Where the answer to a commit goes.
 pub(crate) enum ReplyTo {
     /// A client of this node. It blocks no thread meanwhile.
@@ -122,6 +125,9 @@ pub(crate) struct Places {
     journal: Option<Journal>,
     combiner: Combiner,
     signs: Signs,
+    /// For each shard, until when it only coordinates what begins with one of its rows, in milliseconds since `started`.
+    crowded: Vec<AtomicU64>,
+    started: Instant,
 }
 
 struct Place {
@@ -154,6 +160,33 @@ enum At {
 }
 
 impl Place {
+    /// Gives a transaction to the shard that is here, to coordinate it.
+    fn commit(&self, shard: ShardId, transaction: Transaction, reply_to: ReplyTo) {
+        match &self.at {
+            // A shard that has failed drops the message, and then the client hears why.
+            At::Here(_) if self.is_running || self.failure.is_some() => self.send(Input::Commit {
+                reply_to,
+                transaction,
+            }),
+            // Not worth sending, and it may not even fit into a message.
+            At::Node(_) if is_too_large(&transaction) => {
+                reply_to.reply(Err(Reject::TransactionTooLarge));
+            }
+            At::Node(link) if self.is_running => {
+                let on_response = move |response| {
+                    if let Response::Commit(result) = response {
+                        reply_to.reply(result);
+                    }
+                };
+                link.ask(shard, Request::Commit(transaction), Box::new(on_response));
+            }
+            _ => {
+                // Nothing was sent, so nothing can have happened.
+                reply_to.reply(Err(Reject::ShardUnavailable(shard)));
+            }
+        }
+    }
+
     fn send(&self, input: Input<ReplyTo>) {
         if let At::Here(mailbox) = &self.at {
             if let Some(glass) = &self.glass
@@ -330,6 +363,14 @@ impl Places {
         for output in outputs {
             match output {
                 Output::Reply { to, result } => to.reply(result),
+                Output::Forward {
+                    to,
+                    reply_to,
+                    transaction,
+                } => {
+                    self.note_crowd(from);
+                    places[usize::from(to.0)].commit(to, transaction, reply_to);
+                }
                 Output::Send { to, at, message } => {
                     let place = &places[usize::from(to.0)];
                     match &place.at {
@@ -576,6 +617,9 @@ impl Places {
     }
 
     /// The shard that should coordinate a transaction. One on this node saves the way to another one and back.
+    ///
+    /// If clients of several nodes want the same rows, it is the shard of the first one again. Then transactions that have
+    /// these rows in the same order wait for each other in one place.
     pub fn coordinator(&self, transaction: &Transaction) -> ShardId {
         let places = self.read();
         let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
@@ -589,7 +633,18 @@ impl Places {
             return first;
         }
         let some = transaction.writes.iter().take(MAX_WRITES_HERE);
-        some.map(|w| w.shard(count)).find(is_here).unwrap_or(first)
+        let here = some.map(|w| w.shard(count)).find(is_here);
+        let is_free = |shard: &ShardId| {
+            let until = self.crowded[usize::from(shard.0)].load(Ordering::Relaxed);
+            until == 0 || self.started.elapsed().as_millis() as u64 >= until
+        };
+        here.filter(is_free).unwrap_or(first)
+    }
+
+    /// Notes that others got in the way of a transaction that this shard has coordinated.
+    fn note_crowd(&self, shard: ShardId) {
+        let until = (self.started.elapsed() + CROWDED).as_millis() as u64;
+        self.crowded[usize::from(shard.0)].store(until, Ordering::Relaxed);
     }
 
     /// Commits a transaction on the shard that must coordinate it. If the shard has stopped,
@@ -662,31 +717,7 @@ impl Places {
                 return;
             }
         }
-        match &place.at {
-            // A shard that has failed drops the message, and then the client hears why.
-            At::Here(_) if place.is_running || place.failure.is_some() => {
-                place.send(Input::Commit {
-                    reply_to,
-                    transaction,
-                })
-            }
-            // Not worth sending, and it may not even fit into a message.
-            At::Node(_) if is_too_large(&transaction) => {
-                reply_to.reply(Err(Reject::TransactionTooLarge));
-            }
-            At::Node(link) if place.is_running => {
-                let on_response = move |response| {
-                    if let Response::Commit(result) = response {
-                        reply_to.reply(result);
-                    }
-                };
-                link.ask(shard, Request::Commit(transaction), Box::new(on_response));
-            }
-            _ => {
-                // Nothing was sent, so nothing can have happened.
-                reply_to.reply(Err(Reject::ShardUnavailable(shard)));
-            }
-        }
+        place.commit(shard, transaction, reply_to);
     }
 
     /// Asks a shard. If it has stopped, `on_answer` is dropped.
@@ -1611,6 +1642,8 @@ impl ActorSystem {
                 journal,
                 combiner: Combiner::default(),
                 signs: Signs::default(),
+                crowded: shard_count.shards().map(|_| AtomicU64::new(0)).collect(),
+                started: Instant::now(),
             }),
             threads: Mutex::default(),
         };
@@ -1957,6 +1990,14 @@ mod tests {
         assert_eq!(coordinator(&[2, 1, 0]), 1);
         assert_eq!(coordinator(&[0, 1]), 0);
         assert_eq!(coordinator(&[2]), 2);
+        // Others want the same rows.
+        places.note_crowd(ShardId(1));
+        assert_eq!(coordinator(&[2, 1, 0]), 2);
+        assert_eq!(coordinator(&[2, 0, 1]), 0);
+        assert_eq!(coordinator(&[1, 2]), 1);
+        places.crowded[1].store(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(2));
+        assert_eq!(coordinator(&[2, 1, 0]), 1);
         // It could not answer.
         places.write()[1].is_running = false;
         assert_eq!(coordinator(&[2, 1, 0]), 0);
