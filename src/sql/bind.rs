@@ -1324,11 +1324,12 @@ impl<'a> Binder<'a> {
     }
 
     /// Resolves a query after `LATERAL`. `before` has the tables that it can use. Also returns an expression with its rows, see
-    /// [`SubqueryKind::Table`], if it does that.
+    /// [`SubqueryKind::Table`], if it does that or if `by_row` is set.
     pub fn bind_lateral(
         &mut self,
         query: &ast::Query,
         before: Scope,
+        by_row: bool,
     ) -> Result<(Select, Option<Expr>), SqlError> {
         self.scope = before;
         let (mut select, args) = self.plan_subquery(query)?;
@@ -1337,7 +1338,8 @@ impl<'a> Binder<'a> {
             Expr::Outer(index) => Some(*index),
             _ => None,
         });
-        if let Some(further) = further.collect::<Option<Vec<_>>>() {
+        let further = further.collect::<Option<Vec<_>>>();
+        if let Some(further) = further.filter(|_| !by_row) {
             select.renumber_outer(&further);
             return Ok((select, None));
         }
@@ -1383,6 +1385,11 @@ impl<'a> Binder<'a> {
         select.filter = Some(on);
         select.take_subqueries(&self.subqueries);
         for subquery in &mut select.subqueries {
+            // Within the query, it would run for each row.
+            if !subquery.is_dependent() && subquery.select.is_random() {
+                let what = "a subquery with random() or nextval() in the ON of LEFT JOIN LATERAL";
+                return Err(SqlError::unsupported(what));
+            }
             subquery.args.iter_mut().for_each(|e| e.visit(&mut enter));
         }
         self.subqueries[index].select = select;

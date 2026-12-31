@@ -1,8 +1,9 @@
 //! The tables in FROM, and how they are joined.
 
-use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
-
+use std::ops::ControlFlow;
 use std::sync::Arc;
+
+use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor, Visit};
 
 use super::computed::plan_function;
 use super::{
@@ -34,14 +35,14 @@ impl From {
     fn add(
         &mut self,
         relation: &TableFactor,
-        before: Scope,
+        (before, by_row): (Scope, bool),
         known: &Tables,
         binder: &mut Binder,
     ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
         let mut lateral = None;
         let named = match relation {
             TableFactor::Derived { .. } => {
-                let (query, name, rows) = plan_derived(relation, before, known, binder)?;
+                let (query, name, rows) = plan_derived(relation, (before, by_row), known, binder)?;
                 // Several can be without a name, and nothing can be qualified with it.
                 let name = name.unwrap_or_else(|| format!("\0{}", self.names.len()));
                 match rows {
@@ -161,7 +162,7 @@ fn plan_items(
     for item in list {
         let before = Scope::new(items.clone());
         let (relation, joins) = without_parentheses(item);
-        let (mut joined, table, lateral) = from.add(relation, before, known, binder)?;
+        let (mut joined, table, lateral) = from.add(relation, (before, false), known, binder)?;
         // Whether `joined` has the tables of the items before this one.
         let mut has_others = lateral.is_some();
         if let Some(function) = lateral {
@@ -183,6 +184,7 @@ fn plan_items(
             } else {
                 let before = items.iter().chain([&names]).cloned();
                 let before = Scope::new(before.collect());
+                let before = (before, has_subquery_on_left(join));
                 let (right, table, lateral) = from.add(&join.relation, before, known, binder)?;
                 (right, vec![table], lateral)
             };
@@ -240,6 +242,25 @@ fn plan_items(
     Ok(all)
 }
 
+/// Whether this is a LEFT JOIN with a subquery in its ON. That can need the row, which is only possible within a query that runs
+/// for each row.
+fn has_subquery_on_left(join: &ast::Join) -> bool {
+    use ast::JoinOperator as Op;
+    let (Op::Left(ast::JoinConstraint::On(on)) | Op::LeftOuter(ast::JoinConstraint::On(on))) =
+        &join.join_operator
+    else {
+        return false;
+    };
+    struct Queries;
+    impl ast::Visitor for Queries {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    on.visit(&mut Queries).is_break()
+}
+
 fn dependent_condition() -> SqlError {
     let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
     SqlError::unsupported(what).hint("Compute it in a query in FROM, and join that.")
@@ -279,7 +300,7 @@ fn plan_inner(
         if let Some(inner) = in_parentheses(relation) {
             return plan_inner(inner, &before.items, from, known, binder);
         }
-        let (joined, table, lateral) = from.add(relation, before, known, binder)?;
+        let (joined, table, lateral) = from.add(relation, (before, false), known, binder)?;
         match lateral {
             None => Ok((joined, vec![table])),
             Some(_) => Err(SqlError::unsupported(
@@ -606,10 +627,10 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 }
 
 /// Resolves a query in FROM. Also returns its name, if it has one, and an expression with its rows if it uses columns of the
-/// tables before it. After `LATERAL`, it can.
+/// tables before it. After `LATERAL`, it can. With `by_row`, such a query always gives that expression.
 fn plan_derived(
     from: &TableFactor,
-    before: Scope,
+    (before, by_row): (Scope, bool),
     known: &Tables,
     binder: &mut Binder,
 ) -> Result<(Derived, Option<String>, Option<Expr>), SqlError> {
@@ -631,7 +652,9 @@ fn plan_derived(
     }
     let alias = alias.as_ref().map(|alias| name_of(&alias.name));
     let (select, rows) = match lateral {
-        true if before.tables().next().is_some() => binder.bind_lateral(subquery, before)?,
+        true if before.tables().next().is_some() => {
+            binder.bind_lateral(subquery, before, by_row)?
+        }
         _ => {
             let select = plan_subquery(subquery, known, binder.params, binder.around)?;
             (select, None)

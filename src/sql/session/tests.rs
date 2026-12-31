@@ -921,7 +921,10 @@ fn a_small_select_does_not_block_the_thread() {
     client.ok("INSERT INTO lines SELECT page, 0, 0 FROM generate_series(2, 60) page");
     client.ok("INSERT INTO lines VALUES (1, 1, 7), (1, 2, 5), (1, 3, 6)");
     client.ok("BEGIN; INSERT INTO lines VALUES (1, 4, 4)");
-    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    // A shard that is still busy with the changes is looked at again after a moment.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build();
     let runtime = runtime.unwrap();
     for (sql, expected) in [
         ("SELECT n FROM t WHERE id = 2", vec!["20"]),
