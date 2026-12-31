@@ -205,7 +205,9 @@ impl<S: Storage, T> Shard<S, T> {
         is_yes
             && self.pending.get(&hold).is_some_and(|pending| {
                 let votes = &pending.votes;
-                votes.are_good() && votes.missing.iter().eq([&from])
+                votes.are_good()
+                    && votes.missing.iter().eq([&from])
+                    && self.outdated(pending).is_none()
             })
     }
 
