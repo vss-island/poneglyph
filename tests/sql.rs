@@ -2743,7 +2743,7 @@ async fn a_table_that_is_altered_during_a_statement_is_planned_again() {
         two.batch_execute(sql).await.unwrap();
         started.elapsed()
     };
-    loop {
+    for _ in 0..10 {
         let sql = "DROP TABLE IF EXISTS t; CREATE TABLE t (id int PRIMARY KEY, a int, b int); INSERT INTO t VALUES (1, 10, 20), (2, 11, 21)";
         one.batch_execute(sql).await.unwrap();
         let slow =
@@ -2752,9 +2752,10 @@ async fn a_table_that_is_altered_during_a_statement_is_planned_again() {
         // Otherwise, a slow machine can have altered it after the statement.
         if took < Duration::from_secs(1) {
             assert_eq!(rows.unwrap(), "20|10 21|11");
-            break;
+            return;
         }
     }
+    panic!("the table was never altered during the statement");
 }
 
 /// A transaction that has made a table goes on with the definitions of the others from then. If somebody adds a column to one
