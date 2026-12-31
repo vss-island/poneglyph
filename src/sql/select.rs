@@ -464,6 +464,7 @@ pub(super) fn next_rows(
         direction: Some(Direction::Ascending),
         hidden: HashSet::new(),
         is_whole: false,
+        needs_index: false,
         interrupt: Interrupt::current(),
     };
     let parts = db.ledger.ask_each(vec![(shard, Arc::new(scan))]);
@@ -942,6 +943,7 @@ fn fetch_after(
     }
     if has_skipped && let Ok(Ok(parts)) = db.ledger.look(&scans) {
         // What is left is often only a page.
+        learn_of_indexes(db, table, &parts);
         return Ok(std::iter::once(places.own_part).chain(parts).collect());
     }
     let is_whole_table = reads_everything(&scans);
@@ -1159,6 +1161,7 @@ impl Places {
                 direction,
                 hidden: self.hidden.remove(&shard).unwrap_or_default(),
                 is_whole,
+                needs_index: false,
                 interrupt: interrupt.clone(),
             };
             (shard, Arc::new(scan))

@@ -240,3 +240,8 @@ COMMIT
 
 statement error (22012)
 SELECT 1 / (id - 100) FROM pages WHERE 1 / (id - 100) >= 0 ORDER BY id LIMIT 1 OFFSET 300
+
+# Also an error in a row that is left out
+
+statement error (22012)
+SELECT 1 / (id - 100) FROM pages ORDER BY id LIMIT 1 OFFSET 300

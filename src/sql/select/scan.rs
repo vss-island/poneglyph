@@ -37,6 +37,8 @@ pub(crate) struct Scan {
     pub(super) hidden: HashSet<Arc<[u8]>>,
     /// Must not pause, however long it takes.
     pub(super) is_whole: bool,
+    /// The range leaves out rows that the filter doesn't, so without the index this would find too many.
+    pub(super) needs_index: bool,
     /// That of the statement, if it runs on this node.
     #[serde(skip)]
     pub(super) interrupt: Option<Interrupt>,
@@ -72,6 +74,7 @@ impl Scan {
             direction: None,
             hidden: HashSet::new(),
             is_whole: false,
+            needs_index: false,
             interrupt: None,
         }
     }
@@ -343,6 +346,9 @@ impl Running {
             if let Some(Access::Index { index, .. }) = scan.accesses.first() {
                 let usable = state.usable(*index, at);
                 self.without_index = usable != Usable::Yes;
+                if self.without_index && scan.needs_index {
+                    return Err(too_old());
+                }
                 part.lacks_index |= usable == Usable::Unknown;
             }
         }

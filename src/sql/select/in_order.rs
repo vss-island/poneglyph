@@ -50,7 +50,9 @@ enum Step {
 struct Counted<'s> {
     table: &'s Table,
     filter: Option<&'s Expr>,
-    /// The columns that the filter needs.
+    /// What can fail in the result. A row that is left out must not hide an error.
+    fallible: Vec<&'s Expr>,
+    /// The columns that these need.
     reads: Vec<bool>,
     values: Vec<Value>,
     covering: Option<Covering>,
@@ -105,9 +107,11 @@ pub(super) fn skip(
     let (mut skipped, mut busy, mut has_begun) = (0, 0, false);
     while skipped < offset {
         interrupt::check()?;
+        let (_, scan) = &scans[0];
         let found = db.ledger.look_at_all(&shards, |states| {
             let mut sources = Vec::with_capacity(states.len());
             for (state, _) in states {
+                scan.check(state)?;
                 match Rows::of(state, table, index, &range, direction, at)? {
                     Some(rows) => sources.push(rows),
                     None => return Ok(None),
@@ -144,6 +148,7 @@ pub(super) fn skip(
     for (_, scan) in scans {
         let scan = Arc::make_mut(scan);
         scan.needed = scan.needed.map(|needed| needed.saturating_sub(skipped));
+        scan.needs_index = index.is_some();
         match &mut scan.accesses[0] {
             Access::Rows { range: old, .. } | Access::Index { range: old, .. } => {
                 old.clone_from(&range);
@@ -198,26 +203,29 @@ impl<'a> Rows<'a> {
 }
 
 impl<'s> Counted<'s> {
-    /// `None` if the entries of the index don't have all that the filter needs.
+    /// `None` if the entries of the index don't have all that this needs.
     fn new(table: &'s Table, select: &'s Select, index: Option<TableNumber>) -> Option<Self> {
         let filter = select.filter.as_ref();
+        let fallible: Vec<_> = select.of_result().filter(|e| !e.cannot_fail()).collect();
         let mut reads = vec![false; table.columns.len()];
-        for column in filter.iter().flat_map(|e| e.columns()) {
+        for column in filter.iter().chain(&fallible).flat_map(|e| e.columns()) {
             *reads.get_mut(column)? = true;
         }
-        let covering = match index.filter(|_| filter.is_some()) {
+        let covering = match index.filter(|_| filter.is_some() || !fallible.is_empty()) {
             Some(index) => {
-                let only_filter = Select {
+                let needed = Select {
                     filter: select.filter.clone(),
+                    output: fallible.iter().copied().cloned().collect(),
                     ..Select::nothing()
                 };
-                Some(Covering::new(table, &only_filter, index)?)
+                Some(Covering::new(table, &needed, index)?)
             }
             None => None,
         };
         Some(Self {
             table,
             filter,
+            fallible,
             values: vec![Value::Null; reads.len()],
             reads,
             covering,
@@ -283,14 +291,14 @@ impl<'s> Counted<'s> {
                     return Ok(Step::End);
                 };
                 source.key.extend_from_slice(found.key);
-                source.counts = match (found.row, self.filter) {
-                    (None, _) => false,
-                    (Some(_), None) => true,
-                    (Some((_, row)), Some(filter)) => {
+                source.counts = match found.row {
+                    None => false,
+                    Some(_) if self.filter.is_none() && self.fallible.is_empty() => true,
+                    Some((_, row)) => {
                         self.table
                             .decode_columns(row, &self.reads, &mut self.values)
                             .ok_or_else(|| unreadable("a row", self.table))?;
-                        filter.holds(&&self.values[..])?
+                        is_in_result(self.filter, &self.fallible, &&self.values[..])?
                     }
                 };
             }
@@ -302,17 +310,31 @@ impl<'s> Counted<'s> {
                     return Ok(Step::Cut);
                 }
                 source.key.extend_from_slice(found.entry);
-                source.counts = match (&mut self.covering, self.filter) {
-                    (Some(covering), Some(filter)) => match covering.read(found.entry) {
-                        Some(row) => filter.holds(&row)?,
-                        None => return Err(unreadable("an index entry", self.table)),
-                    },
-                    _ => true,
+                source.counts = match &mut self.covering {
+                    Some(covering) => {
+                        let row = covering.read(found.entry);
+                        let row = row.ok_or_else(|| unreadable("an index entry", self.table))?;
+                        is_in_result(self.filter, &self.fallible, &row)?
+                    }
+                    None => true,
                 };
             }
         }
         Ok(Step::Row)
     }
+}
+
+/// Whether the filter holds for a row. If so, this also computes what can fail.
+fn is_in_result(filter: Option<&Expr>, fallible: &[&Expr], row: Row) -> Result<bool, SqlError> {
+    if let Some(filter) = filter
+        && !filter.holds(row)?
+    {
+        return Ok(false);
+    }
+    for e in fallible {
+        e.look(row)?;
+    }
+    Ok(true)
 }
 
 /// What [`read`] reads from one shard.
