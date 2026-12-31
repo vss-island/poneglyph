@@ -1025,16 +1025,17 @@ impl Batch {
         key.collect()
     }
 
-    /// Adds conditions to [`Batch::rows`], so that it only reads what can have one of these keys.
+    /// Adds conditions to [`Batch::rows`], so that it only reads what can have one of these keys. Null equals nothing, so a key
+    /// with a null in it adds nothing.
     fn look_for(&self, rows: &mut Select, keys: &[Values]) {
         let compared = match &rows.grouping {
             Some(grouping) => &grouping.keys,
             None => &rows.output,
         };
         let compared = compared[..self.keys.len()].to_vec();
+        let whole = keys.iter().filter(|key| !key.iter().any(Value::is_null));
         for (index, e) in compared.into_iter().enumerate() {
-            let values = keys.iter().map(|key| key[index].clone());
-            let values = Arc::new(values.filter(|v| !v.is_null()).collect());
+            let values = Arc::new(whole.clone().map(|key| key[index].clone()).collect());
             rows.add_condition(Expr::InSet(e.into(), values));
         }
     }
@@ -1050,7 +1051,7 @@ impl Batch {
         if args.len() > MAX_KEYS {
             return false;
         }
-        // Whoever needs a value that can't be computed notices that later. Null equals nothing.
+        // Whoever needs a value that can't be computed notices that later.
         let keys = args.iter().filter_map(|args| self.key(args).ok());
         let keys = Vec::from_iter(keys.filter(|key| !key.iter().any(Value::is_null)));
         let mut select = self.rows.clone();

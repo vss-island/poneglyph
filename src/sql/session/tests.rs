@@ -2365,7 +2365,7 @@ fn the_first_rows_by_several_columns_are_the_same_with_and_without_an_index() {
     let mut client = Client::new();
     client.ok("CREATE TABLE a (id int PRIMARY KEY, k int, l int, m int); \
          CREATE TABLE e (id int PRIMARY KEY, k int, l int, m int); CREATE INDEX i ON e (k, l, m); \
-         INSERT INTO a SELECT n, n % 7, n % 5, n % 3 FROM generate_series(0, 60) n; \
+         INSERT INTO a SELECT n, n % 7, nullif(n % 5, 4), nullif(n % 3, 2) FROM generate_series(0, 60) n; \
          INSERT INTO e SELECT n, n % 7, n % 6, n % 4 FROM generate_series(0, 500) n");
     for rows in [4, 30, 61] {
         for same in [
