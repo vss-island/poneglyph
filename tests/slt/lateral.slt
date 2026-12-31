@@ -469,3 +469,12 @@ a 3 NULL NULL
 b NULL 6 2
 c 4 NULL NULL
 d NULL NULL NULL
+
+# The condition only sees the row that the query's own LIMIT leaves.
+query II
+SELECT a.x, q.id FROM (VALUES (1), (2)) AS a (x)
+LEFT JOIN LATERAL (SELECT v.id FROM (VALUES (5), (20)) AS v (id) WHERE a.x > 0 ORDER BY v.id LIMIT 1) q ON q.id > a.x * 4
+ORDER BY 1
+----
+1 5
+2 NULL

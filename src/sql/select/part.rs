@@ -76,6 +76,8 @@ pub(in crate::sql) struct Part<S> {
     last: Option<Vec<Value>>,
     /// The memory for the next key of a group.
     key: Vec<Value>,
+    /// The same with what counts in one of the [`GroupPlan::sets`].
+    key_of_set: Vec<Value>,
     /// The memory for the next row.
     row: StoredRow,
     /// Of the rows that aren't from a shard.
@@ -182,6 +184,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             whole: None,
             last: None,
             key: Vec::new(),
+            key_of_set: Vec::new(),
             row: StoredRow::default(),
             steps: Steps::new(),
         }
@@ -292,6 +295,28 @@ impl<S: Deref<Target = Select>> Part<S> {
                 }
                 Ok::<_, SqlError>(grouping.aggregates.iter().map(Total::new).collect())
             };
+            if let Some((number, keys)) = grouping.keys.split_last()
+                && !grouping.sets.is_empty()
+            {
+                debug_assert!(number.columns().is_empty());
+                compute_into(keys, row, &mut self.key)?;
+                for (number, set) in grouping.sets.iter().enumerate() {
+                    let value = |(i, value): (usize, &Value)| match set.contains(&i) {
+                        true => value.clone(),
+                        false => Value::Null,
+                    };
+                    self.key_of_set.clear();
+                    let keys = self.key.iter().enumerate().map(value);
+                    self.key_of_set.extend(keys);
+                    self.key_of_set.push(Value::Int(number as i64));
+                    let totals = match self.groups.entry_ref(&self.key_of_set[..]) {
+                        EntryRef::Occupied(e) => e.into_mut(),
+                        EntryRef::Vacant(e) => e.insert(new(&self.key_of_set, &mut self.memory)?),
+                    };
+                    add_to(totals, &grouping.aggregates, row, &mut self.memory)?;
+                }
+                return Ok(Progress::More);
+            }
             let totals = if grouping.keys.is_empty() {
                 match &mut self.whole {
                     Some(totals) => totals,
@@ -324,27 +349,7 @@ impl<S: Deref<Target = Select>> Part<S> {
                     }
                 }
             };
-            for (total, aggregate) in totals.iter_mut().zip(&grouping.aggregates) {
-                match &aggregate.arg {
-                    None => total.add(Cow::Owned(Value::Bool(true)))?,
-                    Some(arg) => {
-                        let before = total.size_of_values();
-                        match &aggregate.listing {
-                            None if let Some(n) = total.integer_of(arg) => {
-                                let value = n.integer(row)?.map_or(Value::Null, Value::Int);
-                                total.add(Cow::Owned(value))?
-                            }
-                            None => total.add(arg.look(row)?)?,
-                            Some(plan) => total.add_to_list(arg, plan, aggregate.distinct, row)?,
-                        }
-                        if let Some(memory) = &mut self.memory {
-                            let after = total.size_of_values();
-                            memory.grow(after.saturating_sub(before))?;
-                            memory.reuse(before.saturating_sub(after));
-                        }
-                    }
-                }
-            }
+            add_to(totals, &grouping.aggregates, row, &mut self.memory)?;
             // Any of the groups will do, and there is nothing more to learn about those that are here.
             let is_any = self.select.order.is_empty()
                 && self.select.having.is_none()
@@ -557,7 +562,38 @@ fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
     Ok(values)
 }
 
-/// The same, with the memory of other values.
+/// Adds a row to the aggregates of its group.
+fn add_to(
+    totals: &mut [Total],
+    aggregates: &[Aggregate],
+    row: Row,
+    memory: &mut Option<Reserved>,
+) -> Result<(), SqlError> {
+    for (total, aggregate) in totals.iter_mut().zip(aggregates) {
+        match &aggregate.arg {
+            None => total.add(Cow::Owned(Value::Bool(true)))?,
+            Some(arg) => {
+                let before = total.size_of_values();
+                match &aggregate.listing {
+                    None if let Some(n) = total.integer_of(arg) => {
+                        let value = n.integer(row)?.map_or(Value::Null, Value::Int);
+                        total.add(Cow::Owned(value))?
+                    }
+                    None => total.add(arg.look(row)?)?,
+                    Some(plan) => total.add_to_list(arg, plan, aggregate.distinct, row)?,
+                }
+                if let Some(memory) = &mut *memory {
+                    let after = total.size_of_values();
+                    memory.grow(after.saturating_sub(before))?;
+                    memory.reuse(before.saturating_sub(after));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The same as [`compute`], with the memory of other values.
 fn compute_into(exprs: &[Expr], row: Row, values: &mut Vec<Value>) -> Result<(), SqlError> {
     values.clear();
     let mut size = 0;
@@ -731,6 +767,14 @@ fn merge_groups(
     needed: Option<usize>,
     memory: &mut Option<Reserved>,
 ) -> Result<Vec<Sortable>, SqlError> {
+    let sets = grouping.sets.iter().enumerate();
+    for (number, _) in sets.filter(|(_, set)| set.is_empty()) {
+        // As without GROUP BY, there is always a group for all rows.
+        let mut key = vec![Value::Null; grouping.keys.len() - 1];
+        key.push(Value::Int(number as i64));
+        let totals = grouping.aggregates.iter().map(Total::new).collect();
+        parts.push(Groups::from_iter([(key, totals)]));
+    }
     parts.retain(|part| !part.is_empty());
     let count: usize = parts.iter().map(Groups::len).sum();
     let threads = (count / MIN_FOR_THREAD).min(helpers::most());

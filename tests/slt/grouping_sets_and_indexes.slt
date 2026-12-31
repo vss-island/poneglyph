@@ -1,0 +1,73 @@
+# GROUPING SETS with expressions that an index has
+
+statement ok
+CREATE TABLE gx (id int PRIMARY KEY, a numeric, b int, s text, d interval)
+
+statement ok
+INSERT INTO gx VALUES (1, 1.0, 1, 'A', '1 month'), (2, 1.00, 2, 'a', '30 days'), (3, 2, 0, 'B', '1 day'), (4, NULL, 5, 'b', NULL)
+
+statement ok
+CREATE INDEX gx_low ON gx (lower(s))
+
+statement ok
+CREATE INDEX gx_div ON gx ((10 / b)) WHERE b <> 0
+
+query TII
+SELECT lower(s), 10 / b, count(*) FROM gx WHERE b <> 0 GROUP BY ROLLUP (lower(s), 10 / b) ORDER BY 1, 2
+----
+a 5 1
+a 10 1
+a NULL 2
+b 2 1
+b NULL 1
+NULL NULL 3
+
+query TII
+SELECT lower(s), count(*), grouping(lower(s)) FROM gx GROUP BY CUBE (lower(s)) ORDER BY 1, 2
+----
+a 2 0
+b 2 0
+NULL 4 1
+
+query TI
+SELECT lower(s), count(*) FROM gx WHERE b > 0 GROUP BY GROUPING SETS ((lower(s)), ()) HAVING lower(s) = 'a' ORDER BY 1, 2
+----
+a 2
+
+query TTI
+SELECT b * 1.0, b * 1.00, count(*) FROM gx GROUP BY GROUPING SETS ((b * 1.0), (b * 1.00)) ORDER BY 1, 2, 3
+----
+0.0 NULL 1
+1.0 NULL 1
+2.0 NULL 1
+5.0 NULL 1
+NULL 0.00 1
+NULL 1.00 1
+NULL 2.00 1
+NULL 5.00 1
+
+query TI
+SELECT sum(b * 1.0), grouping(b * 1.00) FROM gx GROUP BY GROUPING SETS ((b * 1.0, b * 1.00), (b * 1.0)) HAVING b * 1.0 > 1 ORDER BY 1, 2
+----
+2.0 0
+2.0 1
+5.0 0
+5.0 1
+
+query TI
+SELECT extract(epoch FROM d), count(*) FROM gx GROUP BY ROLLUP (d) ORDER BY 2, 1 DESC
+----
+NULL 1
+86400.000000 1
+2592000.000000 2
+NULL 4
+
+statement error (22012)
+SELECT 10 / b, count(*) FROM gx GROUP BY ROLLUP (10 / b)
+
+query IT
+SELECT max(10 / b), lower(s) FROM gx WHERE b <> 0 GROUP BY GROUPING SETS ((lower(s)), ()) ORDER BY 1, 2
+----
+2 b
+10 a
+10 NULL

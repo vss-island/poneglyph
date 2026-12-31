@@ -1204,11 +1204,14 @@ async fn huge_expressions_do_not_stop_the_server() {
     let sql = format!("SELECT length(a) FROM ({}) x", text_of(12));
     assert_eq!(text(&client, &sql).await.unwrap(), "16777216");
     let columns = ["a"; 100].join(", ");
+    // The same key would only be kept once.
+    let keys: Vec<_> = (0..100).map(|n| format!("a || '{n}'")).collect();
+    let keys = keys.join(", ");
     for sql in [
         text_of(20),
         format!("SELECT ({})", text_of(20)),
         format!("SELECT {columns} FROM ({}) x", text_of(12)),
-        format!("SELECT 1 FROM ({}) x GROUP BY {columns}", text_of(12)),
+        format!("SELECT 1 FROM ({}) x GROUP BY {keys}", text_of(12)),
     ] {
         assert_eq!(failure(&client, &sql).await.0, "54000", "{sql}");
     }

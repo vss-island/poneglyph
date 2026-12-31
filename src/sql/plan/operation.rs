@@ -256,6 +256,7 @@ impl Select {
         }
         self.grouping = Some(GroupPlan {
             keys,
+            sets: Vec::new(),
             aggregates: Vec::new(),
         });
     }

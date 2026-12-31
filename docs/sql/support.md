@@ -42,7 +42,7 @@ into the box to search this page.
 | `INSERT`, `UPDATE` or `DELETE` within `WITH` | Yes | At the top of a statement. See [Changes in WITH](changes.md#changes-in-with) |
 | `UNION`, `INTERSECT`, `EXCEPT`, `ALL` | Yes | |
 | `GROUP BY`, `HAVING`, `FILTER` | Yes | With the primary key in `GROUP BY`, the other columns of the table can be used, too |
-| `GROUPING SETS`, `ROLLUP`, `CUBE` | No | Use `UNION ALL` |
+| `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUPING` | Yes | Without `GROUP BY DISTINCT`. See [Subtotals](queries.md#subtotals) |
 | Window functions, `WINDOW` | Mostly | No `percent_rank`, `cume_dist`, `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
 | `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
 | `(a, b) > (1, 2)`, `(a, b) IN (…)` | Yes | See [Queries](queries.md#page-through-results). A row can't be a value by itself, as in `SELECT (a, b)` |

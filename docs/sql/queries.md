@@ -198,6 +198,32 @@ SELECT DISTINCT ON (account) account, id, amount FROM entries ORDER BY account, 
 `SELECT DISTINCT` does the same as `GROUP BY` with all columns of the result, so the shards already leave out most of the equal rows. With
 `DISTINCT ON`, each shard only keeps the first row for each value.
 
+## Subtotals
+
+`ROLLUP` adds rows with subtotals and a total to what `GROUP BY` returns. This shows the sum of each account, of each country, and of all:
+
+```sql
+SELECT country, name, sum(amount), GROUPING(country, name)
+FROM accounts JOIN entries ON entries.account = accounts.id
+GROUP BY ROLLUP (country, name) ORDER BY country, name;
+```
+
+```text
+ country | name  | sum | grouping
+---------+-------+-----+----------
+ JP      | Alice | 350 |        0
+ JP      | Bob   |  75 |        0
+ JP      |       | 425 |        1
+         |       | 425 |        3
+```
+
+- `ROLLUP (a, b)` groups by `a, b`, by `a`, and by nothing. `CUBE (a, b)` groups by every combination: also by `b` alone. `GROUPING SETS ((a, b), b)`
+  names the combinations, and can have `ROLLUP` and `CUBE` in it.
+- A column is null in the rows of a combination without it. `GROUPING (a, b)` tells these nulls from others: it is a number with a bit for
+  each argument, which is set if the row isn't grouped by it.
+- All of this reads the tables once. Each shard sums up its own rows for every combination, so many combinations take more time and memory.
+- Not possible: `GROUPING SETS` within `GROUPING SETS`, `GROUP BY DISTINCT`, and `GROUPING` in a subquery about the groups around it.
+
 ## Window functions
 
 They compute something for each row from others, such as a balance after every entry:

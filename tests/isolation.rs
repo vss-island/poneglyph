@@ -684,6 +684,8 @@ const WAYS_TO_READ: &[&str] = &[
     "SELECT count(*) FROM t",
     "SELECT max(id) FROM t",
     "SELECT g, sum(n) FROM t GROUP BY g",
+    "SELECT g, sum(n) FROM t GROUP BY ROLLUP (g)",
+    "SELECT g, n FROM t GROUP BY GROUPING SETS ((g), (n))",
     "SELECT DISTINCT ON (g) * FROM t ORDER BY g, n DESC",
     "SELECT id, sum(n) OVER (ORDER BY id) FROM t",
     "SELECT * FROM o JOIN t ON t.id = o.id",

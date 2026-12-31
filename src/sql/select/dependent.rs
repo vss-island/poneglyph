@@ -831,6 +831,7 @@ impl Batch {
             rows.output = (0..count + aggregates.len()).map(Expr::Column).collect();
             rows.grouping = Some(GroupPlan {
                 keys: compared,
+                sets: Vec::new(),
                 aggregates,
             });
             rest.filter = rest.having.take();
@@ -890,6 +891,7 @@ impl Batch {
             let output = (0..rows.output.len()).map(Expr::Column).collect();
             rows.grouping = Some(GroupPlan {
                 keys: std::mem::replace(&mut rows.output, output),
+                sets: Vec::new(),
                 aggregates: Vec::new(),
             });
         }
@@ -942,6 +944,7 @@ impl Batch {
             Some(grouping) if self.is_grouped => {
                 let plan = GroupPlan {
                     keys: Vec::new(),
+                    sets: Vec::new(),
                     aggregates: grouping.aggregates.clone(),
                 };
                 group(db, plan, Vec::new())?.0
