@@ -1865,7 +1865,9 @@ mod tests {
             let taken = glass.take_part(true).unwrap();
             let replies = [1, 10].map(|count| {
                 let (channel, reply) = oneshot::channel();
-                let change = all_of(Vec::from_iter((0..count).map(|n| insert(0, 100 * count + n, 1))));
+                let change = all_of(Vec::from_iter(
+                    (0..count).map(|n| insert(0, 100 * count + n, 1)),
+                ));
                 places.commit(ShardId(0), change, ReplyTo::Client(channel), false);
                 reply
             });
