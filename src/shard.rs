@@ -622,7 +622,8 @@ impl<S: Storage, T> Shard<S, T> {
             return Ok(false); // The state is ahead of the log.
         }
         self.state.start_maintaining(self.position())?;
-        Ok(true)
+        // Usually there is nothing more, and then nobody has to lock the shard again.
+        self.state.keep_up_a_bit()
     }
 
     /// Does the next step of that. Returns whether there is more.
