@@ -2,6 +2,7 @@
 
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{check_text_len, quote_literal};
+use crate::sql::memory::{ALLOCATION, size_of_values};
 use crate::sql::system::quoted;
 use crate::sql::value::{Value, check_array_size};
 
@@ -139,25 +140,35 @@ pub(crate) fn split(args: &[Value]) -> Result<Value, SqlError> {
     let [Value::Text(text), delimiter, null @ ..] = args else {
         return Ok(Value::Null);
     };
-    let item = |item: &str| match null {
-        [Value::Text(null)] if null == item => Value::Null,
-        _ => Value::Text(item.into()),
+    let is_null = |item: &str| matches!(null, [Value::Text(null)] if null == item);
+    let item = |item: &str| match is_null(item) {
+        true => Value::Null,
+        false => Value::Text(item.into()),
     };
-    // Each item takes much more memory than its text.
-    let check = |count: usize| check_array_size(count.saturating_mul(size_of::<Value>()));
+    // Each item takes much more memory than its text, so this looks before it makes them.
+    let size = |item: &str| {
+        let elsewhere = match is_null(item) {
+            true => 0,
+            false => ALLOCATION + item.len(),
+        };
+        size_of::<Value>() + elsewhere
+    };
+    let check = |size: usize| check_array_size(size.saturating_add(size_of_values(&[])));
     let items = match delimiter {
         _ if text.is_empty() => Vec::new(),
         Value::Text(delimiter) if delimiter.is_empty() => vec![item(text)],
         Value::Text(delimiter) => {
-            check(text.matches(delimiter.as_str()).count() + 1)?;
-            text.split(delimiter.as_str()).map(item).collect()
+            let parts = || text.split(delimiter.as_str());
+            check(parts().map(size).sum())?;
+            parts().map(item).collect()
         }
         _ => {
-            check(text.chars().count())?;
-            let chars = text.char_indices();
-            chars
-                .map(|(start, c)| item(&text[start..start + c.len_utf8()]))
-                .collect()
+            let chars = || {
+                text.char_indices()
+                    .map(|(start, c)| &text[start..start + c.len_utf8()])
+            };
+            check(chars().map(size).sum())?;
+            chars().map(item).collect()
         }
     };
     Value::array(items)

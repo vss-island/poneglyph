@@ -1485,8 +1485,9 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 }
                 _ => return Err(SqlError::unsupported("an array of arrays")),
             };
-            let bytes = size_of_values(std::slice::from_ref(item)) - size_of_values(&[]);
-            super::value::check_array_size(size.saturating_mul(bytes))?;
+            let empty = size_of_values(&[]);
+            let bytes = size_of_values(std::slice::from_ref(item)) - empty;
+            super::value::check_array_size(size.saturating_mul(bytes).saturating_add(empty))?;
             return Value::array(vec![item.clone(); size]);
         }
         (Function::ConcatAll, [Value::Text(between), parts @ ..]) => {
