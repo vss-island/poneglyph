@@ -95,6 +95,7 @@ pub(crate) enum Frame {
         /// Whether it may overtake other messages.
         #[serde(skip)]
         is_urgent: bool,
+        #[serde(with = "crate::at_once")]
         message: Vec<u8>,
     },
     Request {
