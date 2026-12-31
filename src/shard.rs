@@ -31,6 +31,9 @@
 //!
 //! If a shard finds that a write was already made, the coordinator starts again without that write.
 //!
+//! A shard does step 1, 2, 3 or 4 for a part with many rows bit by bit, with other transactions in between, see
+//! `src/shard/job.rs`.
+//!
 //! Two undecided transactions can want the same key, for example when a client sends one twice. A
 //! coordinator waits for the other transaction before it holds anything. A participant makes a
 //! later attempt wait for an earlier one. It refuses the opposite, and that coordinator then lets
@@ -165,10 +168,13 @@ use crate::types::{
 };
 
 mod attempts;
+mod job;
 mod message;
 mod pending;
 mod reads;
 
+use job::Job;
+pub(crate) use job::Ready;
 pub(crate) use message::{CommitResult, Input, Output, PeerMessage, ReadFn, Rest, Scope};
 use message::{No, Prepared, TellEnd, TellTime, Vote};
 pub(crate) use pending::Pending;
@@ -234,6 +240,8 @@ pub(crate) struct Shard<S, T> {
     /// decisions of other shards from earlier ones, see [`Self::handle_unwritten`].
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
+    /// The message that it handles in steps, see `src/shard/job.rs`.
+    job: Option<Job<T>>,
     /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
     pending: HashMap<AttemptNumber, Pending<T>>,
     /// Transactions that were sent back too often, with the calls of [`Shard::remind`] until they
@@ -360,6 +368,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// Writes what [`Self::handle_unwritten`] has left for later.
     pub fn write_rest(&mut self) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "it may be taken back");
+        assert!(!self.has_job(), "nobody goes on with it");
         self.flush()?;
         self.is_unconfirmed = false;
         Ok(())
@@ -377,6 +386,7 @@ impl<S: Storage, T> Shard<S, T> {
             before: None,
             unwritten: Vec::new(),
             outputs: Vec::new(),
+            job: None,
             pending: HashMap::new(),
             resting: Vec::new(),
             is_unconfirmed: false,
@@ -457,8 +467,16 @@ impl<S: Storage, T> Shard<S, T> {
         inputs: impl IntoIterator<Item = Input<T>>,
         now: Time,
     ) -> Result<Unwritten<S>, StorageError> {
+        self.batch_unwritten(|shard| shard.take_in(inputs, now))
+    }
+
+    fn batch_unwritten(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<(), StorageError>,
+    ) -> Result<Unwritten<S>, StorageError> {
+        assert!(!self.is_unconfirmed, "one batch at a time");
         self.before = Some(Before::new(self));
-        self.take_in(inputs, now)?;
+        work(self)?;
         self.is_unconfirmed = true;
         let can_wait =
             |e: &Entry| matches!(e.record, Record::Posted { .. } | Record::Released { .. });
@@ -530,6 +548,7 @@ impl<S: Storage, T> Shard<S, T> {
         assert!(!self.is_unconfirmed, "one batch at a time");
         self.clock.raise(now);
         for input in inputs {
+            self.end_job_before(&input)?;
             match input {
                 Input::Commit {
                     reply_to,
@@ -593,6 +612,22 @@ impl<S: Storage, T> Shard<S, T> {
             return Ok(()); // The state is ahead of the log.
         }
         self.state.maintain(self.position())
+    }
+
+    /// Does the first step of [`Self::maintain`]. Returns whether there is more, which is up to [`Self::maintain_on`]. Others can
+    /// look at the shard between the steps.
+    pub fn start_maintaining(&mut self) -> Result<bool, StorageError> {
+        assert!(!self.is_unconfirmed, "it may be taken back");
+        if !self.unwritten.is_empty() {
+            return Ok(false); // The state is ahead of the log.
+        }
+        self.state.start_maintaining(self.position())?;
+        Ok(true)
+    }
+
+    /// Does the next step of that. Returns whether there is more.
+    pub fn maintain_on(&mut self) -> Result<bool, StorageError> {
+        self.state.keep_up_a_bit()
     }
 
     /// Whether there is work that can be done while no requests are waiting.
@@ -665,6 +700,16 @@ impl<S: Storage, T> Shard<S, T> {
         Ok((lsn, at))
     }
 
+    /// The same for the record of a [`Job`] that makes its writes later.
+    fn write_only(&mut self, record: Record) -> Result<(Lsn, Time), StorageError> {
+        let at = self.clock.next();
+        let entry = Entry { at, record };
+        let lsn = self.position().next_lsn.after(self.unwritten.len());
+        self.state.apply_without_writes(&entry)?;
+        self.unwritten.push(entry);
+        Ok((lsn, at))
+    }
+
     fn reply(&mut self, to: T, result: CommitResult) {
         self.outputs.push(Output::Reply { to, result });
     }
@@ -703,8 +748,11 @@ impl<S: Storage, T> Shard<S, T> {
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
                 continue;
             }
+            // A job has none.
+            let Some(pending) = self.pending.get(&hold) else {
+                continue;
+            };
             let prepared_at = self.state.hold(attempt).expect("undecided").prepared_at;
-            let pending = &self.pending[&hold];
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
             let prepared = parts.into_iter().map(|(shard, part)| {

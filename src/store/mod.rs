@@ -318,14 +318,21 @@ impl Store {
 
     /// Does the work that goes with the entries that came in since the last call.
     pub fn keep_up(&mut self) -> Result<(), StorageError> {
-        while self.has_work() && (self.owed >= STEP || self.is_behind()) {
+        while self.keep_up_a_bit()? {}
+        Ok(())
+    }
+
+    /// Does a step of that. Returns whether there is more.
+    pub fn keep_up_a_bit(&mut self) -> Result<bool, StorageError> {
+        let has_to = |store: &Self| store.has_work() && (store.owed >= STEP || store.is_behind());
+        if has_to(self) {
             self.owed = self.owed.saturating_sub(STEP);
             self.step()?;
         }
         if !self.has_work() {
             self.owed = 0;
         }
-        Ok(())
+        Ok(has_to(self))
     }
 
     fn is_behind(&self) -> bool {
