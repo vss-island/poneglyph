@@ -278,7 +278,7 @@ impl Open {
         let must_be_new = std::mem::take(self.writes.must_be_new.for_good());
         for (index, (write, source)) in writes.into_iter().zip(sources).enumerate() {
             if is_kept(index, &write) {
-                if must_be_new.contains(&index) {
+                if must_be_new.contains(index) {
                     self.writes.must_be_new.insert(self.writes.len());
                 }
                 self.writes.writes.push(write);

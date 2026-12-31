@@ -33,6 +33,7 @@ use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Ask, EndsBefore, HoldsHaveEnded, Question, ReadFailure, Tables};
+use crate::record::Entry;
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
     self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope,
@@ -40,7 +41,7 @@ use crate::shard::{
 };
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
-use crate::together::{self, Member};
+use crate::together::{self, Hand, MIN_LARGE, Member};
 use crate::types::{Reject, ShardId, Transaction};
 
 mod combine;
@@ -524,16 +525,34 @@ impl Places {
         let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
         let count = count.expect("that many shards");
         let is_here = |shard: ShardId| places[usize::from(shard.0)].here().is_some();
-        if (can_wait || self.journal.is_some())
-            && transaction.len() <= MAX_WRITES_HERE
+        let is_large = transaction.len() >= MIN_LARGE && can_wait && self.journal.is_some();
+        let is_small = transaction.len() <= MAX_WRITES_HERE;
+        if (is_large || is_small && (can_wait || self.journal.is_some()))
             && is_here(shard)
-            && (transaction.writes.iter()).all(|w| is_here(w.key().shard(count)))
+            && (transaction.writes.iter()).all(|w| is_here(w.shard(count)))
         {
-            let shards = (transaction.writes.iter()).map(|w| w.key().shard(count));
+            let shards = (transaction.writes.iter()).map(|w| w.shard(count));
             let shards: BTreeSet<_> = shards.chain([shard]).collect();
             let is_across = shards.len() > 1;
-            let is_combined = self.journal.is_some() && self.combiner.wants(shards.len());
-            if can_wait || is_combined {
+            if is_large && is_across {
+                // Its shards work on it side by side, if none of them has something else to do. Without that, several clients
+                // with large transactions would take the shards from each other, and the actors would never get a turn for
+                // what others want.
+                drop(places);
+                let job = Job {
+                    shards,
+                    coordinator: shard,
+                    reply_to,
+                    transaction,
+                };
+                for job in self.commit_together(vec![job], false) {
+                    self.give(job);
+                }
+                return;
+            }
+            let is_combined =
+                is_small && self.journal.is_some() && self.combiner.wants(shards.len());
+            if is_small && (can_wait || is_combined) {
                 drop(places); // The answers need it again.
                 let job = Job {
                     shards,
@@ -926,7 +945,11 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         Some(Box::new(Turned {
             shared: self,
             turn,
-            unwritten: None,
+            worked: Worked {
+                shared: self,
+                unwritten: Mutex::new(None),
+            },
+            old: Vec::new(),
             locked: None,
             ready: Vec::new(),
         }))
@@ -968,13 +991,42 @@ trait Taken: Member<ReplyTo> {
 struct Turned<'a, S> {
     shared: &'a Shared<S>,
     turn: Turn<'a>,
-    unwritten: Option<Unwritten<S>>,
+    worked: Worked<'a, S>,
+    /// What is on disk now.
+    old: Vec<Entry>,
     locked: Option<RwLockWriteGuard<'a, Inside<S>>>,
     /// The reads that have waited for something in this batch.
     ready: Vec<ReadFn>,
 }
 
-impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
+/// A shard whose turn somebody has, for the threads that help.
+struct Worked<'a, S> {
+    shared: &'a Shared<S>,
+    unwritten: Mutex<Option<Unwritten<S>>>,
+}
+
+impl<S> Worked<'_, S> {
+    fn unwritten(&self) -> MutexGuard<'_, Option<Unwritten<S>>> {
+        let unwritten = self.unwritten.lock();
+        unwritten.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<S: Storage + Send + Sync> Hand<ReplyTo> for Worked<'_, S> {
+    fn change(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Direct<ReplyTo>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.shared.change(|shard| f(shard.change()))
+    }
+
+    fn unwritten(&self) -> Result<(u64, Vec<u8>), StorageError> {
+        let unwritten = self.shared.change(|shard| Ok(shard.end_batch()))?;
+        Ok(self.unwritten().insert(unwritten).new_frames())
+    }
+}
+
+impl<S: Storage + Send + Sync> Member<ReplyTo> for Turned<'_, S> {
     fn handle(
         &mut self,
         inputs: Vec<Input<ReplyTo>>,
@@ -988,16 +1040,20 @@ impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
         &mut self,
         f: &mut dyn FnMut(&mut dyn Direct<ReplyTo>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        self.shared.change(|shard| f(shard.change()))
+        self.worked.change(f)
+    }
+
+    fn hand(&self) -> Option<&dyn Hand<ReplyTo>> {
+        Some(&self.worked)
     }
 
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
-        let unwritten = self.shared.change(|shard| Ok(shard.end_batch()))?;
-        Ok(self.unwritten.insert(unwritten).new_frames())
+        Hand::unwritten(&self.worked)
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
-        let unwritten = self.unwritten.as_mut().expect("it was asked for");
+        let mut unwritten = self.worked.unwritten();
+        let unwritten = unwritten.as_mut().expect("it was asked for");
         unwritten.write_frames(offset, bytes)
     }
 
@@ -1009,7 +1065,8 @@ impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
     fn confirm(&mut self) -> Vec<Output<ReplyTo>> {
         let inside = self.locked.as_mut().expect("it is locked");
         let shard = inside.shard.as_mut().expect("the actor still runs");
-        shard.written(self.unwritten.take().expect("it was asked for"));
+        let unwritten = self.worked.unwritten().take();
+        self.old = shard.written(unwritten.expect("it was asked for"));
         let (outputs, ready) = shard.confirm_changes();
         let end = shard.position().offset;
         self.shared.log_end.store(end, Ordering::SeqCst);
@@ -1022,8 +1079,9 @@ impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
     }
 }
 
-impl<S: Storage> Taken for Turned<'_, S> {
+impl<S: Storage + Send + Sync> Taken for Turned<'_, S> {
     fn finish(&mut self) {
+        self.old = Vec::new();
         self.shared.read(std::mem::take(&mut self.ready));
         if let Err(e) = self.shared.change(Shard::maintain) {
             *self.turn = Some(e);
@@ -1053,6 +1111,9 @@ impl<'a> Member<ReplyTo> for Box<dyn Taken + 'a> {
         f: &mut dyn FnMut(&mut dyn Direct<ReplyTo>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         (**self).change(f)
+    }
+    fn hand(&self) -> Option<&dyn Hand<ReplyTo>> {
+        (**self).hand()
     }
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
         (**self).unwritten()
@@ -1193,14 +1254,17 @@ impl<S: Storage> Shared<S> {
         if let Some(unwritten) = &mut unwritten {
             unwritten.write()?;
         }
+        // These are only freed after the answers.
+        let mut old = Vec::new();
         let (outputs, ready) = match outputs {
             Some(outputs) => outputs,
             None => self.change(|shard| {
-                shard.written(unwritten.expect("there is one or the other"));
+                old = shard.written(unwritten.expect("there is one or the other"));
                 Ok(shard.confirm_changes())
             })?,
         };
         send(outputs);
+        drop(old);
         self.read(ready);
         self.change(Shard::maintain)
     }
@@ -1818,12 +1882,13 @@ mod tests {
                     }
                     let (from, to) = ((client + n) % 3, (client + n + 1 + n % 2) % 3);
                     // Others want to make the first row, too.
-                    let own = 1_000 + client * COMMITS + n;
-                    let transaction = all_of([
-                        insert(from as usize, n / 4, 1),
-                        insert(from as usize, own, 1),
-                        insert(to as usize, own, 1),
-                    ]);
+                    let own = 1_000 + (client * COMMITS + n) * MIN_LARGE as u64;
+                    // Several threads work on some of them.
+                    let rows = own..own + if n % 8 == 3 { MIN_LARGE as u64 } else { 1 };
+                    let shared = [insert(from as usize, n / 4, 1)];
+                    let rows =
+                        rows.flat_map(|row| [from, to].map(|shard| insert(shard as usize, row, 1)));
+                    let transaction = all_of(Vec::from_iter(shared.into_iter().chain(rows)));
                     let (channel, reply) = oneshot::channel();
                     places.commit(
                         transaction.coordinator(shard_count),

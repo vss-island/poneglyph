@@ -514,10 +514,12 @@ impl<S: Storage, T> Shard<S, T> {
         }
     }
 
-    /// Takes the log back, after everything is on disk. Must be followed by [`Self::confirm`].
-    pub fn written(&mut self, unwritten: Unwritten<S>) {
+    /// Takes the log back, after everything is on disk. Must be followed by [`Self::confirm`]. Gives back the records, because
+    /// it can take long to free them, and that can wait.
+    pub fn written(&mut self, unwritten: Unwritten<S>) -> Vec<Entry> {
         self.log = Some(unwritten.log);
         self.before = None;
+        unwritten.entries
     }
 
     fn take_in(

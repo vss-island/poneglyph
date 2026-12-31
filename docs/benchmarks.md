@@ -186,6 +186,37 @@ instead of one that no longer fits into the caches of the CPU. By turns, that ga
 prepared statement began with a copy of 29 KB of memory, now 5 KB. That made no difference that could be measured, but a connection
 takes 12 KB for its state instead of 46.
 
+### Many rows at once
+
+A statement that changes 100,000 rows, in Postgres and in Poneglyph before and after, by turns, as the middle one of about 20 runs on
+2026-12-31. One client, a table with a `bigint` as its key, or a `uuid` where it says so:
+
+| | Before | After | Postgres |
+| --- | ---: | ---: | ---: |
+| `COPY` | 214 ms | **77 ms** | 87 ms |
+| `INSERT … SELECT` | 237 ms | **106 ms** | 117 ms |
+| the same with random UUIDs | 221 ms | **131 ms** | 249 ms |
+| `UPDATE` of all rows | 287 ms | **240 ms** | 218 ms |
+| `UPDATE` of a tenth of them | 63 ms | **39 ms** | 40 ms |
+| `DELETE` | 227 ms | **207 ms** | 27 ms |
+
+- **The shards write their parts side by side.** A large transaction that finds all its shards idle commits on all of them at
+  once, each on a CPU of its own, with one sync for all.
+- **A statement that only adds rows no longer keeps a second list of them.** It was there to find a key that is given twice. Now the shards
+  find it when they commit. That needs a statement by itself, not in a transaction, and a table without `UNIQUE`.
+- **Lines of `COPY` without quotes or backslashes are read in a simpler way.**
+- **`DELETE` is still far behind.** Postgres only marks each row, and leaves the work to a later `VACUUM`.
+- **`COPY` in a transaction** takes 72 ms and its `COMMIT` 37 ms, 80 ms and 8 ms in Postgres.
+
+Several clients that load at the same time are still faster in Postgres. Rows per second:
+
+| | Before | After | Postgres |
+| --- | ---: | ---: | ---: |
+| 4 clients, 2,000 rows for each `COPY` | 875,000 | **1,061,000** | 1,480,000 |
+| 4 clients, 20,000 rows for each `COPY` | 1,000,000 | **1,260,000** | 1,910,000 |
+
+While they load, one in a hundred `INSERT`s of a fifth client takes longer than 10 ms or 49 ms, in Postgres 5 ms or 8 ms.
+
 ### Totals that may not be there yet
 
 A payment that is stored, and added to a daily total with `ON CONFLICT DO UPDATE`, sent as four statements by 128 clients of
