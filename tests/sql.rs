@@ -472,8 +472,6 @@ async fn a_failed_transaction_has_to_be_rolled_back() {
     let sql = "BEGIN READ ONLY; INSERT INTO t VALUES (9)";
     assert_eq!(failure(&client, sql).await.0, "25006");
     client.batch_execute("ROLLBACK").await.unwrap();
-    let sql = "BEGIN ISOLATION LEVEL SERIALIZABLE";
-    assert_eq!(failure(&client, sql).await.0, "0A000");
 }
 
 #[tokio::test]

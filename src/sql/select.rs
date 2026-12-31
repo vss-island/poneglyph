@@ -31,7 +31,7 @@ use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::old_rows::Pin;
 use crate::pace::Pace;
 use crate::shard::Scope;
-use crate::state::{PastRow, State};
+use crate::state::{NearEntries, NearRows, PastRow, State};
 use crate::store::Direction;
 use crate::types::{Error, RowKey, RowRange, ShardId};
 
@@ -146,9 +146,11 @@ pub(crate) async fn run_on_runtime(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let first = match run_quickly(db, select, params, now, own).await? {
+    let quick = run_quickly(db, select, params, now, own).await?;
+    let has_many_keys = matches!(quick, Quick::HasManyKeys);
+    let first = match quick {
         Quick::Done(rows) => return Ok(rows),
-        Quick::NotTried => Kind::Now,
+        Quick::NotTried | Quick::HasManyKeys => Kind::Now,
         Quick::NeedsPause => Kind::AsOfOneTime,
     };
     // This waits for the shards, and may have many rows to sort.
@@ -159,7 +161,7 @@ pub(crate) async fn run_on_runtime(
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
     let read = || try_readings_of(own.as_of.as_deref(), db, first, read);
-    match waits_by_itself(select, own) {
+    match waits_by_itself(select, own) && !has_many_keys {
         true => read(),
         false => block_in_place(read),
     }
@@ -200,6 +202,8 @@ enum Quick {
     Done(Vec<Vec<Value>>),
     /// It could be much work for this thread, or it reads several shards and one of them is busy.
     NotTried,
+    /// It takes long to work out which rows it needs.
+    HasManyKeys,
     /// The shard has too much to read for [`Reading::Now`].
     NeedsPause,
 }
@@ -212,10 +216,6 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
-    // These look at what is there now.
-    if own.as_of.is_some() && !select.tables.is_empty() {
-        return Ok(Quick::NotTried);
-    }
     if let Some(rows) = by_key::look(db, select, params, now, own) {
         return Ok(Quick::Done(rows));
     }
@@ -283,20 +283,34 @@ async fn look_quickly(
         unreachable!("it was one before");
     };
     let table = &table.clone();
-    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS
-        || in_order::is_worth_it(&select, bounds.offset)
-    {
+    let as_of = own.as_of.as_deref().map(Pin::time);
+    // The general way says why it can't be read.
+    if as_of.is_some_and(|at| own.catalog(db).is_later(table, at)) {
+        return Ok(Quick::NotTried);
+    }
+    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
+        return Ok(Quick::HasManyKeys);
+    }
+    if in_order::is_worth_it(&select, bounds.offset) {
         return Ok(Quick::NotTried);
     }
     let count = db.ledger.shard_count();
     let select = Arc::new(select);
     let mut places = Places::find(table, &select, bounds.needed(), None, None, own, count)?;
-    let mut scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
+    if as_of.is_some() {
+        places.note_looks(table, own);
+    }
+    let read_at = as_of.map_or(ReadAt::Latest, ReadAt::AsOf);
+    let mut scans = places.scans(&select, bounds.needed(), read_at, None, false);
     let mut parts = vec![places.own_part];
     if !scans.is_empty() {
+        let too_much = match as_of {
+            Some(_) => Quick::NotTried,
+            None => Quick::NeedsPause,
+        };
         let place = large::place_of(table, &scans);
         if place.is_some_and(|place| db.large_places.has(place)) {
-            return Ok(Quick::NeedsPause);
+            return Ok(too_much);
         }
         let mut look = db.ledger.look(&scans);
         for _ in 0..MAX_LOOKS {
@@ -321,7 +335,7 @@ async fn look_quickly(
                 if let Some(place) = place {
                     db.large_places.set(place, true);
                 }
-                return Ok(Quick::NeedsPause);
+                return Ok(too_much);
             }
             found => parts.extend(found?),
         }
@@ -359,14 +373,19 @@ async fn ask_and_look(
     let scans = [(shard, scan.clone())];
     let mut answer = pin!(db.ledger.ask(shard, scan));
     loop {
+        let Some(looker) = db.ledger.wait_to_look(shard) else {
+            return answer.await;
+        };
         tokio::select! {
             biased;
             answer = &mut answer => return answer,
-            () = tokio::time::sleep(LOOK_AGAIN) => match db.ledger.look(&scans) {
-                Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
-                Err(CantLook::Now) => {}
-                Err(CantLook::Ever) => return answer.await,
-            },
+            () = looker.is_free() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+        match db.ledger.look(&scans) {
+            Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
+            Err(CantLook::Now) => {}
+            Err(CantLook::Ever) => return answer.await,
         }
     }
 }
@@ -967,6 +986,11 @@ fn fetch_after(
 
     let count = db.ledger.shard_count();
     let mut places = Places::find(table, select, needed, lookup, memory, own, count)?;
+    if let Some(pin) = &own.as_of
+        && reading == Reading::AsOf(pin.time())
+    {
+        places.note_looks(table, own);
+    }
     if places.shards.is_empty() {
         return Ok(vec![places.own_part]);
     }
@@ -1199,6 +1223,17 @@ impl Places {
             shards,
             hidden,
         })
+    }
+
+    /// With `SERIALIZABLE`, the commit will check that all of this is still the same.
+    fn note_looks(&self, table: &Table, own: &OwnRows) {
+        let Some(looks) = &own.looks else {
+            return;
+        };
+        for (shard, accesses) in &self.shards {
+            let accesses = accesses.iter();
+            looks.add(*shard, accesses.map(|access| access.look(table.number)));
+        }
     }
 
     /// What to ask each shard.

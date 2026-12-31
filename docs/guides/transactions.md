@@ -83,7 +83,7 @@ In Postgres the second transaction would have waited instead.
 
 ## Read, then decide
 
-A `SELECT` in a transaction isn't checked again at the `COMMIT`. This is wrong, because somebody may spend the money in between:
+Without [`SERIALIZABLE`](#as-if-they-ran-one-after-the-other), a `SELECT` in a transaction isn't checked again at the `COMMIT`. This is wrong, because somebody may spend the money in between:
 
 ```sql,ignore
 BEGIN;
@@ -92,7 +92,7 @@ UPDATE accounts SET balance = 0 WHERE id = 1;   -- and overwrites what has happe
 COMMIT;
 ```
 
-There are three ways to do it right. Take the first one that fits:
+There are four ways to do it right. Take the first one that fits:
 
 1. **Let a `CHECK` decide.** `UPDATE accounts SET balance = balance - 300 WHERE id = 1` fails with 23514 if there is too
    little. The `CHECK` holds at the `COMMIT` too.
@@ -120,6 +120,7 @@ There are three ways to do it right. Take the first one that fits:
 
    Nobody waits for it, not even another `FOR UPDATE` for the same row. Instead, the `COMMIT` fails with 40001 if another transaction
    has changed or deleted a row that it returned. It says nothing about rows that it didn't find, so new ones can appear.
+4. **Use `SERIALIZABLE`,** if the decision also depends on rows that aren't there, or on too many to lock.
 
 ## Read everything as of one time
 
@@ -142,7 +143,40 @@ COMMIT;
   `too much has changed since the transaction began to read`.
 
 `SET default_transaction_isolation = 'repeatable read'` does this for all later transactions of a connection. A statement without
-`BEGIN` that meets the changes of others then runs again by itself, where Postgres would fail with 40001. `SERIALIZABLE` isn't supported.
+`BEGIN` that meets the changes of others then runs again by itself, where Postgres would fail with 40001.
+
+## As if they ran one after the other
+
+With `SERIALIZABLE`, transactions give the same results as if each had run alone, one after the other. So whatever you read in one
+still holds at its `COMMIT`, and you don't have to think about what others do in between:
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT sum(balance) FROM accounts;                    -- all accounts together
+UPDATE accounts SET balance = balance - 50 WHERE id = 1;
+COMMIT;
+```
+
+If somebody else has changed something that the transaction has read, the `COMMIT` fails, nothing is written, and the application
+runs all of it again:
+
+```text
+ERROR:  40001: could not serialize access due to read/write dependencies among transactions
+```
+
+- That is also so for rows that weren't there. If you look for the payments of a day and find none, a new one for that day counts.
+- It works like `REPEATABLE READ`, and also checks at the `COMMIT` what the transaction has read. A transaction that only reads needs no check.
+  It never fails for this reason, and nobody has to wait for it.
+- All transactions that decide something together need it. One with `READ COMMITTED` doesn't check what it has read.
+- What counts is where it has looked. A search by the primary key or an index only covers the rows that it can find there, and any other one covers
+  the whole table. So with an index, there are fewer failures. A transaction that has looked at more than 1,000 places in a shard covers
+  all of these tables there.
+- Under `SERIALIZABLE` a transaction is refused if anything that it has read has changed. Postgres lets some of these pass, if it finds an order of
+  the transactions in which they fit.
+- While a `COMMIT` across several shards checks what the transaction has read, others that want to change that wait for it. This only
+  takes as long as the `COMMIT`.
+
+`SET default_transaction_isolation = 'serializable'` does this for all later transactions of a connection.
 
 ## Savepoints
 

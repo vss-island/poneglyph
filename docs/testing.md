@@ -49,7 +49,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on tables, and compares every answer with a simple model |
-| `tests/isolation.rs` | Runs two transactions at the same time in every order that their statements can have, and three in random ones, with and without `REPEATABLE READ` |
+| `tests/isolation.rs` | Runs two transactions at the same time in every order that their statements can have, and three in random ones, with and without `REPEATABLE READ`. With `SERIALIZABLE`, it compares them with the same transactions one after the other |
 | `tests/drops.rs` | Drops tables and indexes and makes others with the same names while clients use them |
 | `tests/alters.rs` | Alters tables while clients use them, restarts, and brings a dropped column back from a backup |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](https://github.com/vss-island/poneglyph/blob/main/tests/slt/README.md) in five setups |

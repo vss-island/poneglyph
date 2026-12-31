@@ -131,7 +131,13 @@ impl Settings {
 
     /// Whether a transaction that begins to read now sees everything as of one time.
     pub fn is_repeatable(&self) -> bool {
-        self.set.is_some() && self.get("transaction_isolation") == Some("repeatable read")
+        let isolation = || self.get("transaction_isolation");
+        self.set.is_some() && matches!(isolation(), Some("repeatable read" | "serializable"))
+    }
+
+    /// Whether its commit also checks that all that it has read is still the same.
+    pub fn is_serializable(&self) -> bool {
+        self.set.is_some() && self.get("transaction_isolation") == Some("serializable")
     }
 
     /// The same, but only if the connection has set it.
@@ -377,11 +383,8 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         "transaction_isolation" | "default_transaction_isolation" => {
             return match value.as_str() {
                 // This is how Postgres does it too: nobody ever reads what isn't committed.
-                "read committed" | "read uncommitted" | "repeatable read" => Ok(Some(value)),
-                "serializable" => {
-                    Err(SqlError::unsupported("the isolation level SERIALIZABLE").hint(
-                        "REPEATABLE READ is available, and SELECT … FOR UPDATE keeps rows from changing.",
-                    ))
+                "read committed" | "read uncommitted" | "repeatable read" | "serializable" => {
+                    Ok(Some(value))
                 }
                 _ => Err(invalid(name, given)),
             };

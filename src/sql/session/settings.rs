@@ -324,8 +324,10 @@ impl Session {
         if is_repeatable {
             self.read_as_of_now()?;
         }
+        let is_serializable = self.settings().is_serializable();
         if let Some(open) = &mut self.transaction {
             open.has_begun = true;
+            open.own.looks = is_serializable.then(Arc::default);
         }
         Ok(())
     }
@@ -333,8 +335,15 @@ impl Session {
     /// Lets what follows in the transaction see everything as it is now.
     pub(super) fn read_as_of_now(&mut self) -> Result<(), SqlError> {
         let db = &self.db;
-        let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes()));
-        let now = now.map_err(read_error)?;
+        // Other nodes would have to know of it.
+        let has_others = db.has_other_nodes();
+        let quick = (!has_others).then(|| db.ledger.quick_snapshot()).flatten();
+        let now = match quick {
+            Some(now) => now,
+            None => {
+                block_in_place(|| db.ledger.lasting_snapshot(has_others)).map_err(read_error)?
+            }
+        };
         if let Some(open) = &mut self.transaction {
             open.own.as_of = Some(Pin::new(now).into());
         }
@@ -344,6 +353,7 @@ impl Session {
     /// Lets the transaction see what another one sees, which has this time.
     pub(super) fn read_as_of(&mut self, time: Time) -> Result<(), SqlError> {
         let is_repeatable = self.settings().is_repeatable();
+        let is_serializable = self.settings().is_serializable();
         let not_now = |message| Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
         let Some(open) = &mut self.transaction else {
             return Err(SqlError::new(
@@ -365,6 +375,7 @@ impl Session {
             return Err(SqlError::new(code::INVALID_PARAMETER, message));
         }
         open.own.as_of = Some(Pin::new(time).into());
+        open.own.looks = is_serializable.then(Arc::default);
         open.has_begun = true;
         Ok(())
     }

@@ -1,0 +1,11 @@
+# This is only a value, and no mode of a transaction. Postgres wants quotes around it, because the word is reserved.
+statement ok
+SET SESSION application_name = deferrable
+
+query ?
+SHOW application_name
+----
+deferrable
+
+statement ok
+RESET application_name

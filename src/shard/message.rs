@@ -91,9 +91,21 @@ pub(crate) enum Scope {
     /// Everything as it was at a time. It must be one that a clock has reached: that of a shard, from
     /// [`Input::Clock`], or that of a machine.
     Snapshot(Time),
+    /// The same for a single row.
+    RowAt(RowKey, Time),
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
     #[cfg(test)]
     Unsettled,
+}
+
+impl Scope {
+    /// The time that a read is as of, if that was decided before.
+    pub fn time(&self) -> Option<Time> {
+        match self {
+            Self::Snapshot(at) | Self::RowAt(_, at) => Some(*at),
+            _ => None,
+        }
+    }
 }
 
 /// Looks at a shard's state. Gets an error if it had to wait for a shard that has stopped.

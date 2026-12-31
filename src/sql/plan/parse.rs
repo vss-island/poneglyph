@@ -129,8 +129,8 @@ fn parse_with<T: VisitMut>(
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let has_pattern = tokens.iter().any(|t| is_pattern_operator(&t.token));
     let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
-    let tokens = with_items(with_users(with_copies(with_vacuums(with_explained(
-        tokens,
+    let tokens = with_items(with_users(with_copies(with_vacuums(with_modes(
+        with_explained(tokens),
     )))));
     let tokens = with_table_queries(tokens);
     let mut parser = Parser::new(&dialect)
@@ -794,6 +794,49 @@ fn with_vacuums(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             }
         }
         start = end + 1;
+    }
+    if !left_out.is_empty() {
+        let mut place = 0..;
+        tokens.retain(|_| !left_out.contains(&place.next().expect("it has no end")));
+    }
+    tokens
+}
+
+/// Leaves out `DEFERRABLE` and `NOT DEFERRABLE` after `BEGIN` and the like, which the parser doesn't know. In Postgres, such
+/// a transaction waits until it can read without ever being refused, and here that is always so.
+fn with_modes(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &Token, keyword: Keyword| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == keyword);
+    let mut left_out: HashSet<usize> = HashSet::new();
+    let mut start = 0;
+    while start < tokens.len() {
+        let rest = tokens[start..].iter();
+        let end = start + rest.take_while(|t| t.token != Token::SemiColon).count();
+        let words: Vec<_> = (start..end)
+            .filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)))
+            .collect();
+        start = end + 1;
+        let has = |i: usize, keyword| {
+            let place = words.get(i);
+            place.is_some_and(|place| is(&tokens[*place].token, keyword))
+        };
+        let has_modes = has(0, Keyword::BEGIN)
+            || has(0, Keyword::START)
+            || has(0, Keyword::SET)
+                && (has(1, Keyword::TRANSACTION)
+                    || has(1, Keyword::SESSION) && has(2, Keyword::CHARACTERISTICS));
+        if !has_modes {
+            continue;
+        }
+        for i in (1..words.len()).filter(|i| has(*i, Keyword::DEFERRABLE)) {
+            let first = i - usize::from(has(i - 1, Keyword::NOT));
+            let is_comma = |place: &&usize| tokens[**place].token == Token::Comma;
+            // One comma goes too: that before it, or that after it if it is the first of those that are left.
+            let mut earlier = words[..first].iter().rev();
+            let before = earlier.find(|place| !left_out.contains(place));
+            let comma = before.filter(is_comma);
+            let comma = comma.or_else(|| words.get(i + 1).filter(is_comma)).copied();
+            left_out.extend(words[first..=i].iter().copied().chain(comma));
+        }
     }
     if !left_out.is_empty() {
         let mut place = 0..;

@@ -103,6 +103,7 @@ the Unix epoch and strictly increase within a shard.
 | 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2). If the highest bit of the number of columns is set: length (4) and the values that short rows have |
 | 10, drop tables and indexes | shard (2), how many (4), and their numbers (4 each) |
 | 11, change tables and indexes | the same as in 10 for those that are dropped. Then how many others get a new definition (4), and for each its number (4), name length (4), name, definition length (4), definition |
+| 12, look again | shard (2), since when (8), number of places (4), and for each what it is (1) and its fields: 0, a row, with table (4), place (2), key length (4), key. 1, rows of a table, with table (4) and a range. 2, rows by an index, with table (4), index (4) and a range |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -122,6 +123,9 @@ the Unix epoch and strictly increase within a shard.
   gets that of the addition.
 - "Leave a row as it is" changes nothing. While a hold has it, the row can't change. Several holds can have it for
   the same row. A log where the row is another one is refused.
+- "Look again" changes nothing. It is there because a transaction with `SERIALIZABLE` has read these places as of that time. While a hold has
+  it, nobody else can change anything there. A range is a length (4) and the first key, then 1 (1), length (4) and the key before which it
+  ends, or only 0 (1) if it has no end.
 - "Need a row" changes nothing either. It is there because another row refers to this one. While a hold has it, the
   row can change, but not go away. The row can also be a new one from an earlier write of the same record. A log
   without the row is refused.

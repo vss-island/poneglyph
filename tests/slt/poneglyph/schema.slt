@@ -122,9 +122,6 @@ SET datestyle = 'German'
 statement error (0A000)
 SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
 
-statement error (0A000)
-SET default_transaction_isolation = 'serializable'
-
 # Clauses that the parser knows and Poneglyph doesn't.
 statement error (0A000)
 SELECT a FROM t GROUP BY ALL

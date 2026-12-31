@@ -213,6 +213,37 @@ fn the_values_of_a_subquery_leave_out_the_rest() {
 }
 
 #[test]
+fn places_next_to_each_other_become_one() {
+    let catalog = catalog(&[
+        "CREATE TABLE t (id bigint PRIMARY KEY, a bigint, b text)",
+        "CREATE INDEX by_a ON t (a, b)",
+        "CREATE TABLE lines (page int, line int, PRIMARY KEY (page, line)) PARTITION BY HASH (page)",
+    ]);
+    for (conditions, expected) in [
+        ("t WHERE a IN (3, 1, 2, 1)", 1),
+        // The end of -1 is written in a shorter way than the start of 0.
+        ("t WHERE a IN (-1, 0, 1, 9223372036854775807)", 3),
+        ("t WHERE a IN (6, 4, 2)", 3),
+        ("t WHERE a IN (4, 3, 4, 4, 3, 5, 5)", 1),
+        // Between them are those with another text.
+        ("t WHERE a IN (1, 2) AND b = 'x'", 2),
+        ("t WHERE a IN (1, 2) AND b > 'x'", 2),
+        ("t WHERE id IN (1, 2, 3)", 3),
+        // They are on different shards.
+        ("lines WHERE page IN (1, 2, 3)", 3),
+    ] {
+        let sql = format!("SELECT * FROM {conditions}");
+        let found = places(&sql, &catalog);
+        assert_eq!(found.len(), expected, "{sql}: {found:?}");
+        assert!(found.is_sorted_by_key(|access| match access {
+            Access::Row(key) => key.key.to_vec(),
+            Access::Rows { range, .. } | Access::Index { range, .. } => range.start.clone(),
+            Access::Everything => panic!("{sql}"),
+        }));
+    }
+}
+
+#[test]
 fn too_many_places_are_worse_than_the_whole_table() {
     let ids = |count: usize| {
         let list: Vec<_> = (0..count).map(|i| i.to_string()).collect();
@@ -909,9 +940,13 @@ fn a_shard_reads_the_same_part_of_an_index_only_once() {
                 Access::Index { range, .. } => range,
                 other => panic!("{other:?}"),
             });
-            assert_eq!(ranges.collect::<HashSet<_>>().len(), accesses.len());
+            let mut ranges: Vec<_> = ranges.collect();
+            ranges.sort_by_key(|range| &range.start);
+            let is_before = |pair: &[&RowRange]| *pair[0].end.as_ref().unwrap() <= pair[1].start;
+            assert!(ranges.windows(2).all(is_before), "{ranges:?}");
         }
-        (places.shards.len(), places.shards[&ShardId(0)].len())
+        let first = places.shards.get(&ShardId(0));
+        (places.shards.len(), first.map_or(0, Vec::len))
     };
     let keys = |values: &[i64]| Lookup {
         columns: vec![2, 1],
@@ -925,6 +960,16 @@ fn a_shard_reads_the_same_part_of_an_index_only_once() {
         _memory: None,
     };
     for shards in [1, 3] {
+        // One place has 7 and 8, the other only 7. Which of them comes first depends on their hashes.
+        for both in [0, 1] {
+            let mut some = keys(&[7, 8]);
+            some.keys.retain(|key| match key[..] {
+                [Value::Int(a), Value::Int(b)] => b == both || (a, b) == (7, 1 - both),
+                _ => unreachable!(),
+            });
+            assert_eq!(some.keys.len(), 3);
+            looked_at("SELECT id FROM t", Some(&some), shards);
+        }
         let of_all = usize::from(shards);
         let found = looked_at("SELECT id FROM t", Some(&keys(&[7])), shards);
         assert_eq!(found, (of_all, 1));
@@ -937,6 +982,72 @@ fn a_shard_reads_the_same_part_of_an_index_only_once() {
         let long = "x".repeat(2 * indexes::MAX_VALUES);
         let sql = format!("SELECT id FROM t WHERE s = '{long}' AND b IN ({list})");
         assert_eq!(looked_at(&sql, None, shards), (of_all, 1));
+    }
+}
+
+/// What it has found in the first shard is not lost if it pauses in the second one, and then the index is dropped or the shard
+/// moves to another node.
+#[test]
+fn a_scan_of_several_shards_can_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 2).unwrap());
+    let mut connection = db.connect().unwrap();
+    let rows = (0..200).map(|id| format!("({id}, {})", id % 5));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int); CREATE INDEX i ON t (a)";
+    connection.run(sql).unwrap();
+    let insert = format!("INSERT INTO t VALUES {rows}");
+    connection.run(&insert).unwrap();
+    let query = "SELECT a, count(*) FROM t WHERE a IN (1, 3) GROUP BY a";
+    let query = Arc::new(select(query, &db.catalog()));
+    let own = OwnRows::default();
+    let count = db.ledger.shard_count();
+    let mut places = Places::find(table_of(&query), &query, None, None, None, &own, count).unwrap();
+    let scans = places.scans(&query, None, ReadAt::Latest, None, false);
+    let [(first, one), (second, other)] = &scans[..] else {
+        panic!("both have some");
+    };
+    let look = |shard, running: &mut Running, pace: Pace| {
+        looked_up(30_000, || {
+            let look = |state: &State, _| running.look(state, &pace);
+            db.ledger.look_at(shard, &Scope::All, look).ok()
+        })
+        .expect("a shard can only be busy for a moment")
+    };
+    let mut alone = Running::new(one.clone());
+    assert!(look(*first, &mut alone, Pace::rows(3)).is_none());
+    assert!(alone.begin_again().is_ok());
+    for (has_moved, is_dropped) in [(true, false), (false, false), (false, true)] {
+        let mut running = Running::new(one.clone());
+        let found = look(*first, &mut running, Pace::to_the_end());
+        assert!(found.unwrap().is_ok());
+        running.go_to(other.clone());
+        assert!(look(*second, &mut running, Pace::rows(3)).is_none());
+        if has_moved {
+            let error = running.begin_again().err().unwrap();
+            assert_eq!(error.code, code::SERIALIZATION);
+            continue;
+        }
+        if is_dropped {
+            connection.run("DROP INDEX i").unwrap();
+        }
+        let found = look(*second, &mut running, Pace::to_the_end()).unwrap();
+        if is_dropped {
+            assert_eq!(found.unwrap_err().code, code::SERIALIZATION);
+            continue;
+        }
+        found.unwrap();
+        let bounds = Bounds {
+            offset: 0,
+            limit: None,
+        };
+        let parts = vec![running.end().unwrap()];
+        let (mut rows, _) = bounds.finish(&query, parts, None).unwrap();
+        rows.sort_by_key(|row| line(row));
+        assert_eq!(
+            rows.iter().map(|r| line(r)).collect::<Vec<_>>(),
+            ["1 40", "3 40"]
+        );
     }
 }
 
@@ -1115,6 +1226,23 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     ] {
         assert_eq!(is_direct(&format!("SELECT {rest}")), want, "{rest}");
     }
+
+    // A transaction that reads everything as of one time finds the row as it was then, and notes that it has looked.
+    let query = select("SELECT n FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
+    let at = db.ledger.lasting_snapshot(false).unwrap();
+    connection.run("UPDATE t SET n = 2 WHERE a = 1").unwrap();
+    let mut past = OwnRows::default();
+    past.as_of = Some(Pin::new(at).into());
+    past.looks = Some(Arc::default());
+    let found = looked_up(300, || by_key::look(&db, &query, &params, &now, &past));
+    assert_eq!(past.looks.as_ref().unwrap().writes(at).len(), 1);
+    let general = run_in_general(&db, &query, &params, &now, None, &past).unwrap();
+    assert_eq!(found.as_ref(), Some(&general.rows));
+    let new = run(&db, &query, &params, &now, &own).unwrap();
+    assert_ne!(found, Some(new));
+    connection
+        .run("UPDATE t SET n = 1.50 WHERE a = 1 AND b = 'x'")
+        .unwrap();
 
     // This can't be computed, although there is nothing to sort.
     let query = "SELECT d FROM t WHERE a = 1 AND b = 'x' ORDER BY 1 / (a - 1)";
