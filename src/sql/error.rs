@@ -47,6 +47,8 @@ pub(crate) mod code {
     pub const DUPLICATE_STATEMENT: &str = "42P05";
     pub const NO_SAVEPOINT: &str = "3B001";
     pub const SERIALIZATION: &str = "40001";
+    pub const DEADLOCK: &str = "40P01";
+    pub const LOCK_NOT_AVAILABLE: &str = "55P03";
     pub const SEQUENCE_LIMIT: &str = "2200H";
     pub const IDENTITY: &str = "428C9";
     pub const SYNTAX: &str = "42601";

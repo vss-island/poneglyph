@@ -131,7 +131,7 @@ fn run_in_general(
     memory: Option<&Meter>,
     own: &OwnRows,
 ) -> Result<Output, SqlError> {
-    try_readings_of(own.as_of.as_deref(), db, Kind::Now, |reading| {
+    try_readings_of(own.as_of.as_deref(), (db, own), Kind::Now, |reading| {
         let mut select = select.clone();
         select.fill(params, now, &|function| know(db, Some(own), function));
         run_filled(db, select, None, memory, own, reading)
@@ -171,7 +171,7 @@ pub(crate) async fn run_on_runtime(
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
-    let read = || try_readings_of(own.as_of.as_deref(), db, first, read);
+    let read = || try_readings_of(own.as_of.as_deref(), (db, own), first, read);
     match waits_by_itself(select, own) && !has_many_keys {
         true => read(),
         false => block_in_place(read),
@@ -404,12 +404,12 @@ async fn ask_and_look(
 /// The same for a statement of a transaction, which can have a time that it reads everything as of.
 fn try_readings_of<T>(
     as_of: Option<&Pin>,
-    db: &Database,
+    (db, own): (&Database, &OwnRows),
     first: Kind,
     read: impl Fn(Reading) -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
     let Some(pin) = as_of else {
-        return try_readings(db, first, read);
+        return try_readings((db, own), first, read);
     };
     read(Reading::AsOf(pin.time())).map_err(|e| {
         // The shards have forgotten what was there. A later time would be another one.
@@ -422,7 +422,7 @@ fn try_readings_of<T>(
 }
 
 fn try_readings<T>(
-    db: &Database,
+    (db, own): (&Database, &OwnRows),
     first: Kind,
     read: impl Fn(Reading) -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
@@ -430,7 +430,15 @@ fn try_readings<T>(
     let mut tries = vec![first, Kind::AsOfOneTime, Kind::AsOfOneTime];
     tries.extend([Kind::Whole; 7]);
     let mut result = Err(too_old());
-    for kind in tries {
+    // What a subquery has done with locks in one try doesn't count if there is another.
+    let locks = own.numbers.as_ref().map(|numbers| &numbers.locks);
+    let locks = locks.map(|locks| (locks, locks.mark()));
+    for (index, kind) in tries.into_iter().enumerate() {
+        if let Some((locks, mark)) = locks
+            && index > 0
+        {
+            locks.go_back(mark);
+        }
         result = Reading::new(db, kind).and_then(&read);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
@@ -480,7 +488,7 @@ fn find_rows(
             keys: keys.to_vec(),
             _memory: None,
         };
-        let rows = try_readings_of(as_of, db, Kind::Each, |reading| {
+        let rows = try_readings_of(as_of, (db, own), Kind::Each, |reading| {
             let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
             merge(&select, parts, None)
         });
@@ -603,7 +611,7 @@ pub(super) fn find_referrer(
     };
     let needed = is_short.then_some(1);
     // What is there now could be from before the start of this call by the clock of another shard.
-    let rows = try_readings(db, Kind::AsOfOneTime, |reading| {
+    let rows = try_readings((db, own), Kind::AsOfOneTime, |reading| {
         let parts = fetch(db, &select, needed, Some(&lookup), None, own, reading)?;
         merge(&select, parts, needed)
     })?;

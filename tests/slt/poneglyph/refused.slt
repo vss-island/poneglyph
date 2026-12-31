@@ -91,7 +91,7 @@ statement error (0A000)
 SELECT a FROM t FOR UPDATE SKIP LOCKED
 
 statement error (0A000)
-SELECT percent_rank() OVER (ORDER BY a) FROM t
+SELECT rank(1) WITHIN GROUP (ORDER BY a) FROM t
 
 statement error (0A000)
 SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) = 1
@@ -338,3 +338,32 @@ DROP TABLE codes
 
 statement error (42710)
 CREATE TYPE _text AS ENUM ('a')
+
+# These do more than compute a value
+statement error (0A000)
+CREATE INDEX ON t ((pg_try_advisory_lock(a)))
+
+statement error (0A000)
+CREATE TABLE of_locks (a int PRIMARY KEY, b boolean GENERATED ALWAYS AS (pg_try_advisory_lock(a)) STORED)
+
+statement error (54000)
+SELECT string_to_array(repeat('a', 16000000), NULL)
+
+# Each part of these functions would get random numbers of its own
+statement error (0A000)
+SELECT corr(1, 2) FILTER (WHERE random() < 0.5)
+
+statement error (0A000)
+SELECT cume_dist() OVER (PARTITION BY random() < 0.5) FROM t
+
+statement error (0A000)
+SELECT stddev(a) OVER (ORDER BY random()) FROM t
+
+statement error (54000)
+SELECT length(format('%16777216sX', ''))
+
+statement error (0A000)
+SELECT stddev(a) OVER (ORDER BY a ROWS (random() * 3)::int PRECEDING) FROM t
+
+statement error (0A000)
+SELECT (date '2024-01-01' + (random() * 3)::int, interval '1 day') OVERLAPS (date '2024-01-01', date '2024-01-02')

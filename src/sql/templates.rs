@@ -240,12 +240,16 @@ impl Script {
 }
 
 /// Whether these only write, so that nothing has happened if they fail, and all of them can run again. None of them reads
-/// what one before it has written. `setval` counts at once, also if the transaction fails.
+/// what one before it has written. `setval` and `pg_advisory_lock` count at once, also
+/// if the transaction fails.
 pub(super) fn can_repeat(statements: &[Sql]) -> bool {
     let sets_number = |e: &Ast| match e {
         Ast::Function(function) => {
             let name = function.name.0.last().and_then(|part| part.as_ident());
-            name.is_none_or(|name| name.value.eq_ignore_ascii_case("setval"))
+            name.is_none_or(|name| {
+                let name = name.value.to_ascii_lowercase();
+                name == "setval" || name.contains("advisory")
+            })
         }
         _ => false,
     };

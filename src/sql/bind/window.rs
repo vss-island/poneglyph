@@ -1,5 +1,6 @@
 //! Resolves window functions, such as `sum(amount) OVER (PARTITION BY account ORDER BY day)`.
 
+use super::statistics::{Making, no_function_of};
 use super::*;
 
 /// In the expressions of a query, the columns from this one on are the results of its window functions.
@@ -79,6 +80,13 @@ pub(crate) enum Bound<E> {
 }
 
 impl<E> Bound<E> {
+    fn value(&self) -> Option<&E> {
+        match self {
+            Self::Preceding(e) | Self::Following(e) => Some(e),
+            Self::First | Self::Current | Self::Last => None,
+        }
+    }
+
     fn map<T>(self, f: &mut impl FnMut(E) -> T) -> Bound<T> {
         match self {
             Self::First => Bound::First,
@@ -150,7 +158,24 @@ fn window_function(name: &str) -> Option<WindowFunction> {
 }
 
 pub(super) fn is_window_function(name: &str) -> bool {
-    window_function(name).is_some()
+    window_function(name).is_some() || matches!(name, "percent_rank" | "cume_dist")
+}
+
+/// If a function is made of several others, each would have random numbers of its own, and so other rows.
+fn check_fixed(window: &Window<Typed>, name: &str) -> Result<(), SqlError> {
+    let order = window.order.iter().map(|order| &order.by);
+    if window
+        .partition
+        .iter()
+        .chain(order)
+        .chain(window.frame.start.value())
+        .chain(window.frame.end.value())
+        .any(|e| e.expr.has(Expr::is_random))
+    {
+        let what = format!("{name} with a random number in OVER");
+        return Err(SqlError::unsupported(what));
+    }
+    Ok(())
 }
 
 /// Whether the order is descending, and whether nulls come first in it.
@@ -244,14 +269,17 @@ impl Binder<'_> {
         let sets = self.sets.take();
         let bound = self.bind_window_call(call, over, args);
         self.sets = sets;
-        let bound = bound.map(|call| {
-            let known = found.iter().position(|c| c.is_identical(&call));
-            let ty = call.ty;
-            let index = known.unwrap_or_else(|| {
-                found.push(call);
-                found.len() - 1
+        let bound = bound.map(|(calls, making)| {
+            let parts = calls.into_iter().map(|call| {
+                let known = found.iter().position(|c| c.is_identical(&call));
+                let ty = call.ty;
+                let index = known.unwrap_or_else(|| {
+                    found.push(call);
+                    found.len() - 1
+                });
+                Typed::new(Expr::Column(FIRST_WINDOW + index), ty)
             });
-            Typed::new(Expr::Column(FIRST_WINDOW + index), ty)
+            making.make(parts.collect())
         });
         self.windows = Some(found);
         bound
@@ -262,25 +290,14 @@ impl Binder<'_> {
         call: &ast::Function,
         over: &ast::WindowType,
         in_call: AggregateCall,
-    ) -> Result<WindowCall<Typed>, SqlError> {
+    ) -> Result<(Vec<WindowCall<Typed>>, Making), SqlError> {
         let name = function_name(&call.name).unwrap_or_default();
         let aggregate = aggregate_name(&call.name);
-        let function = aggregate.map(|name| {
-            WindowFunction::Aggregate(match name {
-                AggregateName::Of(kind) => kind,
-                AggregateName::BoolAnd => AggregateKind::Min,
-                AggregateName::BoolOr => AggregateKind::Max,
-                AggregateName::ArrayAgg
-                | AggregateName::StringAgg
-                | AggregateName::JsonAgg(_)
-                | AggregateName::JsonObjectAgg(_) => AggregateKind::List,
-            })
-        });
-        let Some(function) = function.or_else(|| window_function(&name)) else {
-            if matches!(&*name, "percent_rank" | "cume_dist") {
-                // Their results have a type that isn't there.
-                return Err(SqlError::unsupported(format!("the function {name}")));
-            }
+        if matches!(&*name, "percent_rank" | "cume_dist") {
+            return self.bind_share(&name, over, in_call);
+        }
+        let own = window_function(&name);
+        if aggregate.is_none() && own.is_none() {
             let mut plain = call.clone();
             (plain.over, plain.filter) = (None, None);
             self.bind_function(&plain)?;
@@ -288,7 +305,7 @@ impl Binder<'_> {
                 "OVER specified, but {name} is not a window function nor an aggregate function"
             );
             return Err(SqlError::new(code::WRONG_OBJECT, message));
-        };
+        }
         if in_call.distinct {
             return Err(SqlError::unsupported("DISTINCT for window functions"));
         }
@@ -296,30 +313,92 @@ impl Binder<'_> {
             let what = "ORDER BY in the parentheses of a window function";
             return Err(SqlError::unsupported(what));
         }
-        if function == WindowFunction::Aggregate(AggregateKind::List) {
-            return Err(SqlError::unsupported(format!("{name} with OVER")));
-        }
-        let (args, ty) = match aggregate {
-            Some(aggregate) => {
-                let (aggregate, arg_ty) = self.aggregate_of(aggregate, in_call)?;
-                let args = aggregate.arg.map(|expr| Typed::maybe(expr, arg_ty));
-                (args.into_iter().collect(), aggregate.ty)
+        let mut calls = Vec::new();
+        let mut making = Making::Itself;
+        match (aggregate, own) {
+            (Some(aggregate), _) => {
+                let parts;
+                (parts, making) = self.parts_of(aggregate, in_call)?;
+                for (part, arg_ty) in parts {
+                    if part.kind == AggregateKind::List {
+                        return Err(SqlError::unsupported(format!("{name} with OVER")));
+                    }
+                    let args = part.arg.map(|expr| Typed::maybe(expr, arg_ty));
+                    let function = WindowFunction::Aggregate(part.kind);
+                    calls.push((function, args.into_iter().collect(), part.ty));
+                }
             }
-            None if in_call.filter.is_some() => {
+            (None, _) if in_call.filter.is_some() => {
                 let what = "FILTER for window functions that are not aggregate functions";
                 return Err(SqlError::unsupported(what));
             }
-            None => self.bind_window_args(call, function, in_call.args)?,
-        };
+            (None, function) => {
+                let function = function.expect("it is one of both");
+                let (args, ty) = self.bind_window_args(call, function, in_call.args)?;
+                calls.push((function, args, ty));
+            }
+        }
+        let window = self.window_over(over)?;
+        if calls.len() > 1 {
+            check_fixed(&window, &name)?;
+        }
+        let calls = calls.into_iter().map(|(function, args, ty)| WindowCall {
+            function,
+            args,
+            ty,
+            window: window.clone(),
+        });
+        Ok((calls.collect(), making))
+    }
+
+    fn window_over(&mut self, over: &ast::WindowType) -> Result<Window<Typed>, SqlError> {
         let spec = match over {
             ast::WindowType::NamedWindow(name) => self.named_window(name)?.clone(),
             ast::WindowType::WindowSpec(spec) => self.complete(spec)?,
         };
-        Ok(WindowCall {
-            function,
-            args,
-            ty,
-            window: self.bind_window(&spec)?,
+        self.bind_window(&spec)
+    }
+
+    /// Resolves `percent_rank` and `cume_dist`, which are made of a rank or a count and the count of all rows.
+    fn bind_share(
+        &mut self,
+        name: &str,
+        over: &ast::WindowType,
+        call: AggregateCall,
+    ) -> Result<(Vec<WindowCall<Typed>>, Making), SqlError> {
+        if call.distinct || !call.order.is_empty() || call.filter.is_some() {
+            return Err(SqlError::unsupported(format!(
+                "DISTINCT, ORDER BY or FILTER for {name}"
+            )));
+        }
+        if !call.args.is_empty() {
+            return Err(no_function_of(name, &vec![None; call.args.len()]));
+        }
+        let window = self.window_over(over)?;
+        check_fixed(&window, name)?;
+        // The frame doesn't matter to them.
+        let up_to = |function, end| {
+            let mut window = window.clone();
+            window.frame = Frame {
+                units: Units::Range,
+                start: Bound::First,
+                end,
+            };
+            WindowCall {
+                function,
+                args: Vec::new(),
+                ty: Type::Int8,
+                window,
+            }
+        };
+        let count = WindowFunction::Aggregate(AggregateKind::Count);
+        let all = up_to(count, Bound::Last);
+        Ok(match name {
+            "percent_rank" => (
+                vec![up_to(WindowFunction::Rank, Bound::Current), all],
+                Making::PercentRank,
+            ),
+            _ => (vec![up_to(count, Bound::Current), all], Making::CumeDist),
         })
     }
 

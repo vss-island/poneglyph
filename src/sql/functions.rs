@@ -1,6 +1,11 @@
 //! Functions of numbers, texts and times that need nothing but their arguments. They are listed in [`SIGNATURES`] with
 //! the types that they take in Postgres.
 
+mod floats;
+mod hash;
+mod statistics;
+mod texts;
+
 use std::sync::LazyLock;
 
 use bigdecimal::num_bigint::{BigInt, Sign};
@@ -10,16 +15,23 @@ use jiff::civil;
 use jiff::tz::{self, AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 
 use super::error::{SqlError, code};
-use super::expr::{check_text_len, divide, multiply, no_distance};
+use super::expr::{ArithOp, check_text_len, divide, multiply, no_distance};
 use super::float::Double;
 use super::format::{Number, date_from, format_number, format_time, moment_from, number_from};
 use super::interval::{self, Interval};
 use super::json::Json;
 use super::logarithm::{self, BAD_LOGARITHM};
 use super::pattern;
-use super::value::{MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, out_of_range};
+use super::value::{
+    MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, integer, out_of_range,
+};
+
+pub(crate) use floats::Float;
+pub(crate) use statistics::{Ordered, Statistic, check_percentile};
+pub(crate) use texts::{format, split};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Pure {
@@ -148,6 +160,39 @@ pub(crate) enum Pure {
     InZone,
     /// The moment when the clocks of a place show something.
     OfZone,
+    Float(Float),
+    // Of the values of a group
+    /// From the count and the sums, and from all values.
+    OfSums(Statistic),
+    OfList(Statistic),
+    Bits(ArithOp),
+    Ordered(Ordered),
+    // More of numbers
+    /// `div`: how many times a number goes into another one.
+    WholeQuotient,
+    /// `gcd` and `lcm`, by the type of the numbers.
+    CommonDivisor(Type),
+    CommonMultiple(Type),
+    Factorial,
+    Scale,
+    LeastScale,
+    TrimScale,
+    /// `width_bucket`
+    Bucket,
+    // More of texts and bytes
+    Overlay,
+    /// The regular expression for a pattern of `SIMILAR TO`, with its escape character.
+    Similar,
+    /// With this many bits.
+    Sha(u16),
+    /// `hashtext`, and `hashtextextended` with a seed.
+    Hash,
+    GetByte,
+    SetByte,
+    // More of times
+    MakeTime,
+    MakeMoment(Type),
+    MakeInterval,
 }
 
 /// The name of a function, the types that it takes, and the type of the result.
@@ -157,6 +202,7 @@ pub(super) type Signature = (&'static str, &'static [Type], Type, Pure);
 #[rustfmt::skip]
 pub(super) const SIGNATURES: &[Signature] = {
     use Pure::*;
+    use floats::Float::*;
     const TEXTS: Type = Type::TEXTS;
     use Type::{Bool, Bytea, Date, Double, Int4, Int8, Interval, Json, Jsonb, Numeric, Real, Text, Time, Timestamp, Timestamptz};
     &[
@@ -302,6 +348,53 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("isfinite", &[Interval], Bool, IsFinite),
         ("make_date", &[Int4, Int4, Int4], Date, MakeDate),
         ("to_timestamp", &[Double], Timestamptz, ToTimestamp),
+        ("make_time", &[Int4, Int4, Double], Time, MakeTime),
+        ("make_timestamp", &[Int4, Int4, Int4, Int4, Int4, Double], Timestamp, MakeMoment(Timestamp)),
+        ("make_timestamptz", &[Int4, Int4, Int4, Int4, Int4, Double], Timestamptz, MakeMoment(Timestamptz)),
+        ("make_timestamptz", &[Int4, Int4, Int4, Int4, Int4, Double, Text], Timestamptz, MakeMoment(Timestamptz)),
+        ("make_interval", &[Int4, Int4, Int4, Int4, Int4, Int4, Double], Interval, MakeInterval),
+        ("sin", &[Double], Double, Pure::Float(Sin)),
+        ("cos", &[Double], Double, Pure::Float(Cos)),
+        ("tan", &[Double], Double, Pure::Float(Tan)),
+        ("cot", &[Double], Double, Pure::Float(Cot)),
+        ("asin", &[Double], Double, Pure::Float(Asin)),
+        ("acos", &[Double], Double, Pure::Float(Acos)),
+        ("atan", &[Double], Double, Pure::Float(Atan)),
+        ("atan2", &[Double, Double], Double, Pure::Float(AtanOf)),
+        ("sinh", &[Double], Double, Pure::Float(Sinh)),
+        ("cosh", &[Double], Double, Pure::Float(Cosh)),
+        ("tanh", &[Double], Double, Pure::Float(Tanh)),
+        ("asinh", &[Double], Double, Pure::Float(Asinh)),
+        ("acosh", &[Double], Double, Pure::Float(Acosh)),
+        ("atanh", &[Double], Double, Pure::Float(Atanh)),
+        ("degrees", &[Double], Double, Pure::Float(Degrees)),
+        ("radians", &[Double], Double, Pure::Float(Radians)),
+        ("cbrt", &[Double], Double, Pure::Float(CubeRoot)),
+        ("div", &[Numeric, Numeric], Numeric, WholeQuotient),
+        ("gcd", &[Int4, Int4], Int4, CommonDivisor(Int4)),
+        ("gcd", &[Int8, Int8], Int8, CommonDivisor(Int8)),
+        ("gcd", &[Numeric, Numeric], Numeric, CommonDivisor(Numeric)),
+        ("lcm", &[Int4, Int4], Int4, CommonMultiple(Int4)),
+        ("lcm", &[Int8, Int8], Int8, CommonMultiple(Int8)),
+        ("lcm", &[Numeric, Numeric], Numeric, CommonMultiple(Numeric)),
+        ("factorial", &[Int8], Numeric, Factorial),
+        ("scale", &[Numeric], Int4, Scale),
+        ("min_scale", &[Numeric], Int4, LeastScale),
+        ("trim_scale", &[Numeric], Numeric, TrimScale),
+        ("width_bucket", &[Double, Double, Double, Int4], Int4, Bucket),
+        ("width_bucket", &[Numeric, Numeric, Numeric, Int4], Int4, Bucket),
+        ("overlay", &[Text, Text, Int4], Text, Overlay),
+        ("overlay", &[Text, Text, Int4, Int4], Text, Overlay),
+        ("similar_to_escape", &[Text], Text, Similar),
+        ("similar_to_escape", &[Text, Text], Text, Similar),
+        ("sha224", &[Bytea], Bytea, Sha(224)),
+        ("sha256", &[Bytea], Bytea, Sha(256)),
+        ("sha384", &[Bytea], Bytea, Sha(384)),
+        ("sha512", &[Bytea], Bytea, Sha(512)),
+        ("hashtext", &[Text], Int4, Hash),
+        ("hashtextextended", &[Text, Int8], Int8, Hash),
+        ("get_byte", &[Bytea, Int4], Int4, GetByte),
+        ("set_byte", &[Bytea, Int4, Int4], Bytea, SetByte),
     ]
 };
 
@@ -408,7 +501,119 @@ impl Pure {
                 date(day.to_epoch_days().into())
             }
             (Self::IsFinite, [of]) => Ok(Value::Bool(of.infinite().is_none())),
+            // The items can be infinite, and nulls.
+            (Self::Ordered(ordered), [Value::Array(list), places @ ..]) => {
+                ordered.call(list, places.first())
+            }
             (_, args) if args.iter().any(|arg| arg.infinite().is_some()) => self.of_infinite(args),
+            (Self::Float(function), [Value::Double(n), rest @ ..]) => match rest {
+                [Value::Double(other)] => function.call(n.0, other.0),
+                _ => function.call(n.0, 0.0),
+            },
+            (Self::OfSums(statistic), sums) => statistic.of_sums(sums),
+            (Self::OfList(statistic), [Value::Array(list)]) => statistic.of_list(list),
+            (Self::Bits(op), [Value::Array(list)]) => Ok(statistics::of_bits(op, list)),
+            (Self::Bucket, [n, low, high, Int(count)]) => bucket(n, low, high, *count),
+            (Self::Factorial, [Int(n)]) => factorial(*n),
+            (Self::CommonDivisor(ty) | Self::CommonMultiple(ty), [Int(a), Int(b)]) => {
+                let divisor = common_divisor(a.unsigned_abs(), b.unsigned_abs());
+                let result = match self {
+                    Self::CommonDivisor(_) => i128::from(divisor),
+                    _ if divisor == 0 => 0,
+                    _ => i128::from(a.unsigned_abs() / divisor) * i128::from(b.unsigned_abs()),
+                };
+                let result = i64::try_from(result).map_err(|_| out_of_range(ty))?;
+                integer(result, ty)
+            }
+            (Self::Overlay, [Text(of), Text(new), Int(start), count @ ..]) => {
+                let count = match count {
+                    [Int(count)] => Some(*count),
+                    _ => None,
+                };
+                texts::overlay(of, new, *start, count)
+            }
+            (Self::Similar, [Text(pattern), escape @ ..]) => match escape {
+                [Text(escape)] => texts::similar(pattern, escape),
+                _ => texts::similar(pattern, "\\"),
+            },
+            (Self::Sha(bits), [Value::Bytea(bytes)]) => Ok(Value::Bytea(match bits {
+                224 => Sha224::digest(bytes).to_vec(),
+                256 => Sha256::digest(bytes).to_vec(),
+                384 => Sha384::digest(bytes).to_vec(),
+                _ => Sha512::digest(bytes).to_vec(),
+            })),
+            (Self::Hash, [Text(text), seed @ ..]) => Ok(Int(match seed {
+                [Int(seed)] => hash::hash(text.as_bytes(), *seed as u64) as i64,
+                _ => i64::from(hash::hash(text.as_bytes(), 0) as i32),
+            })),
+            (Self::GetByte | Self::SetByte, [Value::Bytea(bytes), Int(index), new @ ..]) => {
+                let place = usize::try_from(*index).ok().filter(|i| *i < bytes.len());
+                let Some(place) = place else {
+                    let last = bytes.len() as i64 - 1;
+                    let message = format!("index {index} out of valid range, 0..{last}");
+                    return Err(SqlError::new(code::BAD_SUBSCRIPT, message));
+                };
+                Ok(match new {
+                    [Int(new)] => {
+                        let mut bytes = bytes.clone();
+                        bytes[place] = *new as u8;
+                        Value::Bytea(bytes)
+                    }
+                    _ => Int(bytes[place].into()),
+                })
+            }
+            (Self::MakeTime, [Int(hour), Int(minute), Value::Double(second)]) => {
+                time_of(*hour, *minute, second.0).map(Value::Time)
+            }
+            (
+                Self::MakeMoment(ty),
+                [
+                    year,
+                    month,
+                    day,
+                    Int(hour),
+                    Int(minute),
+                    Value::Double(second),
+                    zone @ ..,
+                ],
+            ) => {
+                let day = Self::MakeDate.call(&[year.clone(), month.clone(), day.clone()])?;
+                let Value::Date(day) = day else {
+                    unreachable!("it makes a date");
+                };
+                let time = time_of(*hour, *minute, second.0)?;
+                let micros = i64::from(day) * MICROS_PER_DAY + time;
+                match zone {
+                    [Text(zone)] => of_zone(micros, &zone_named(zone)?),
+                    _ => moment(micros, ty),
+                }
+            }
+            (
+                Self::MakeInterval,
+                [
+                    Int(years),
+                    Int(months),
+                    Int(weeks),
+                    Int(days),
+                    Int(hours),
+                    Int(minutes),
+                    Value::Double(seconds),
+                ],
+            ) => {
+                let whole = |n: i64| i32::try_from(n).map_err(|_| interval::out_of_range());
+                let seconds = (seconds.0 * 1e6).round_ties_even();
+                // The first number that is too large is a power of two, so this comparison is exact.
+                if !(seconds >= i64::MIN as f64 && seconds < -(i64::MIN as f64)) {
+                    return Err(interval::out_of_range());
+                }
+                let micros = (hours * 60 + minutes) * 60_000_000;
+                let micros = micros.checked_add(seconds as i64);
+                Ok(Value::Interval(Interval {
+                    months: whole(years * 12 + months)?,
+                    days: whole(weeks * 7 + days)?,
+                    micros: micros.ok_or_else(interval::out_of_range)?,
+                }))
+            }
             (Self::ToTimestamp, [Value::Double(seconds)]) if seconds.0.is_infinite() => {
                 Ok(Value::infinity(Type::Timestamptz, seconds.0 > 0.0))
             }
@@ -862,6 +1067,31 @@ impl Pure {
             (Self::Ln, _) => logarithm::ln(n)?,
             (Self::Log, _) => logarithm::log(&10.into(), n)?,
             (Self::LogOf, [Value::Numeric(of)]) => logarithm::log(n, of)?,
+            (Self::Scale, _) => return Ok(Value::Int(n.fractional_digit_count())),
+            (Self::LeastScale, _) => return Ok(Value::Int(least_scale(n))),
+            (Self::TrimScale, _) => n.with_scale(least_scale(n)),
+            (Self::WholeQuotient, [Value::Numeric(by)]) => {
+                if by.is_zero() {
+                    return Err(SqlError::new(code::DIVISION_BY_ZERO, "division by zero"));
+                }
+                whole_quotient(n, by)
+            }
+            (Self::CommonDivisor(_) | Self::CommonMultiple(_), [Value::Numeric(other)]) => {
+                let scale = n
+                    .fractional_digit_count()
+                    .max(other.fractional_digit_count());
+                let (mut a, mut b) = (n.abs(), other.abs());
+                while !b.is_zero() {
+                    let rest = &a - &b * whole_quotient(&a, &b);
+                    (a, b) = (b, rest);
+                }
+                let result = match self {
+                    Self::CommonDivisor(_) => a,
+                    _ if a.is_zero() => a,
+                    _ => (n * whole_quotient(other, &a)).abs(),
+                };
+                result.with_scale(scale)
+            }
             _ => unreachable!("{self:?} of a numeric"),
         };
         Ok(Value::Numeric(check_numeric(result)?))
@@ -870,6 +1100,91 @@ impl Pure {
 
 /// `2201F` in Postgres.
 const BAD_POWER: &str = "2201F";
+
+fn common_divisor(mut a: u64, mut b: u64) -> u64 {
+    while b > 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn whole_quotient(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
+    let scale = a.fractional_digit_count().max(b.fractional_digit_count());
+    let digits = |n: &BigDecimal| n.with_scale(scale).into_bigint_and_exponent().0;
+    BigDecimal::from(digits(a) / digits(b))
+}
+
+/// How many decimal places the number needs.
+fn least_scale(n: &BigDecimal) -> i64 {
+    n.normalized().fractional_digit_count().max(0)
+}
+
+fn factorial(n: i64) -> Result<Value, SqlError> {
+    if n < 0 {
+        let message = "factorial of a negative number is undefined";
+        return Err(SqlError::new(code::OUT_OF_RANGE, message));
+    }
+    // The first one that has too many digits
+    if n > 32_177 {
+        return Err(out_of_range(Type::Numeric));
+    }
+    let product = (2..=n).fold(BigInt::one(), |all, n| all * n);
+    check_numeric(BigDecimal::from(product)).map(Value::Numeric)
+}
+
+fn bucket(n: &Value, low: &Value, high: &Value, count: i64) -> Result<Value, SqlError> {
+    let refuse = |message| Err(SqlError::new(statistics::BAD_BUCKETS, message));
+    let (n, low, high) = match (n, low, high) {
+        (Value::Numeric(n), Value::Numeric(low), Value::Numeric(high)) => {
+            return statistics::bucket(n, [low, high], count);
+        }
+        (Value::Double(n), Value::Double(low), Value::Double(high)) => (n.0, low.0, high.0),
+        other => unreachable!("width_bucket of {other:?}"),
+    };
+    if n.is_nan() || low.is_nan() || high.is_nan() {
+        return refuse("operand, lower bound, and upper bound cannot be NaN");
+    }
+    if low.is_infinite() || high.is_infinite() {
+        return refuse("lower and upper bounds must be finite");
+    }
+    if n.is_infinite() && count > 0 && low != high {
+        let is_above = (n > 0.0) == (low < high);
+        return integer(if is_above { count + 1 } else { 0 }, Type::Int4);
+    }
+    if count <= 0 || low == high {
+        let [n, low, high] = [n, low, high].map(statistics::exact);
+        return statistics::bucket(&n, [&low, &high], count);
+    }
+    // Not exact, so that a number at the edge of two buckets is in the same one as in Postgres.
+    let (is_before, is_after, from, to) = match low < high {
+        true => (n < low, n >= high, low, high),
+        false => (n > low, n <= high, low, high),
+    };
+    let bucket = match (is_before, is_after) {
+        (true, _) => 0,
+        (_, true) => count + 1,
+        _ => {
+            let part = match (to - from).is_finite() {
+                true => (n - from) / (to - from),
+                false => (n / 2.0 - from / 2.0) / (to / 2.0 - from / 2.0),
+            };
+            ((count as f64 * part) as i64).min(count - 1) + 1
+        }
+    };
+    integer(bucket, Type::Int4)
+}
+
+/// The time of a day, in microseconds. As in Postgres, 60 seconds and 24 o'clock are possible.
+fn time_of(hour: i64, minute: i64, second: f64) -> Result<i64, SqlError> {
+    let is_time =
+        (0..24).contains(&hour) && (0..60).contains(&minute) && (0.0..=60.0).contains(&second)
+            || hour == 24 && minute == 0 && second == 0.0;
+    if !is_time {
+        let message = format!("time field value out of range: {hour}:{minute:02}:{second:02}");
+        return Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message));
+    }
+    Ok((hour * 60 + minute) * 60_000_000 + (second * 1e6).round_ties_even() as i64)
+}
 
 fn md5(bytes: &[u8]) -> Value {
     let hash = Md5::digest(bytes);
@@ -892,6 +1207,11 @@ fn square_root(n: &BigDecimal) -> BigDecimal {
     let scale = (16 - weight)
         .max(n.fractional_digit_count())
         .clamp(0, 1_000);
+    root_with_scale(n, scale)
+}
+
+/// The square root with this many decimal places.
+fn root_with_scale(n: &BigDecimal, scale: i64) -> BigDecimal {
     // The root of four times the square has one more bit, which says how to round.
     let (digits, _) = n
         .with_scale_round(2 * scale + 2, RoundingMode::Down)

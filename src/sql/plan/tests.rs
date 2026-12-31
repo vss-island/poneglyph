@@ -248,7 +248,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT rank() FILTER (WHERE true) OVER () FROM items",
         "SELECT count(DISTINCT id) OVER () FROM items",
         "SELECT lag(id) IGNORE NULLS OVER () FROM items",
-        "SELECT cume_dist() OVER () FROM items",
         "SELECT sum(id) OVER (ORDER BY name RANGE 1 PRECEDING) FROM items",
         "SELECT (SELECT id FROM items FOR UPDATE)",
         "SELECT 1 FROM items JOIN (sales a JOIN sales b USING (id)) ON true",
