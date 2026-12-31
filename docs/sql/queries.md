@@ -126,7 +126,7 @@ ORDER BY name, last.id;
 - It is as fast as a [subquery](#subqueries) with the same condition, and runs in the same way. An index on what it compares, and then on what
   it sorts by, helps most.
 - The rows that it finds for all rows before it are in memory at the same time.
-- Not possible yet: to use columns of a table in the same parentheses, as in `a LEFT JOIN (b JOIN LATERAL (…) ON true) ON …`.
+- Not possible yet: to use columns of another table in a join in parentheses, as in `a LEFT JOIN (b JOIN LATERAL (…) ON true) ON …`.
 - A [function that returns rows](functions.md#functions-that-return-rows) can use the tables before it also without `LATERAL`.
 
 ## WITH

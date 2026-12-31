@@ -138,8 +138,24 @@ impl Computed {
         }
     }
 
+    /// The number of the subquery that has the rows, if this is [`of_query`](Self::of_query).
+    pub fn query(&self) -> Option<usize> {
+        match &self.source {
+            Source::Function {
+                function: SetFunction::Rows,
+                args,
+                ..
+            } => match args[..] {
+                [Expr::Subquery(index)] => Some(index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether its name can also stand for its only column. For a query, that would be its row.
     pub fn is_function(&self) -> bool {
-        matches!(self.source, Source::Function { .. })
+        matches!(self.source, Source::Function { function, .. } if function != SetFunction::Rows)
     }
 
     /// Everything that has to be known before there are rows.

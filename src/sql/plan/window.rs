@@ -31,6 +31,18 @@ pub(crate) struct Windowed {
 }
 
 impl Windowed {
+    /// The query after `LATERAL` that a column comes from, and which of its columns that is.
+    pub fn shown_by_query(&self, column: usize) -> Option<(&Select, usize)> {
+        let set = self.sets.get(column.checked_sub(self.calls.len())?)?;
+        let (SetFunction::Field(field), [rows]) = (set.function, &set.args[..]) else {
+            return None;
+        };
+        match self.rows.output.get(*rows)? {
+            Expr::Subquery(index) => Some((&self.rows.subqueries.get(*index)?.select, field)),
+            _ => None,
+        }
+    }
+
     /// The query for the rows, if only those of the result that meet `filter` are needed.
     pub fn rows_for(&self, filter: Option<&Expr>) -> Select {
         let mut rows = self.rows.clone();
@@ -162,7 +174,7 @@ impl Select {
     }
 
     /// Takes those of these subqueries that its expressions use, and gives them new numbers. It has none yet.
-    pub(super) fn take_subqueries(&mut self, all: &[Subquery]) {
+    pub(in crate::sql) fn take_subqueries(&mut self, all: &[Subquery]) {
         let mut used = Vec::new();
         self.visit(|e| used.extend(e.subqueries()));
         let mut next = 0;

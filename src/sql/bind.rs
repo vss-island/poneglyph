@@ -20,8 +20,8 @@ use super::float::{Double, Real};
 use super::functions::{OPERATORS, Pure, SIGNATURES, Signature};
 use super::interval::{Fields, Interval};
 use super::plan::{
-    JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind, Tables,
-    plan_subquery,
+    Computed, JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind,
+    Tables, plan_subquery,
 };
 use super::settings::is_fixed;
 use super::system::{CatalogFunction, Known, Privilege, type_named};
@@ -1331,8 +1331,14 @@ impl<'a> Binder<'a> {
         before: Scope,
     ) -> Result<(Select, Option<Expr>), SqlError> {
         self.scope = before;
-        let (select, args) = self.plan_subquery(query)?;
-        if args.is_empty() {
+        let (mut select, args) = self.plan_subquery(query)?;
+        // What it needs can also all be from queries further out.
+        let further = args.iter().map(|arg| match arg {
+            Expr::Outer(index) => Some(*index),
+            _ => None,
+        });
+        if let Some(further) = further.collect::<Option<Vec<_>>>() {
+            select.renumber_outer(&further);
             return Ok((select, None));
         }
         if select.columns.is_empty() {
@@ -1342,6 +1348,46 @@ impl<'a> Binder<'a> {
         }
         let index = self.add_subquery(select.clone(), SubqueryKind::Table, args);
         Ok((select, Some(Expr::Subquery(index))))
+    }
+
+    /// Lets a query after `LATERAL` leave out the rows for which `on` isn't true, a condition on the tables before it and on its
+    /// own columns, the first of which is `first`. Returns the condition if that isn't such a query.
+    pub fn filter_lateral(
+        &mut self,
+        lateral: &Computed,
+        mut on: Expr,
+        first: usize,
+    ) -> Result<Option<Expr>, SqlError> {
+        let Some(index) = lateral.query() else {
+            return Ok(Some(on));
+        };
+        if on == Expr::Const(Value::Bool(true)) {
+            return Ok(None);
+        }
+        let mut args = std::mem::take(&mut self.subqueries[index].args);
+        let mut select = self.subqueries[index].select.clone().within("query")?;
+        // For the query, all but its own columns is around it.
+        let mut enter = |e: &mut Expr| match e {
+            Expr::Column(column) if *column >= first => *column -= first,
+            Expr::Column(_) | Expr::Outer(_) => {
+                let known = args.iter().position(|arg| arg == e);
+                let place = known.unwrap_or_else(|| {
+                    args.push(e.clone());
+                    args.len() - 1
+                });
+                *e = Expr::Outer(place);
+            }
+            _ => {}
+        };
+        on.visit(&mut enter);
+        select.filter = Some(on);
+        select.take_subqueries(&self.subqueries);
+        for subquery in &mut select.subqueries {
+            subquery.args.iter_mut().for_each(|e| e.visit(&mut enter));
+        }
+        self.subqueries[index].select = select;
+        self.subqueries[index].args = args;
+        Ok(None)
     }
 
     /// Binds a query whose only row has the new values of so many columns.

@@ -307,6 +307,18 @@ impl Select {
         self.visit_sources(|select| select.fill_outer(values));
     }
 
+    /// Gives new numbers to what this needs from the row around it.
+    pub fn renumber_outer(&mut self, numbers: &[usize]) {
+        self.visit(|e| {
+            e.visit(&mut |e| {
+                if let Expr::Outer(index) = e {
+                    *index = numbers[*index];
+                }
+            });
+        });
+        self.visit_sources(|select| select.renumber_outer(numbers));
+    }
+
     /// Whether this needs something from the row around it.
     pub fn needs_outer(&mut self) -> bool {
         let mut found = false;

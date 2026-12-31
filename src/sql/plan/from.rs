@@ -175,11 +175,10 @@ fn plan_items(
         // Whether a condition of a join has a subquery that needs the row.
         let mut has_dependent = false;
         for join in joins {
-            let filtered = with_condition_within(join);
-            let join = filtered.as_ref().unwrap_or(join);
             let first = binder.subqueries.len();
             let (right, tables, lateral) = if let Some(inner) = in_parentheses(&join.relation) {
-                let (right, tables) = plan_inner(inner, from, known, binder)?;
+                let before: Vec<_> = items.iter().chain([&names]).cloned().collect();
+                let (right, tables) = plan_inner(inner, &before, from, known, binder)?;
                 (right, tables, None)
             } else {
                 let before = items.iter().chain([&names]).cloned();
@@ -198,6 +197,14 @@ fn plan_items(
                 return Err(SqlError::unsupported(what));
             }
             if let Some(function) = lateral {
+                let on = match on {
+                    // The rows without a match must stay, so the query itself leaves out what doesn't match.
+                    Some(on) if kind == JoinKind::Left => {
+                        let first = from.columns - function.columns.len();
+                        binder.filter_lateral(&function, on, first)?
+                    }
+                    on => on,
+                };
                 // It may need the items before this one, too.
                 let left = match all.take() {
                     None => joined,
@@ -233,51 +240,6 @@ fn plan_items(
     Ok(all)
 }
 
-/// The same as a `LEFT JOIN LATERAL (…) ON …`, with the condition in the query and `ON true`.
-fn with_condition_within(join: &ast::Join) -> Option<ast::Join> {
-    use ast::JoinOperator as Op;
-    let mut join = join.clone();
-    let (
-        Op::Left(ast::JoinConstraint::On(on)) | Op::LeftOuter(ast::JoinConstraint::On(on)),
-        TableFactor::Derived {
-            lateral: true,
-            alias,
-            ..
-        },
-    ) = (&mut join.join_operator, &mut join.relation)
-    else {
-        return None;
-    };
-    let always = Ast::Value(ast::Value::Boolean(true).into());
-    if *on == always {
-        return None;
-    }
-    let condition = std::mem::replace(on, always);
-    let name = alias.clone().map(|mut alias| {
-        alias.columns.clear();
-        alias
-    });
-    let mut query = blank_query("SELECT * FROM t WHERE true");
-    let SetExpr::Select(select) = &mut *query.body else {
-        unreachable!("it is a SELECT");
-    };
-    select.selection = Some(condition);
-    let mut relation = TableFactor::Derived {
-        lateral: true,
-        subquery: Box::new(query),
-        alias: name,
-        sample: None,
-    };
-    std::mem::swap(&mut relation, &mut join.relation);
-    let TableFactor::Derived { subquery, .. } = &mut join.relation else {
-        unreachable!("it was made here");
-    };
-    if let SetExpr::Select(select) = &mut *subquery.body {
-        select.from[0].relation = relation;
-    }
-    Some(join)
-}
-
 fn dependent_condition() -> SqlError {
     let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
     SqlError::unsupported(what).hint("Compute it in a query in FROM, and join that.")
@@ -305,15 +267,17 @@ fn without_parentheses(mut item: &ast::TableWithJoins) -> (&TableFactor, Vec<&as
 }
 
 /// Joins that others are joined with, as in `a LEFT JOIN (b JOIN c ON …) ON …`. Their conditions only know each other.
+/// `outside` has the tables before the parentheses. A query after `LATERAL` can name them, too, but isn't possible then.
 fn plan_inner(
     item: &ast::TableWithJoins,
+    outside: &[Item],
     from: &mut From,
     known: &Tables,
     binder: &mut Binder,
 ) -> Result<(Joined, Vec<NamedTable>), SqlError> {
     let mut add = |relation: &TableFactor, before: Scope, binder: &mut Binder| {
         if let Some(inner) = in_parentheses(relation) {
-            return plan_inner(inner, from, known, binder);
+            return plan_inner(inner, &before.items, from, known, binder);
         }
         let (joined, table, lateral) = from.add(relation, before, known, binder)?;
         match lateral {
@@ -325,13 +289,14 @@ fn plan_inner(
     };
     let (relation, joins) = without_parentheses(item);
     let first = binder.subqueries.len();
-    let (mut joined, tables) = add(relation, Scope::default(), binder)?;
+    let (mut joined, tables) = add(relation, Scope::new(outside.to_vec()), binder)?;
     let mut names = Item {
         tables,
         merged: Vec::new(),
     };
     for join in joins {
-        let before = Scope::new(vec![names.clone()]);
+        let before = outside.iter().chain([&names]).cloned();
+        let before = Scope::new(before.collect());
         let (right, tables) = add(&join.relation, before, binder)?;
         let (kind, on) = plan_join(join, &mut names, tables, binder)?;
         if !names.merged.is_empty() {
