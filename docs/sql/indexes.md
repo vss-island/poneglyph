@@ -67,7 +67,7 @@ SELECT id FROM jobs WHERE state = 'open' ORDER BY id LIMIT 10;
 
 - **A query uses it if its own condition says the same or more.** So `amount > 10` uses an index with `WHERE amount > 5` or `WHERE amount IS NOT NULL`,
   and `state IN ('a', 'b')` one with `WHERE state IN ('a', 'b', 'c')`. It must be written with the same columns and expressions.
-- `ON CONFLICT (owner) WHERE state = 'running'` names such an index.
+- `ON CONFLICT (owner) WHERE state = 'running'` names such an index. If several fit, one of them must have all rows of the others.
 - A foreign key can't refer to one, and neither to one with expressions.
 
 Both kinds have these limits:
@@ -76,6 +76,7 @@ Both kinds have these limits:
 - A column that is used there can't get another type. Drop the index first, and make it again.
 - The names of an enum's values can't change while such an index uses a column with it.
 - The table can't be used any more in the transaction that makes the index, unless that has made the table too.
+- Each expression or condition counts as one of the 1,600 columns that a table can have, also after the index was dropped.
 - Joins look up rows by columns only, and not by expressions. So for `ON lower(a.email) = lower(b.email)`, both tables are read.
 
 ## Old tables
