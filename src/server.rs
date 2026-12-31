@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
+use futures::future::BoxFuture;
 use futures::{FutureExt, Sink, SinkExt, stream};
 use pgwire::api::auth::{
     DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
@@ -58,14 +60,17 @@ use crate::sql::clients::Client;
 use crate::sql::copy::CopyFormat;
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::OutputColumn;
+use crate::sql::rights::Role;
 use crate::sql::session::{CopyError, Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
 use connection::{Place, Waiting, ended, serve_client};
+use shared::Shared;
 use sign_in::{Access, SignIn, fatal, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
 mod connection;
+mod shared;
 mod sign_in;
 
 /// How many connections for each CPU get a thread of their own. All others share one thread for each CPU.
@@ -222,11 +227,11 @@ impl Thread {
         let tls = access.options.tls.as_ref();
         let tls = tls.map(|tls| tls.acceptor.clone());
         self.runtime.spawn(async move {
-            let session = handlers.0.session.clone();
+            let connection = handlers.0.clone();
             // An error here means that the client went away.
             let socket = tokio::net::TcpStream::from_std(socket)?;
             let result = serve_client(socket, tls, handlers, place).await;
-            session.lock().await.end().await;
+            connection.session.lock().await.end().await;
             result
         });
     }
@@ -346,12 +351,22 @@ impl PgWireServerHandlers for Handlers {
 }
 
 #[derive(Clone)]
-struct Connection {
-    session: Arc<Mutex<Session>>,
+struct Connection(Shared<Parts>);
+
+struct Parts {
+    session: Mutex<Session>,
     client: Arc<Client>,
     database: Arc<Database>,
     access: Arc<Access>,
-    sign_in: Arc<Mutex<SignIn>>,
+    sign_in: Mutex<SignIn>,
+}
+
+impl Deref for Connection {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
 }
 
 impl Connection {
@@ -361,13 +376,13 @@ impl Connection {
         database: &Arc<Database>,
         access: &Arc<Access>,
     ) -> Self {
-        Self {
-            session: Arc::new(Mutex::new(session)),
+        Self(Shared::new(Parts {
+            session: Mutex::new(session),
             client,
             database: database.clone(),
             access: access.clone(),
-            sign_in: Arc::default(),
-        }
+            sign_in: Mutex::default(),
+        }))
     }
 
     /// The session, for one statement.
@@ -386,7 +401,7 @@ impl Connection {
 /// A prepared statement, and the length of its text.
 #[derive(Clone)]
 struct Statement {
-    prepared: Arc<Prepared>,
+    prepared: Shared<Arc<Prepared>>,
     len: usize,
 }
 
@@ -432,19 +447,27 @@ fn user_error(e: SqlError) -> PgWireError {
     PgWireError::UserError(Box::new(error_info(e)))
 }
 
-/// Sends the results of a script to the client. Then it can send the next one, unless it has to send the rows for a
-/// `COPY` first.
-async fn send_results<C>(
-    client: &mut C,
-    session: &Session,
+/// What a script or a `COPY` leads to.
+struct Results {
     outcomes: Vec<Outcome>,
     error: Option<ErrorInfo>,
-) -> PgWireResult<()>
+    /// The session's, afterwards.
+    status: TransactionStatus,
+}
+
+/// Sends the results of a script to the client. Then it can send the next one, unless it has to send the rows for a
+/// `COPY` first.
+async fn send_results<C>(client: &mut C, results: Results) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
+    let Results {
+        outcomes,
+        error,
+        status,
+    } = results;
     for outcome in outcomes {
         if let Outcome::CopyOut {
             format,
@@ -477,7 +500,6 @@ where
             .feed(PgWireBackendMessage::ErrorResponse(e.into()))
             .await?;
     }
-    let status = transaction_status(session);
     client.set_state(PgWireConnectionState::ReadyForQuery);
     client.set_transaction_status(status);
     send_ready_for_query(client, status).await
@@ -534,6 +556,47 @@ fn copy_error(e: CopyError) -> ErrorInfo {
 }
 
 impl Connection {
+    /// Does what the client says during a `COPY … FROM STDIN`. `None` if it gets no answer yet.
+    fn copy(&self, message: PgWireFrontendMessage) -> BoxFuture<'_, PgWireResult<Option<Results>>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            let (outcomes, error) = match message {
+                PgWireFrontendMessage::CopyData(copy) => {
+                    let result = run(copy.data.len(), pin!(session.copy_data(&copy.data))).await?;
+                    match result {
+                        Ok(()) => return Ok(None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    }
+                }
+                // How much work this is isn't known.
+                PgWireFrontendMessage::CopyDone(_) => {
+                    run(usize::MAX, pin!(session.end_copy())).await?
+                }
+                PgWireFrontendMessage::CopyFail(fail) => {
+                    (Vec::new(), Some(session.stop_copy(&fail.message)))
+                }
+                // Some clients send these right after the statement, before the rows.
+                PgWireFrontendMessage::Flush(_) | PgWireFrontendMessage::Sync(_) => {
+                    return Ok(None);
+                }
+                _ => {
+                    session.fail();
+                    let message = "unexpected message type during COPY from stdin";
+                    let error = SqlError::new(code::PROTOCOL, message);
+                    (Vec::new(), Some(error.into()))
+                }
+            };
+            if error.is_some() && self.client.is_terminated() {
+                return Err(ended());
+            }
+            Ok(Some(Results {
+                outcomes,
+                error: error.map(copy_error),
+                status: transaction_status(&session),
+            }))
+        })
+    }
+
     /// Handles what comes from a client during a `COPY … FROM STDIN`. `is_extended` says that the statement was
     /// prepared.
     async fn on_copy<C>(
@@ -547,41 +610,17 @@ impl Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let mut session = self.session.lock().await;
-        let (outcomes, error) = match message {
-            PgWireFrontendMessage::CopyData(copy) => {
-                let result = run(copy.data.len(), pin!(session.copy_data(&copy.data))).await?;
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(e) => (Vec::new(), Some(e)),
-                }
-            }
-            // How much work this is isn't known.
-            PgWireFrontendMessage::CopyDone(_) => run(usize::MAX, pin!(session.end_copy())).await?,
-            PgWireFrontendMessage::CopyFail(fail) => {
-                (Vec::new(), Some(session.stop_copy(&fail.message)))
-            }
-            // Some clients send these right after the statement, before the rows.
-            PgWireFrontendMessage::Flush(_) | PgWireFrontendMessage::Sync(_) => return Ok(()),
-            _ => {
-                session.fail();
-                let message = "unexpected message type during COPY from stdin";
-                let error = SqlError::new(code::PROTOCOL, message);
-                (Vec::new(), Some(error.into()))
-            }
+        let Some(results) = self.copy(message).await? else {
+            return Ok(());
         };
-        if error.is_some() && self.client.is_terminated() {
-            return Err(ended());
-        }
-        let error = error.map(copy_error);
         if !is_extended {
-            return send_results(client, &session, outcomes, error).await;
+            return send_results(client, results).await;
         }
-        client.set_transaction_status(transaction_status(&session));
-        if let Some(e) = error {
+        client.set_transaction_status(results.status);
+        if let Some(e) = results.error {
             return Err(PgWireError::UserError(Box::new(e)));
         }
-        for outcome in outcomes {
+        for outcome in results.outcomes {
             if let Response::Execution(tag) = response(outcome, &Format::UnifiedText)? {
                 send_execution_response(client, tag).await?;
             }
@@ -621,23 +660,10 @@ impl StartupHandler for Connection {
             if let Some((user, role)) = user {
                 let is_allowed = self.database.check_may_connect(&user, role);
                 is_allowed.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
-                let mut session = self.session.lock().await;
-                session.set_user(&user, role);
-                // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
-                for (name, value) in client.metadata() {
-                    let _ = session.set_first(&name.to_lowercase(), value);
-                }
-                if let Some(options) = client.metadata().get("options") {
-                    let set = session.set_options(options).await;
-                    set.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
-                }
-                session.keep_first_settings();
                 let (number, key) = PIDS.generate(client);
-                session.set_client_number(number);
-                drop(session);
-                self.database
-                    .clients
-                    .enter(number, key_bytes(&key), role, self.client.clone());
+                let settings = client.metadata().clone();
+                self.enter((user, role), settings, number, key_bytes(&key))
+                    .await?;
                 client.set_pid_and_secret_key(number, key);
                 let mut parameters = DefaultServerParameterProvider::default();
                 parameters.server_version = SERVER_VERSION.into();
@@ -648,6 +674,36 @@ impl StartupHandler for Connection {
             Ok(())
         };
         result.await.map_err(sign_in::end)
+    }
+}
+
+impl Connection {
+    /// Lets a user in, with the settings that the client starts with.
+    fn enter(
+        &self,
+        (user, role): (String, Role),
+        settings: HashMap<String, String>,
+        number: i32,
+        key: Vec<u8>,
+    ) -> BoxFuture<'_, PgWireResult<()>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            session.set_user(&user, role);
+            // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
+            for (name, value) in &settings {
+                let _ = session.set_first(&name.to_lowercase(), value);
+            }
+            if let Some(options) = settings.get("options") {
+                let set = session.set_options(options).await;
+                set.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
+            }
+            session.keep_first_settings();
+            session.set_client_number(number);
+            drop(session);
+            let clients = &self.database.clients;
+            clients.enter(number, key, role, self.client.clone());
+            Ok(())
+        })
     }
 }
 
@@ -683,13 +739,8 @@ impl SimpleQueryHandler for Connection {
             return Err(PgWireError::NotReadyForQuery);
         }
         client.set_state(PgWireConnectionState::QueryInProgress);
-        let mut session = self.session(client.transaction_status()).await;
-        let (outcomes, error) =
-            run(query.query.len(), pin!(session.run_script(&query.query))).await?;
-        if error.is_some() && self.client.is_terminated() {
-            return Err(ended());
-        }
-        send_results(client, &session, outcomes, error.map(error_info)).await
+        let results = self.run_script(client.transaction_status(), query).await?;
+        send_results(client, results).await
     }
 
     async fn do_query<C>(&self, _: &mut C, _: &str) -> PgWireResult<Vec<Response>>
@@ -756,9 +807,8 @@ impl ExtendedQueryHandler for Connection {
                 Some(Entry::Empty) => (None, Format::UnifiedText),
             };
             if let Some(cursor) = cursor {
-                let session = self.session(client.transaction_status()).await;
-                let columns = session.cursor_columns(&cursor).map(<[_]>::to_vec);
-                drop(session);
+                let status = client.transaction_status();
+                let columns = self.cursor_columns(status, cursor).await;
                 if let Some(columns) = columns {
                     let columns = columns.into_iter().map(|c| (c.name, c.ty));
                     let fields = fields(columns, &format).map_err(user_error)?;
@@ -785,7 +835,7 @@ impl ExtendedQueryHandler for Connection {
             }
             // It can be a cursor of `DECLARE`. It's no error if there is nothing with this name.
             TARGET_TYPE_BYTE_PORTAL => {
-                let _ = self.session.lock().await.close_cursor(Some(name));
+                self.close_cursor(name).await;
             }
             _ => {}
         }
@@ -853,28 +903,8 @@ impl ExtendedQueryHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let mut session = self.session(client.transaction_status()).await;
-        let statement = &portal.statement.statement;
-        let outcome = {
-            let execute = pin!(async {
-                let known = &statement.prepared.params;
-                let mut params = parameters(portal, &session.newest_types(known));
-                // Another node can have added the label.
-                if let Err(e) = &params
-                    && session.has_newer_types(known, e)
-                {
-                    params = parameters(portal, &session.newest_types(known));
-                }
-                match params {
-                    Ok(params) => session.execute(&statement.prepared, &params).await,
-                    Err(e) => {
-                        session.fail();
-                        Err(e)
-                    }
-                }
-            });
-            run(statement.len, execute).await?
-        };
+        let status = client.transaction_status();
+        let (outcome, status) = self.execute(status, portal).await?;
         match outcome {
             Ok(Outcome::CopyOut {
                 format,
@@ -887,42 +917,117 @@ impl ExtendedQueryHandler for Connection {
             Ok(outcome) => response(outcome, &portal.result_column_format),
             Err(e) => {
                 // A failed COMMIT ends the transaction, which the library can't know.
-                client.set_transaction_status(transaction_status(&session));
+                client.set_transaction_status(status);
                 Err(user_error(e))
             }
         }
     }
 }
 
+// Not generic, see [`Shared`].
 impl Connection {
-    /// Prepares a statement. The library only knows the types of Postgres itself, so `declared` has the numbers of all types
-    /// that the client has given.
-    async fn prepare(
+    fn run_script(
         &self,
         status: TransactionStatus,
-        sql: &str,
-        types: &[Option<PgType>],
-        declared: &[u32],
-    ) -> PgWireResult<Option<Statement>> {
-        let types: Result<Vec<_>, _> = types.iter().map(|t| parameter_type(t.as_ref())).collect();
-        let mut session = self.session(status).await;
-        let prepare = async {
-            match types {
-                Ok(mut types) => {
-                    session.fill_in_types(&mut types, declared);
-                    session.prepare(sql, &types)
-                }
-                Err(e) => {
-                    session.fail();
-                    Err(e)
-                }
+        query: Query,
+    ) -> BoxFuture<'_, PgWireResult<Results>> {
+        Box::pin(async move {
+            let sql = &query.query;
+            let mut session = self.session(status).await;
+            let (outcomes, error) = run(sql.len(), pin!(session.run_script(sql))).await?;
+            if error.is_some() && self.client.is_terminated() {
+                return Err(ended());
             }
-        };
-        let prepared = run(sql.len(), pin!(prepare)).await?;
-        Ok(Some(Statement {
-            prepared: prepared.map_err(user_error)?,
-            len: sql.len(),
-        }))
+            Ok(Results {
+                outcomes,
+                error: error.map(error_info),
+                status: transaction_status(&session),
+            })
+        })
+    }
+
+    fn cursor_columns(
+        &self,
+        status: TransactionStatus,
+        cursor: String,
+    ) -> BoxFuture<'_, Option<Vec<OutputColumn>>> {
+        Box::pin(async move {
+            let session = self.session(status).await;
+            session.cursor_columns(&cursor).map(<[_]>::to_vec)
+        })
+    }
+
+    /// It's no error if there is none with this name.
+    fn close_cursor<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.session.lock().await.close_cursor(Some(name));
+        })
+    }
+
+    /// Runs a prepared statement. The status is the session's, afterwards.
+    fn execute<'a>(
+        &'a self,
+        status: TransactionStatus,
+        portal: &'a Portal<Statement>,
+    ) -> BoxFuture<'a, PgWireResult<(Result<Outcome, SqlError>, TransactionStatus)>> {
+        Box::pin(async move {
+            let mut session = self.session(status).await;
+            let statement = &portal.statement.statement;
+            let outcome = {
+                let execute = pin!(async {
+                    let known = &statement.prepared.params;
+                    let mut params = parameters(portal, &session.newest_types(known));
+                    // Another node can have added the label.
+                    if let Err(e) = &params
+                        && session.has_newer_types(known, e)
+                    {
+                        params = parameters(portal, &session.newest_types(known));
+                    }
+                    match params {
+                        Ok(params) => session.execute(&statement.prepared, &params).await,
+                        Err(e) => {
+                            session.fail();
+                            Err(e)
+                        }
+                    }
+                });
+                run(statement.len, execute).await?
+            };
+            Ok((outcome, transaction_status(&session)))
+        })
+    }
+
+    /// Prepares a statement. The library only knows the types of Postgres itself, so `declared` has the numbers of all types
+    /// that the client has given.
+    fn prepare<'a>(
+        &'a self,
+        status: TransactionStatus,
+        sql: &'a str,
+        types: &'a [Option<PgType>],
+        declared: &'a [u32],
+    ) -> BoxFuture<'a, PgWireResult<Option<Statement>>> {
+        Box::pin(async move {
+            let types: Result<Vec<_>, _> =
+                types.iter().map(|t| parameter_type(t.as_ref())).collect();
+            let mut session = self.session(status).await;
+            let prepare = async {
+                match types {
+                    Ok(mut types) => {
+                        session.fill_in_types(&mut types, declared);
+                        session.prepare(sql, &types)
+                    }
+                    Err(e) => {
+                        session.fail();
+                        Err(e)
+                    }
+                }
+            };
+            let prepared = run(sql.len(), pin!(prepare)).await?;
+            Ok(Some(Statement {
+                prepared: Shared::new(prepared.map_err(user_error)?),
+                len: sql.len(),
+            }))
+        })
     }
 }
 
