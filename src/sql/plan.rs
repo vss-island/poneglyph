@@ -33,7 +33,7 @@ pub(crate) use grant::{GrantOn, GrantPlan, RightsChange, check_kind};
 use grant::{plan_default_rights, plan_grant, plan_revoke};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
-pub(crate) use operation::{Operation, OperationKind};
+pub(crate) use operation::{Operation, OperationKind, are_the_first_columns};
 pub(super) use parse::parse_expression;
 pub(crate) use parse::{backup, parse};
 pub(crate) use prepare::{check_preparable, parameter_types, plan_arguments};

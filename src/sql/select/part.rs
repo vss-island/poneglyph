@@ -6,6 +6,7 @@ use crate::sql::helpers;
 use crate::sql::interrupt::{self, Steps};
 use crate::sql::interval;
 use crate::sql::memory::ALLOCATION;
+use crate::sql::plan::are_the_first_columns;
 use bigdecimal::ToPrimitive;
 use hashbrown::hash_map::{Entry as GroupEntry, EntryRef};
 use hashbrown::{DefaultHashBuilder, Equivalent};
@@ -244,6 +245,32 @@ impl<S: Deref<Target = Select>> Part<S> {
             return Ok(Progress::More);
         }
         self.add_matching(row)
+    }
+
+    /// Adds the rows of another query. If they are groups, equal rows have to be left out here too.
+    pub(super) fn add_part(&mut self, part: PartResult) -> Result<Progress, SqlError> {
+        // Then a row is its own key.
+        let is_key = self.select.filter.is_none()
+            && self.needed.is_none()
+            && self.select.is_distinct_already();
+        let list = part.list.into_iter().flat_map(List::into_rows);
+        let rows = part.rows.into_iter().map(|(_, row)| row);
+        let groups = part.groups.into_keys();
+        for row in list.chain(groups).map(Ok).chain(rows) {
+            let row = row?;
+            if is_key {
+                self.steps.next()?;
+                if let GroupEntry::Vacant(e) = self.groups.entry(row) {
+                    if let Some(memory) = &mut self.memory {
+                        memory.grow(size_of_group(e.key(), 0))?;
+                    }
+                    e.insert(Vec::new());
+                }
+            } else if self.add(&&row[..])?.is_full() {
+                return Ok(Progress::Full);
+            }
+        }
+        Ok(Progress::More)
     }
 
     /// After a row of [`Taken`].
@@ -699,13 +726,18 @@ const MIN_FOR_THREAD: usize = if cfg!(test) { 2 } else { 5_000 };
 fn merge_groups(
     select: &Select,
     grouping: &GroupPlan,
-    parts: Vec<Groups>,
+    mut parts: Vec<Groups>,
     needed: Option<usize>,
     memory: &mut Option<Reserved>,
 ) -> Result<Vec<Sortable>, SqlError> {
+    parts.retain(|part| !part.is_empty());
     let count: usize = parts.iter().map(Groups::len).sum();
     let threads = (count / MIN_FOR_THREAD).min(helpers::most());
-    if threads < 2 || grouping.keys.is_empty() {
+    let is_quick = parts.len() == 1 && select.order.is_empty() && shows_groups(select, grouping);
+    if threads < 2 || is_quick || grouping.keys.is_empty() {
+        if parts.len() == 1 {
+            return rows_of(select, grouping, parts.remove(0), memory.as_mut());
+        }
         let parts = parts.into_iter().map(Groups::into_iter);
         return merge_some(select, grouping, parts, memory.as_mut());
     }
@@ -751,7 +783,7 @@ fn merge_some(
     select: &Select,
     grouping: &GroupPlan,
     parts: impl Iterator<Item = impl Iterator<Item = (Vec<Value>, Vec<Total>)>>,
-    mut memory: Option<&mut Reserved>,
+    memory: Option<&mut Reserved>,
 ) -> Result<Vec<Sortable>, SqlError> {
     let mut groups = Groups::new();
     // Putting many groups together can take longer than finding them.
@@ -772,6 +804,23 @@ fn merge_some(
             }
         }
     }
+    rows_of(select, grouping, groups, memory)
+}
+
+/// Whether the rows have the keys and then the aggregates of a group, and nothing else.
+fn shows_groups(select: &Select, grouping: &GroupPlan) -> bool {
+    select.output.len() == grouping.keys.len() + grouping.aggregates.len()
+        && are_the_first_columns(&select.output)
+}
+
+/// Computes the rows of groups that are complete.
+fn rows_of(
+    select: &Select,
+    grouping: &GroupPlan,
+    mut groups: Groups,
+    mut memory: Option<&mut Reserved>,
+) -> Result<Vec<Sortable>, SqlError> {
+    let mut steps = Steps::new();
     if grouping.keys.is_empty() && groups.is_empty() {
         // Without GROUP BY there is always one result, even for no rows.
         let totals = grouping.aggregates.iter().map(Total::new);
@@ -779,11 +828,7 @@ fn merge_some(
     }
     interrupt::check()?;
     // Then the row of a group is there already.
-    let width = grouping.keys.len() + grouping.aggregates.len();
-    let is_done = select.order.is_empty()
-        && select.output.len() == width
-        && (select.output.iter().enumerate())
-            .all(|(i, e)| matches!(e, Expr::Column(at) if *at == i));
+    let is_done = select.order.is_empty() && shows_groups(select, grouping);
     let mut rows = Vec::with_capacity(groups.len());
     for (mut group, totals) in groups {
         steps.next()?;

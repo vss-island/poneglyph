@@ -46,9 +46,11 @@ use crate::types::{Reject, ShardId, Transaction};
 
 mod combine;
 mod copy;
+mod later;
 mod signs;
 
 use combine::{Combiner, Job};
+use later::Later;
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
@@ -1594,6 +1596,7 @@ fn handle_mail<S: Storage>(
     let mut turn = shard.wake()?;
     // It is dropped before the turn, so also after an error nobody else gets that.
     let _last_turn = LastTurn(&shard.has_stopped);
+    let mut later = Later::default();
     loop {
         turn = shard.let_others_go_first(turn)?;
         if last_reminder.elapsed() >= REMIND {
@@ -1605,7 +1608,8 @@ fn handle_mail<S: Storage>(
             shard.change(Shard::maintain)?;
         }
         let first = match inbox.try_recv() {
-            Ok(mail) => mail,
+            Ok(mail) => Some(mail),
+            Err(_) if !later.is_empty() => None,
             // Use the time for work that would otherwise get in the way of later requests.
             Err(TryRecvError::Empty) if shard.is_reading() || shard.get(Shard::has_work) => {
                 shard.read_on(&Pace::time(READING_TIME));
@@ -1623,7 +1627,7 @@ fn handle_mail<S: Storage>(
                 };
                 turn = shard.wake()?;
                 match mail {
-                    Ok(mail) => mail,
+                    Ok(mail) => Some(mail),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -1632,10 +1636,7 @@ fn handle_mail<S: Storage>(
         // Whatever arrived during the last sync becomes the next batch.
         let mut inputs = Vec::new();
         let mut stopping = false;
-        for mail in std::iter::once(first)
-            .chain(inbox.try_iter())
-            .take(MAX_BATCH)
-        {
+        for mail in first.into_iter().chain(inbox.try_iter()).take(MAX_BATCH) {
             match mail {
                 Mail::Input(input) => inputs.push(input),
                 Mail::Copy(_) | Mail::Change(..) => unreachable!("there are no other copies"),
@@ -1647,10 +1648,21 @@ fn handle_mail<S: Storage>(
             }
         }
         let start = Instant::now();
-        let news = inputs.iter().filter(|input| is_news(input)).count();
-        shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
-        shard.news.fetch_sub(news, Ordering::SeqCst);
+        let handle = |inputs: Vec<_>| {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            let news = inputs.iter().filter(|input| is_news(input)).count();
+            shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
+            shard.news.fetch_sub(news, Ordering::SeqCst);
+            Ok::<_, StorageError>(())
+        };
+        handle(shard.get(|shard| later.sort(inputs, |input| shard.size_of(input))))?;
+        handle(later.take())?;
         if stopping {
+            while !later.is_empty() {
+                handle(later.take())?;
+            }
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
             }

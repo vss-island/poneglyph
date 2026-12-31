@@ -183,7 +183,7 @@ fn group(
     };
     let mut part = Part::new(&select, None, Some(db.join_memory.reserve(0)?));
     for row in rows {
-        part.add(&|i: usize| row[i].clone())?;
+        part.add(&&row[..])?;
     }
     let (rows, memory) = merge_counted(&select, vec![part.finish()], None, None)?;
     Ok((rows, memory.expect("the part had some")))
@@ -399,7 +399,7 @@ impl<'a> Run<'a> {
             return Ok(values);
         }
         for (number, row) in rows.iter().enumerate() {
-            let row = |i: usize| row[i].clone();
+            let row = &row[..];
             let value = if results.is_empty() {
                 e.eval(&row)?
             } else {
@@ -742,7 +742,7 @@ fn run_on(
         bounds.need_at_most(kind.most());
         let mut part = Part::new(&select, bounds.needed(), Some(db.join_memory.reserve(0)?));
         for row in rows {
-            if part.add(&|i: usize| row[i].clone())?.is_full() {
+            if part.add(&&row[..])?.is_full() {
                 break;
             }
         }
@@ -757,7 +757,12 @@ impl Batch {
     fn of(select: &Select, kind: SubqueryKind) -> Option<Self> {
         let is_outer = |e: &Expr| e.has(|e| matches!(e, Expr::Outer(_)));
         let mut select = select.clone();
-        if !select.subqueries.is_empty() || select.tables.is_empty() {
+        if select.tables.is_empty() {
+            return None;
+        }
+        // Those in its conditions are answered while it reads the rows, if they don't need the row around this one.
+        let nested = std::mem::take(&mut select.subqueries);
+        if nested.iter().any(|inner| inner.args.iter().any(is_outer)) {
             return None;
         }
         // What its FROM needs from the row can't be separated. That goes for `WITH` too, where nothing else is left.
@@ -766,9 +771,19 @@ impl Batch {
             joined.visit(&mut |e| has_outer |= is_outer(e));
         }
         select.visit_tables(|e| has_outer |= is_outer(e));
-        select.visit_inner(|inner| has_outer |= inner.needs_outer());
+        select.visit_sources(|inner| has_outer |= inner.needs_outer());
         if has_outer {
             return None;
+        }
+        let has_nested = |e: &Expr| !e.subqueries().is_empty();
+        if !nested.is_empty() {
+            let mut others = select.clone();
+            (others.filter, others.joined) = (None, None);
+            let mut is_elsewhere = false;
+            others.visit(|e| is_elsewhere |= has_nested(e));
+            if is_elsewhere {
+                return None;
+            }
         }
 
         let (mut alone, mut compared, mut keys, mut others) = (vec![], vec![], vec![], vec![]);
@@ -776,6 +791,9 @@ impl Batch {
             if !is_outer(&condition) {
                 alone.push(condition);
                 continue;
+            }
+            if has_nested(&condition) {
+                return None;
             }
             let is_own = |e: &Expr| !is_outer(e) && !e.columns().is_empty();
             match condition {
@@ -796,6 +814,7 @@ impl Batch {
             tables: std::mem::take(&mut select.tables),
             joined: select.joined.take(),
             filter: Expr::all(alone),
+            subqueries: nested,
             ..Select::nothing()
         };
         let mut rest = select;

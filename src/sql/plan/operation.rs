@@ -259,4 +259,25 @@ impl Select {
             aggregates: Vec::new(),
         });
     }
+
+    /// Whether the groups are only there to leave out equal rows, and are the rows of the result.
+    pub fn is_only_distinct(&self) -> bool {
+        self.having.is_none()
+            && self.grouping.as_ref().is_some_and(|grouping| {
+                grouping.aggregates.is_empty() && grouping.keys.len() == self.output.len()
+            })
+            && are_the_first_columns(&self.output)
+    }
+
+    /// The same if its rows are groups as they come in.
+    pub fn is_distinct_already(&self) -> bool {
+        let keys = self.grouping.as_ref().map(|grouping| &grouping.keys);
+        self.is_only_distinct() && keys.is_some_and(|keys| are_the_first_columns(keys))
+    }
+}
+
+/// Whether these are the first columns in their order, and nothing else.
+pub(crate) fn are_the_first_columns(exprs: &[Expr]) -> bool {
+    let is_same = |(i, e): (usize, &Expr)| matches!(e, Expr::Column(at) if *at == i);
+    exprs.iter().enumerate().all(is_same)
 }
