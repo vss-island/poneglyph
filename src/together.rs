@@ -11,6 +11,7 @@ use std::io;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use crate::actor::STACK_SIZE;
 use crate::journal::{Journal, Piece};
 use crate::numbers::{ShardCount, Time};
 use crate::shard::{CommitResult, Direct, Input, Output, Pending};
@@ -303,7 +304,9 @@ fn side_by_side<I: Send, R: Send>(items: Vec<I>, f: impl Fn(I) -> R + Sync) -> V
     thread::scope(|scope| {
         for _ in 0..helpers {
             // If the system has no more threads, this one does it all.
-            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+            // They compute what an `UPDATE` sets, and that can be nested as deep as on any other thread.
+            let helper = thread::Builder::new().stack_size(STACK_SIZE);
+            if helper.spawn_scoped(scope, work).is_err() {
                 break;
             }
         }

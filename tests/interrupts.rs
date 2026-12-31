@@ -253,8 +253,11 @@ async fn a_connection_can_be_ended() {
             assert!(started.elapsed() < SOON);
             sleep(Duration::from_millis(10)).await;
         }
-        // It is gone.
-        assert_eq!(one(&client, &sql).await, "f");
+        // Soon it is gone. The client can notice the end before the server has forgotten the connection.
+        while one(&client, &sql).await == "t" {
+            assert!(started.elapsed() < SOON);
+            sleep(Duration::from_millis(10)).await;
+        }
     }
     // Because it does nothing.
     for (setting, before) in [
