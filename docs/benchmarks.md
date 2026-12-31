@@ -227,9 +227,9 @@ it or change it in between. Other clients beside four that load 100,000 rows wit
 | | At first | Small ones first | In steps | Postgres |
 | --- | ---: | ---: | ---: | ---: |
 | `SELECT` by key | 30 / 188 | 11 / 62 | **0.4 / 15** | 0.1 / 2 |
-| `INSERT` of a row | 41 / 200 | 15 / 88 | **1.4 / 37** | 0.9 / 8 |
+| `INSERT` of a row | 41 / 200 | 15 / 88 | **1.3 / 44** | 0.9 / 8 |
 
-The loads themselves are as fast as before, about 1.8 million rows per second. What is left are mostly the syncs of large
+The loads themselves are as fast as before, about 1.5 to 1.8 million rows per second. What is left are mostly the syncs of large
 changes, which all others wait for, and large transactions that find their shards idle. Those still make their rows in one go.
 
 ### Queries
@@ -253,7 +253,8 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
 | Customers without orders, `NOT EXISTS` | 35.44 | **7.27** | 9.75 |
 | Customers with an open order, `EXISTS` | 20.84 | **6.93** | 6.69 |
 | `IN` with the customers of a country | 2.63 | **2.04** | 1.55 |
-| 200 customers, each with a subquery that counts its orders | 1.42 | **1.01** | 0.41 |
+| 200 customers, each with a subquery that counts its orders | 1.42 | **0.50** | 0.37 |
+| the same for every seventh customer | 1.03 | **0.98** | 0.42 |
 | 50 orders after the first 10,000, `OFFSET` | 11.15 | **0.62** | 0.63 |
 | 50 orders after a certain one | 0.20 | **0.14** | 0.12 |
 | Customers with 99 in their name, `LIKE` without an index | 3.24 | **0.97** | 1.15 |
@@ -276,12 +277,14 @@ are 100,000 orders with 300,000 lines, 20,000 customers and 1,000 products, prep
   shards in the common order of their rows, and lets others have them every 0.2 ms.
 - **A page in the order of the key or an index** reads only as many rows as it has, from all shards together.
 - **Rows by an index are often near each other.** Then a scan goes from one to the next, and only the others are searched.
+- **Several places in an index are read in their order.** Those next to each other become one, such as the customers 7 and 8, and a scan
+  goes on to one that is near. If they are further apart, each shard has to search its own index for each, where Postgres has only one index.
 - **`UNION` puts rows straight from each shard into the set of all,** if a side only reads a table.
 - **`count(*)` looks into no row,** and `count(DISTINCT …)` keeps integers in a set of their own.
 - **A query of a whole table remembers that it was large.** Before, each one first tried for 1 ms to read it in one go.
-- Of 48 kinds of statements, 41 take at most 1.25 times as long as in Postgres. The slowest are a subquery for each of 200 rows (2.5
-  times), adding 100 rows with one statement (2.2), deleting a row by an index
-  and ranges in an index (1.5).
+- Of 48 kinds of statements, 40 take at most 1.25 times as long as in Postgres. The slowest are adding 100 rows with one statement (2.2
+  times), deleting a row by an index (1.5), and ranges in an index and a subquery for each of 200 rows (1.4). That subquery for
+  rows further apart, which isn't among the 48, takes 2.3 times as long.
 
 ### Totals that may not be there yet
 

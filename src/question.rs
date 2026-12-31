@@ -33,8 +33,8 @@ pub(crate) trait Ask {
         on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
     ) -> ReadFn;
 
-    /// For a shard on another node.
-    fn into_question(self) -> Question;
+    /// For a shard on another node. Returns the answer instead if that node can't work it out.
+    fn into_question(self) -> Result<Question, Self::Answer>;
 
     /// What the other node has sent back, or `None` if that answers another question.
     fn from_answer(answer: Answer) -> Option<Self::Answer>;
@@ -68,8 +68,8 @@ impl Ask for Tables {
         })
     }
 
-    fn into_question(self) -> Question {
-        Question::Tables(self.until)
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        Ok(Question::Tables(self.until))
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
@@ -105,8 +105,8 @@ impl Ask for HoldsHaveEnded {
         })
     }
 
-    fn into_question(self) -> Question {
-        Question::HoldsHaveEnded
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        Ok(Question::HoldsHaveEnded)
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
@@ -132,8 +132,8 @@ impl Ask for EndsBefore {
         HoldsHaveEnded.read(on_answer)
     }
 
-    fn into_question(self) -> Question {
-        Question::EndsBefore(self.0)
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        Ok(Question::EndsBefore(self.0))
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
@@ -156,8 +156,8 @@ impl Ask for Arc<Scan> {
         go_on(Running::new(self), on_answer)
     }
 
-    fn into_question(self) -> Question {
-        Question::Scan(self)
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        Ok(Question::Scan(self))
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
@@ -184,8 +184,8 @@ impl Ask for Running {
     }
 
     /// If the shard has moved, the other node begins again.
-    fn into_question(self) -> Question {
-        Question::Scan(self.scan().clone())
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        self.begin_again().map(Question::Scan).map_err(Err)
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {

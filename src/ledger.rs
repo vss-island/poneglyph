@@ -452,8 +452,8 @@ impl Ledger {
         self.places().look(shards, read)
     }
 
-    /// Runs scans that read as of a time. Looks at those shards itself that have nothing else to do. What takes longer goes
-    /// on in the shards, at the same time. Also returns whether nothing had to.
+    /// Runs scans of the same query that read as of a time. Looks at those shards itself that have nothing else to do. What
+    /// takes longer goes on in the shards, at the same time. Also returns whether nothing had to.
     pub(crate) fn scan_each(
         &self,
         scans: Vec<(ShardId, Arc<Scan>)>,
@@ -462,23 +462,40 @@ impl Ledger {
         let mut parts = Vec::new();
         let mut rest = Vec::new();
         let mut has_time = true;
+        // What was found in some shards comes together at once, which is faster than merging it.
+        let mut found: Option<Running> = None;
         for (shard, scan) in scans {
-            let mut running = Running::new(scan);
-            let scope = running.scan().scope();
-            let found = match scope {
-                Scope::Snapshot(_) | Scope::RowAt(..) if has_time => {
-                    let look = self.look_at(shard, &scope, |state, _| running.run(state, &pace));
-                    has_time = !matches!(look, Ok(None));
-                    look.ok().flatten()
+            let scope = scan.scope();
+            // Others couldn't pause.
+            if !has_time || !matches!(scope, Scope::Snapshot(_) | Scope::RowAt(..)) {
+                rest.push((shard, Running::new(scan)));
+                continue;
+            }
+            let look = self.look_at(shard, &scope, |state, _| {
+                let mut running = match found.take() {
+                    Some(mut running) => {
+                        running.go_to(scan.clone());
+                        running
+                    }
+                    None => Running::new(scan.clone()),
+                };
+                let end = running.look(state, &pace);
+                (running, end)
+            });
+            match look {
+                Ok((running, Some(Ok(())))) if running.is_by_shard() => {
+                    parts.extend(running.end().map(Ok));
                 }
-                // It couldn't pause.
-                _ => None,
-            };
-            match found {
-                Some(part) => parts.push(part),
-                None => rest.push((shard, running)),
+                Ok((running, Some(Ok(())))) => found = Some(running),
+                Ok((_, Some(Err(e)))) => parts.push(Err(e)),
+                Ok((running, None)) => {
+                    has_time = false;
+                    rest.push((shard, running));
+                }
+                Err(_) => rest.push((shard, Running::new(scan))),
             }
         }
+        parts.extend(found.and_then(Running::end).map(Ok));
         let was_quick = rest.is_empty();
         if !was_quick {
             // The other clients of this thread shouldn't have to wait too.

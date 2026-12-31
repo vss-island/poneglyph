@@ -29,7 +29,7 @@ use run::{Keep, Run, RunWriter};
 use scan::Origin;
 
 pub(crate) use manifest::Checkpoint;
-pub(crate) use near::Near;
+pub(crate) use near::{Near, NearRanges};
 pub(crate) use run::Filtered;
 pub(crate) use scan::{Direction, Keys, Scan};
 

@@ -669,10 +669,12 @@ fn serializable_transactions_are_like_one_after_the_other() {
 }
 
 /// Statements that read `t` in all kinds of ways. The result of each depends on row 2 and on whether there is a row 3.
-const WAYS_TO_READ: [&str; 26] = [
+const WAYS_TO_READ: [&str; 29] = [
     "SELECT * FROM t WHERE id IN (2, 3)",
     "SELECT * FROM t WHERE id > 1",
     "SELECT * FROM t WHERE g = 1",
+    "SELECT * FROM t WHERE g IN (3, 1, 2)",
+    "SELECT * FROM t WHERE g IN (-5, 1, 7)",
     "SELECT * FROM t WHERE n > 15",
     "SELECT * FROM t ORDER BY id DESC LIMIT 5",
     "SELECT * FROM t ORDER BY id OFFSET 1",
@@ -685,6 +687,7 @@ const WAYS_TO_READ: [&str; 26] = [
     "SELECT * FROM o LEFT JOIN t ON t.g = o.id",
     "SELECT * FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = o.id AND n > 15)",
     "SELECT * FROM o WHERE id IN (SELECT id FROM t)",
+    "SELECT id, (SELECT count(*) FROM t WHERE t.g = o.id) FROM o",
     "SELECT ARRAY(SELECT n FROM t)",
     "WITH x AS (SELECT * FROM t) SELECT count(*) FROM x",
     "SELECT id FROM o EXCEPT SELECT id FROM t",
@@ -740,6 +743,47 @@ fn every_way_to_read_is_checked_at_the_commit() {
                     None => Ok(()),
                 };
                 assert_eq!(code, expected, "{way}, then {change:?}");
+            }
+        }
+    }
+}
+
+/// Several places in an index are read in one go, and neighbours as one. The commit checks each of them, also those without
+/// a row, and nothing between them.
+#[test]
+fn places_without_rows_are_checked_at_the_commit() {
+    for shards in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::create(dir.path().join("db"), shards).unwrap();
+        let database = Arc::new(database);
+        let mut reader = database.connect().unwrap();
+        let mut writer = database.connect().unwrap();
+        writer
+            .run(
+                "CREATE TABLE t (id int PRIMARY KEY, g int); CREATE INDEX ON t (g); \
+                 CREATE TABLE o (id int PRIMARY KEY); CREATE TABLE log (n int); \
+                 INSERT INTO o VALUES (1), (5), (6), (9)",
+            )
+            .unwrap();
+        for way in [
+            "SELECT * FROM t WHERE g IN (9, 6, 1, 5, 6)",
+            "SELECT id, (SELECT count(*) FROM t WHERE t.g = o.id) FROM o",
+        ] {
+            for g in 0..=10 {
+                let sql = "DELETE FROM t; INSERT INTO t VALUES (1, 1), (2, 3)";
+                writer.run(sql).unwrap();
+                reader.run("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+                reader.run(way).unwrap();
+                let insert = format!("INSERT INTO t VALUES (3, {g})");
+                writer.run(&insert).unwrap();
+                reader.run("INSERT INTO log VALUES (0)").unwrap();
+                let result = reader.run("COMMIT").map(|_| ());
+                let code = result.map_err(|e| e.code.to_string());
+                let expected = match [1, 5, 6, 9].contains(&g) {
+                    true => Err(CONFLICT.to_string()),
+                    false => Ok(()),
+                };
+                assert_eq!(code, expected, "{way}, then {g}, {shards} shards");
             }
         }
     }

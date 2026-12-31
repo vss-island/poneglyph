@@ -139,6 +139,36 @@ fn check(store: &Store, model: &Model) {
             let found = near.look(&key, <[u8]>::to_vec).unwrap();
             assert_eq!(found.as_ref(), model.get(&key), "{n} {direction:?}");
         }
+
+        // The same with ranges. Some of them aren't read to their end.
+        let mut near = NearRanges::new(store, vec![u8::MAX], direction);
+        let ranges = pattern.clone().map(|n| (n, n + n % 4));
+        let ranges: Vec<_> = ranges.chain([(2_900, 2_990), (2_995, 9_000)]).collect();
+        for (i, (from, to)) in ranges.iter().enumerate() {
+            let keys = Keys {
+                start: key(*from),
+                end: key(*to),
+            };
+            if keys.start > keys.end {
+                continue;
+            }
+            let mut want: Vec<_> = model.range(keys.start.clone()..keys.end.clone()).collect();
+            if direction == Direction::Descending {
+                want.reverse();
+            }
+            want.truncate(if i % 7 == 3 { 1 } else { usize::MAX });
+            near.go_to(keys, i + 1 == ranges.len()).unwrap();
+            let mut found = Vec::new();
+            while found.len() < want.len() || i % 7 != 3 {
+                if !near.next().unwrap() {
+                    break;
+                }
+                let value = near.value().map(<[u8]>::to_vec);
+                found.extend(value.map(|value| (near.key().to_vec(), value)));
+            }
+            let want = want.into_iter().map(|(k, v)| (k.clone(), v.clone()));
+            assert!(found.into_iter().eq(want), "{from} to {to} {direction:?}");
+        }
     }
 }
 
