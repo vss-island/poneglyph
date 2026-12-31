@@ -376,6 +376,8 @@ struct Cluster {
     steps: usize,
     /// Batches of [`Shard::take_in_reads`].
     quick_batches: usize,
+    /// How much shards have said before their batch was written.
+    early: usize,
     /// Calls of [`Self::commit_together`].
     together: usize,
     /// How many of these didn't need another batch.
@@ -444,6 +446,7 @@ impl Cluster {
             has_jobs: false,
             steps: 0,
             quick_batches: 0,
+            early: 0,
             together: 0,
             answered_together: 0,
             generated: 0,
@@ -1060,6 +1063,7 @@ impl Cluster {
         shard: usize,
         work: impl FnOnce(&mut Shard<MemDisk, Token>) -> Result<Unwritten<MemDisk>, StorageError>,
     ) -> Result<(), StorageError> {
+        let from = shard;
         let shard = &mut self.shards[shard];
         let before = self.is_looking.then(|| Look::at(shard, None)).transpose()?;
         let mut unwritten = work(shard)?;
@@ -1069,8 +1073,11 @@ impl Cluster {
                 self.looks.add(found);
             }
         }
+        let early = shard.take_early();
+        self.early += early.len();
+        self.deliver(from, early);
         unwritten.write()?;
-        shard.written(unwritten);
+        self.shards[from].written(unwritten);
         Ok(())
     }
 
@@ -1204,7 +1211,9 @@ impl Cluster {
                 &self.identity(i),
                 None,
                 &mut |_, e: &Entry| match e.record {
-                    Record::Held { attempt, .. } => note_hold(attempt, e.at),
+                    Record::Held { attempt, .. } | Record::Staged { attempt, .. } => {
+                        note_hold(attempt, e.at);
+                    }
                     Record::Decided { attempt, .. } => posted.push((own(attempt), e.at)),
                     Record::Posted { attempt, posted_at } => {
                         assert!(e.at > posted_at);
@@ -1607,9 +1616,8 @@ fn place(write: &Write) -> ShardId {
 #[test]
 fn a_transaction_is_whole_after_a_crash_at_any_point() {
     let transaction = |local| all_of([insert(0, local, 10), insert(1, local, 10)]);
-    // Three records are written, each with a write and a sync. The first attempt after a restart also
-    // needs a record for its number.
-    let operations = [(true, 8), (false, 6)];
+    // Four batches are written, each with a write and a sync: a hold on each shard, and then that they are made.
+    let operations = [(true, 8), (false, 8)];
     let cases = operations.map(|(is_first, last)| (1..=last + 1).map(move |o| (is_first, last, o)));
     let (mut posted, mut dropped) = (0, 0);
     for (is_first, last, operation) in cases.into_iter().flatten() {

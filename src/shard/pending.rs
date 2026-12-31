@@ -24,15 +24,26 @@ pub(crate) struct Pending<T> {
     pub(super) sent_back: u32,
 }
 
-#[derive(Default)]
 pub(super) struct Votes {
     pub(super) missing: BTreeSet<ShardId>,
+    /// The latest time since when one of the shards has held its part.
+    pub(super) held_at: Time,
     pub(super) duplicates: Vec<Duplicate>,
     pub(super) refused: Option<(usize, Reject)>,
     pub(super) start_again: bool,
 }
 
 impl Votes {
+    pub(super) fn new(missing: impl IntoIterator<Item = ShardId>, held_at: Time) -> Self {
+        Self {
+            missing: missing.into_iter().collect(),
+            held_at,
+            duplicates: Vec::new(),
+            refused: None,
+            start_again: false,
+        }
+    }
+
     /// Whether nobody has voted against it until now.
     pub(super) fn are_good(&self) -> bool {
         self.duplicates.is_empty() && self.refused.is_none() && !self.start_again
@@ -40,9 +51,8 @@ impl Votes {
 
     pub(super) fn add(&mut self, vote: Vote) {
         match vote {
-            Ok(checked) => {
-                self.duplicates.extend(checked.duplicates);
-            }
+            Ok(held_at) => self.held_at = self.held_at.max(held_at),
+            Err(No::Duplicates(duplicates)) => self.duplicates.extend(duplicates),
             Err(No::Rejected(index, reject)) => self.refuse(index, reject),
             Err(No::StartAgain) => self.start_again = true,
         }
@@ -147,7 +157,7 @@ impl<T> Pending<T> {
             unreferenced: transaction.unreferenced,
             versions: transaction.versions,
             after: transaction.after,
-            votes: Votes::default(),
+            votes: Votes::new([], Time::ZERO),
             sent_back: 0,
         })
     }

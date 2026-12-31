@@ -38,6 +38,10 @@ itself, if there is one (`Places::coordinator` in `src/actor.rs`). It saves a wa
 If somebody else is changing one of its rows at that moment, it hands the transaction over to the shard of the first row, which then coordinates
 all transactions for the next five seconds. So clients of several nodes that change the same rows in the same order take turns.
 
+All of these shards log what they are about to change at the same time. Once all have, the transaction is final and the client gets its answer.
+So with copies, a `COMMIT` waits only once until other nodes have the data, or a bit more than that if a shard is led by another node. If
+the coordinating shard fails before it has noted the outcome, it asks the others what they have. See `src/shard.rs`.
+
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
 don't have to agree for that, and `src/shard.rs` describes how it works.

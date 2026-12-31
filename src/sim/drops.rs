@@ -379,7 +379,7 @@ impl Clients {
         let Some(table) = self.some_table(c) else {
             return;
         };
-        let clocks = c.shards.iter().map(|s| s.position().last_at);
+        let clocks = c.shards.iter().map(|s| s.clock());
         let at = clocks.max().unwrap().max(c.now);
         let version = self.version(table);
         let is_known = self.dropped.contains(&table) || self.altered.get(&table) > Some(&version);

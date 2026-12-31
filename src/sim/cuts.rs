@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::log::LogPosition;
+use crate::record::Cut;
 use crate::shard::recover_all;
 
 fn is_balance(write: &LoggedWrite) -> bool {
@@ -27,7 +28,8 @@ impl Cluster {
                 ..self.identity(i)
             };
             let mut entries = self.records(i);
-            entries.retain(|e| e.at <= until);
+            let mut cut = Cut::new(until);
+            entries.retain(|e| cut.keeps(e));
             let mut disk = MemDisk::default();
             Log::create(&mut disk, &identity).unwrap();
             let mut log = Log::open(disk.clone(), &identity, None, &mut |_, _: &Entry| ()).unwrap();

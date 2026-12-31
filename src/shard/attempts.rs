@@ -45,7 +45,7 @@ impl<S: Storage, T> Shard<S, T> {
     ) -> Result<(), StorageError> {
         let wait_for = match result {
             Ok((checked, writes)) if checked.duplicates.is_empty() => {
-                return self.start_checked(pending, others, checked, writes);
+                return self.start_checked(pending, others, writes);
             }
             Ok((checked, _)) => {
                 return match pending.leave_out(checked.duplicates) {
@@ -66,10 +66,8 @@ impl<S: Storage, T> Shard<S, T> {
         let Some(pending) = self.hand_over(pending) else {
             return Ok(());
         };
-        let coordinator = wait_for.coordinator;
-        if self.stopped_peers.contains(&coordinator) {
-            let reject = Reject::ShardUnavailable(coordinator);
-            self.finish(pending, Err(reject));
+        if let Some(stopped) = self.stopped_for(wait_for) {
+            self.finish(pending, Err(Reject::ShardUnavailable(stopped)));
             return Ok(());
         }
         let waiters = self.waiting.entry(wait_for).or_default();
@@ -82,7 +80,6 @@ impl<S: Storage, T> Shard<S, T> {
         &mut self,
         pending: Pending<T>,
         others: BTreeMap<ShardId, Part>,
-        checked: Checked,
         writes: Vec<LoggedWrite>,
     ) -> Result<(), StorageError> {
         if pending.writes.is_empty() {
@@ -100,7 +97,7 @@ impl<S: Storage, T> Shard<S, T> {
             return Ok(());
         }
         let hold = self.next_attempt()?;
-        self.hold_and_ask(pending, others, checked, writes, hold)
+        self.hold_and_ask(pending, others, writes, hold)
     }
 
     /// Holds this shard's part of a new attempt, and asks the others for theirs.
@@ -108,24 +105,16 @@ impl<S: Storage, T> Shard<S, T> {
         &mut self,
         mut pending: Pending<T>,
         others: BTreeMap<ShardId, Part>,
-        checked: Checked,
         writes: Vec<LoggedWrite>,
         (hold, prepared_at): (AttemptNumber, Time),
     ) -> Result<(), StorageError> {
-        pending.votes = Votes {
-            missing: others.keys().copied().collect(),
-            ..Votes::default()
-        };
-        pending.votes.add(Ok(checked));
-        let own = Hold {
-            participants: others.keys().copied().collect(),
+        let (_, held_at) = self.write(Record::Staged {
+            attempt: self.own(hold),
             prepared_at,
-            held_at: prepared_at,
+            participants: others.keys().copied().collect(),
             writes,
-            is_logged: false,
-            posting: None,
-        };
-        self.state.hold_own(hold, own)?;
+        })?;
+        pending.votes = Votes::new(others.keys().copied(), held_at);
         for (shard, part) in others {
             let prepared = Prepared::new(
                 prepared_at,
@@ -200,10 +189,54 @@ impl<S: Storage, T> Shard<S, T> {
             }
             PeerMessage::Query { hold } => {
                 if self.state.hold(self.own(hold)).is_some() {
-                    return Ok(()); // Not decided yet. `decide` sends the outcome when it is known.
+                    // Not decided yet. The outcome is sent when it is known.
+                    if let Some(by) = self.stopped_for(self.own(hold)) {
+                        self.send(from, PeerMessage::Blocked { hold, by });
+                    }
+                    return Ok(());
                 }
                 let posted_at = self.state.committed(hold)?;
                 self.send(from, PeerMessage::Resolve { hold, posted_at });
+            }
+            PeerMessage::Blocked { hold, by } => {
+                let attempt = Attempt {
+                    coordinator: from,
+                    number: hold,
+                };
+                self.fail_waiters(&[attempt], by);
+            }
+            PeerMessage::Ask { hold, prepared_at } => {
+                let attempt = Attempt {
+                    coordinator: from,
+                    number: hold,
+                };
+                self.waiting_parts.remove(&attempt);
+                let held_at = self.state.hold(attempt).map(|hold| hold.held_at);
+                // A `Prepare` can still be on its way, and a coordinator that doesn't know that another copy leads now would
+                // take the vote for the last one. So this must be on disk before the answer. That also goes for an attempt
+                // from too long ago, because after a crash the shard can remember more than now.
+                if held_at.is_none()
+                    && self.state.has_posted(attempt, prepared_at) != HasPosted::Yes
+                {
+                    self.write(Record::Refused { attempt })?;
+                }
+                self.send(from, PeerMessage::Answer { hold, held_at });
+            }
+            PeerMessage::Answer { hold, held_at } => {
+                let Some(votes) = self.recovering.get_mut(&hold) else {
+                    return Ok(()); // This is a repeat.
+                };
+                match held_at {
+                    Some(held_at) if votes.missing.remove(&from) => {
+                        votes.add(Ok(held_at));
+                        self.end_recovery(hold)?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.recovering.remove(&hold);
+                        self.abort(hold)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -214,13 +247,13 @@ impl<S: Storage, T> Shard<S, T> {
         if self.waiting_parts.contains_key(&attempt) {
             return Ok(()); // This is a repeat.
         }
-        if self.state.hold(attempt).is_some() {
-            let (hold, vote) = (attempt.number, Ok(Checked::default()));
+        if let Some(held) = self.state.hold(attempt) {
+            let (hold, vote) = (attempt.number, Ok(held.held_at));
             self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
             return Ok(());
         }
         match self.state.has_posted(attempt, prepared.prepared_at) {
-            HasPosted::Yes => return Ok(()), // Its coordinator has decided long ago.
+            HasPosted::Yes => return Ok(()), // Its coordinator has decided long ago, or is about to call it off.
             HasPosted::No => {}
             // The next attempt will be later than what this shard remembers.
             HasPosted::Unknown => {
@@ -248,16 +281,15 @@ impl<S: Storage, T> Shard<S, T> {
         result: Result<(Checked, Vec<LoggedWrite>), Problem>,
     ) -> Result<(), StorageError> {
         let vote = match result {
-            Ok((checked, writes)) => {
-                if checked.duplicates.is_empty() {
-                    self.write(Record::Held {
-                        attempt,
-                        prepared_at: prepared.prepared_at,
-                        writes,
-                    })?;
-                }
-                Ok(checked)
+            Ok((checked, writes)) if checked.duplicates.is_empty() => {
+                let (_, held_at) = self.write(Record::Held {
+                    attempt,
+                    prepared_at: prepared.prepared_at,
+                    writes,
+                })?;
+                Ok(held_at)
             }
+            Ok((checked, _)) => Err(No::Duplicates(checked.duplicates)),
             Err(problem) => match self.wait_or_refuse(attempt, &prepared, problem) {
                 Ok(other) => {
                     let waiters = self.waiting.entry(other).or_default();
@@ -284,8 +316,8 @@ impl<S: Storage, T> Shard<S, T> {
             Problem::HeldBy(other) => other,
             Problem::Rejected(index, reject) => return Err(No::Rejected(index, reject)),
         };
-        if self.stopped_peers.contains(&other.coordinator) {
-            return Err(No::Rejected(0, Reject::ShardUnavailable(other.coordinator)));
+        if let Some(stopped) = self.stopped_for(other) {
+            return Err(No::Rejected(0, Reject::ShardUnavailable(stopped)));
         }
         // If it is later, this shard's clock is past it, so the next attempt will be too.
         let held = self.state.hold(other).expect("it is open");
@@ -301,12 +333,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
     fn decide(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
         let mut pending = self.pending.remove(&hold).expect("it was not decided yet");
-        let mut votes = std::mem::take(&mut pending.votes);
-        if votes.are_good()
-            && let Some(index) = self.outdated(&pending)
-        {
-            votes.refuse(index, Reject::Outdated(index));
-        }
+        let votes = std::mem::replace(&mut pending.votes, Votes::new([], Time::ZERO));
         if votes.start_again || !votes.duplicates.is_empty() {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold)?;
@@ -329,40 +356,74 @@ impl<S: Storage, T> Shard<S, T> {
             self.abort(hold)?;
             self.finish(pending, Err(reject));
         } else {
-            let own = self.own_hold(hold);
-            let (participants, writes) = (own.participants.clone(), own.writes.clone());
-            let (_, at) = self.write(Record::Decided {
-                attempt: hold,
-                writes,
-            })?;
-            self.resolve(hold, participants, Some(at));
-            self.wake(self.own(hold), Some(at))?;
-            self.finish(pending, Ok(Some(at)));
+            let posted_at = self.post(hold, votes.held_at)?;
+            // Everybody has logged a hold, so this stays true even if the batch is lost.
+            let result = Ok(pending.receipt(Some(posted_at)));
+            let to = pending.reply_to;
+            self.certain.push(Output::Reply { to, result });
         }
         Ok(())
     }
 
-    /// The first write to a table that was redefined since this shard has checked its own part.
-    ///
-    /// Whoever adds a constraint waits for what the shards hold for each other, see [`HoldsHaveEnded`]. The others may
-    /// have had nothing of this transaction then. When they get their parts, they only look at the tables of those.
-    ///
-    /// [`HoldsHaveEnded`]: crate::question::HoldsHaveEnded
-    pub(super) fn outdated(&self, pending: &Pending<T>) -> Option<usize> {
-        let mut last = None;
-        let write = pending.writes.iter().find(|(_, write)| {
-            let table = match write {
-                // The primary key always stays the same.
-                Write::Exists { .. } => None,
-                write => write.row_key().map(|key| key.table),
-            };
-            // Most rows are of the same table as the one before.
-            table.is_some_and(|table| {
-                let known = || pending.versions.get(&table).copied().unwrap_or(0);
-                last.replace(table) != Some(table) && self.state.version(table) > known()
-            })
-        });
-        write.map(|(index, _)| *index)
+    /// Makes this shard's part of an attempt that all shards hold, the last of them since `held_at`, and tells the others.
+    fn post(&mut self, hold: AttemptNumber, held_at: Time) -> Result<Time, StorageError> {
+        let posted_at = held_at.next();
+        self.clock.raise(posted_at);
+        let (attempt, participants) = (self.own(hold), self.participants(hold));
+        self.write(Record::Posted { attempt, posted_at })?;
+        // The others may forget the attempt once they hear of this, so it has to wait for the record.
+        self.resolve(hold, participants, Some(posted_at));
+        self.wake(attempt, Some(posted_at))?;
+        Ok(posted_at)
+    }
+
+    /// Finds out what became of an own attempt that was undecided at a crash. The client may have an answer already.
+    pub(super) fn recover_own(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
+        let own = self.own_hold(hold);
+        // This is a `Record::Prepared` of an older version, because an attempt starts before its `Record::Staged`. That version
+        // had to log a decision before anybody could hear of it. And in a backup, a decision can be missing because it was later.
+        if own.held_at == own.prepared_at {
+            let participants = own.participants.clone();
+            self.write(Record::Aborted { hold })?;
+            self.resolve(hold, participants, None);
+            return Ok(());
+        }
+        let votes = Votes::new(own.participants.iter().copied(), own.held_at);
+        self.recovering.insert(hold, votes);
+        self.ask_again(hold, None);
+        self.end_recovery(hold)
+    }
+
+    /// Asks the shards that have not answered about such an attempt, or one of them.
+    pub(super) fn ask_again(&mut self, hold: AttemptNumber, only: Option<ShardId>) {
+        let prepared_at = self.own_hold(hold).prepared_at;
+        let missing = self.recovering[&hold].missing.iter().copied();
+        let asked: Vec<_> = missing.filter(|s| only.is_none_or(|o| o == *s)).collect();
+        for shard in asked {
+            self.send(shard, PeerMessage::Ask { hold, prepared_at });
+        }
+    }
+
+    fn end_recovery(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
+        if self.recovering[&hold].missing.is_empty()
+            && let Some(votes) = self.recovering.remove(&hold)
+        {
+            self.post(hold, votes.held_at)?;
+        }
+        Ok(())
+    }
+
+    /// The shard that has stopped and is needed to end an attempt, if there is one.
+    pub(super) fn stopped_for(&self, attempt: Attempt) -> Option<ShardId> {
+        let votes = match attempt.coordinator == self.id {
+            true => self.recovering.get(&attempt.number),
+            false => None,
+        };
+        let mut needed = votes
+            .into_iter()
+            .flat_map(|votes| &votes.missing)
+            .chain([&attempt.coordinator]);
+        needed.find(|s| self.stopped_peers.contains(*s)).copied()
     }
 
     /// How many calls of [`Self::remind`] a transaction waits for after its last attempt. The number
@@ -373,12 +434,14 @@ impl<S: Storage, T> Shard<S, T> {
         1 + hasher.finish() % (1 << rests.min(5))
     }
 
-    /// Calls off an attempt. That needs no record, because after a restart it is called off anyway.
+    /// Calls off an attempt. Its client may only hear of that once it is logged, because the others could all hold their parts,
+    /// and after a restart that would count.
     fn abort(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
         let participants = self.participants(hold);
-        self.state.release_own(hold)?;
+        let attempt = self.own(hold);
+        self.write(Record::Released { attempt })?;
         self.resolve(hold, participants, None);
-        self.wake(self.own(hold), None)
+        self.wake(attempt, None)
     }
 
     pub(super) fn own_hold(&self, number: AttemptNumber) -> &Hold {
@@ -415,7 +478,7 @@ impl<S: Storage, T> Shard<S, T> {
         undecided.sort();
         for hold in undecided {
             if let Some(pending) = self.pending.get_mut(&hold) {
-                pending.votes = Votes::default();
+                pending.votes = Votes::new([], Time::ZERO);
                 pending.votes.refuse(0, Reject::ShardUnavailable(peer));
                 self.decide(hold)?;
             }
@@ -423,9 +486,15 @@ impl<S: Storage, T> Shard<S, T> {
         let blocked: Vec<Attempt> = self
             .waiting
             .keys()
-            .filter(|a| a.coordinator == peer)
             .copied()
+            .filter(|attempt| self.stopped_for(*attempt) == Some(peer))
             .collect();
+        self.fail_waiters(&blocked, peer);
+        Ok(())
+    }
+
+    /// Refuses whatever waits for these attempts, because their outcome can't be known without a shard that has stopped.
+    fn fail_waiters(&mut self, blocked: &[Attempt], peer: ShardId) {
         let unavailable = Reject::ShardUnavailable(peer);
         let waiters: Vec<_> = blocked
             .iter()
@@ -449,7 +518,6 @@ impl<S: Storage, T> Shard<S, T> {
                 Waiter::Commit(pending) => self.finish(*pending, Err(unavailable)),
             }
         }
-        Ok(())
     }
 
     /// Carries on with whatever waited for a hold that has just ended. `posted_at` is `None` if it was
