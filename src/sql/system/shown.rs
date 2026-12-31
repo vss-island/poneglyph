@@ -115,7 +115,7 @@ impl<'a> Shown<'a> {
                     name, alias, args, ..
                 } => {
                     let (schema, own) = split_name(name).ok()?;
-                    let is_table = schema.is_some() || (args.is_none() && !self.is_hidden(&own));
+                    let is_table = args.is_none() && (schema.is_some() || !self.is_hidden(&own));
                     let schema = schema.unwrap_or_else(|| PUBLIC.into());
                     (alias, Some((own, is_table.then_some(schema))))
                 }

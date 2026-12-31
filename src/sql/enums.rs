@@ -478,6 +478,19 @@ impl Types {
         }
     }
 
+    /// The same for a name in `pg_type`, where the array of `e` is called `_e`. Returns whether it is that array.
+    pub fn find_listed(&self, schema: Option<&str>, name: &str) -> Option<(&Made, bool)> {
+        let find = |schema: Option<&str>| {
+            let own = self.find(schema, name).map(|made| (made, false));
+            own.or_else(|| Some((self.find(schema, name.strip_prefix('_')?)?, true)))
+        };
+        match (schema, &self.path) {
+            // An array in one schema comes before what has its own name in a later one.
+            (None, Some(path)) => path.iter().find_map(|schema| find(Some(schema))),
+            _ => find(schema),
+        }
+    }
+
     /// The name of the type that a statement calls this. If there is none, there won't be one with the result either.
     pub fn resolve(&self, schema: Option<&str>, name: &str) -> Name {
         match (self.find(schema, name), schema) {

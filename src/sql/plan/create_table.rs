@@ -714,8 +714,10 @@ fn default_of(
                 value => Default::Constant(value),
             },
             None => {
-                use CatalogFunction::{CurrentUser, SessionUser, SetSetting, Setting};
-                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentUser | SessionUser | Setting | SetSetting));
+                use CatalogFunction::{
+                    CurrentSchema, CurrentUser, SessionUser, SetSetting, Setting,
+                };
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentSchema | CurrentUser | SessionUser | Setting | SetSetting));
                 if expr.has(looks_up)
                     || !around.is_empty()
                     || expr.has(|e| matches!(e, Expr::Param(_)))

@@ -9,7 +9,7 @@ use sqlparser::ast::{
 
 use super::create_table::check_name;
 use super::user::RoleName;
-use super::{Plan, unsupported_clause};
+use super::{Plan, parse, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Types;
@@ -215,8 +215,12 @@ impl Quoted {
             DataType::Regclass => Some(Self::Relation),
             DataType::Custom(name, _) => {
                 let (schema, name) = split_name(name).ok()?;
-                let is_type = schema.is_none_or(|s| s == SYSTEM) && name == "regtype";
-                is_type.then_some(Self::Type)
+                match &*name {
+                    _ if schema.is_some_and(|s| s != SYSTEM) => None,
+                    "regclass" => Some(Self::Relation),
+                    "regtype" => Some(Self::Type),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -228,17 +232,23 @@ struct QuotedNames<F>(F);
 
 impl<F: FnMut(Quoted, Option<&str>, &str) -> Option<Name>> QuotedNames<F> {
     fn change(&mut self, what: Quoted, value: &mut Value) {
-        let Value::SingleQuotedString(text) = value else {
-            return;
+        let text = match value {
+            Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => &*text,
+            Value::DollarQuotedString(text) => &text.value,
+            _ => return,
         };
-        let parts = split_names(text).unwrap_or_default();
+        let (own, array) = match text.trim().strip_suffix("[]") {
+            Some(own) if what == Quoted::Type => (own, "[]"),
+            _ => (&**text, ""),
+        };
+        let parts = split_names(own).unwrap_or_default();
         let new = match &parts[..] {
             [name] => (self.0)(what, None, name),
             [schema, name] => (self.0)(what, Some(schema), name),
             _ => None,
         };
         if let Some(new) = new {
-            *text = with_schema(&new);
+            *value = Value::SingleQuotedString(with_schema(&new) + array);
         }
     }
 }
@@ -286,6 +296,16 @@ pub(in crate::sql) fn rename_quoted(
     let _ = sql.visit(&mut QuotedNames(new));
 }
 
+/// Everything that a stored query has in quotes. There, all of it has a schema.
+pub(in crate::sql) fn names_in_quotes(sql: &str) -> Result<Vec<Name>, SqlError> {
+    let mut names = Vec::new();
+    rename_quoted(&mut parse(sql)?, |_, schema, name| {
+        names.push(Name::new(schema.unwrap_or(PUBLIC), name));
+        None
+    });
+    Ok(names)
+}
+
 /// The same as [`with_schemas_of_types`] for the names in quotes. They get their schema even if it is `public`, because they are
 /// looked up on the search path of whoever reads the view.
 pub(super) fn with_schemas_in_quotes<T: VisitMut>(mut sql: T, catalog: &Catalog) -> T {
@@ -294,16 +314,18 @@ pub(super) fn with_schemas_in_quotes<T: VisitMut>(mut sql: T, catalog: &Catalog)
             return None;
         }
         match what {
-            Quoted::Relation if catalog.system_table(None, name).is_some() => None,
             Quoted::Relation => {
+                if let Some(table) = catalog.system_table(None, name) {
+                    return Some(Name::new(table.schema, name));
+                }
                 let found = catalog.path.iter().map(|schema| Name::new(schema, name));
                 let mut found = found.filter(|name| catalog.has(name) || catalog.is_key(name));
                 found.next()
             }
             Quoted::Type if type_named(name).is_some() => None,
             Quoted::Type => {
-                let found = catalog.types.find(None, name)?;
-                Some(found.ty.definition().name.clone())
+                let (found, _) = catalog.types.find_listed(None, name)?;
+                Some(found.ty.definition().name.beside(name))
             }
         }
     });

@@ -71,18 +71,26 @@ impl Moves {
     }
 
     /// The same for the query of a view.
-    fn query(&self, sql: &str) -> Result<Option<String>, SqlError> {
+    fn query(&self, sql: &str, keys: &HashMap<Name, Name>) -> Result<Option<String>, SqlError> {
         let old = parse(sql)?;
         let mut new = old.clone();
         rename_types(&mut new, |schema, name| self.type_in_sql(schema, name));
         rename_quoted(&mut new, |what, schema, name| {
             // Those without a schema are from before there were others, or are not there.
             let name = Name::new(schema.unwrap_or(PUBLIC), name);
-            let names = match what {
-                Quoted::Relation => &self.relations,
-                Quoted::Type => &self.types,
+            let array = || {
+                let element = name.beside(name.plain().strip_prefix('_')?);
+                let new = self.types.get(&element)?;
+                Some(new.beside(&format!("_{}", new.plain())))
             };
-            names.get(&name).cloned()
+            match what {
+                Quoted::Relation => self
+                    .relations
+                    .get(&name)
+                    .or_else(|| keys.get(&name))
+                    .cloned(),
+                Quoted::Type => self.types.get(&name).cloned().or_else(array),
+            }
         });
         let is_same = new == old;
         Ok(match (is_same, &new[..]) {
@@ -140,11 +148,16 @@ impl Moves {
         let renew = |columns: &mut Vec<Column>| {
             enums.iter().for_each(|new| new.renew(columns));
         };
+        // The indexes of primary keys are only known by their tables.
+        let mut keys = HashMap::new();
         let new_name = |old: &Name| self.relations.get(old).unwrap_or(old).clone();
         for old in catalog.all_tables() {
             let mut table = self.table(old)?;
             renew(&mut table.columns);
             let is_renamed = table.name != old.name;
+            if let (true, Some(old), Some(new)) = (is_renamed, old.key_name(), table.key_name()) {
+                keys.insert(old, new);
+            }
             for (name, index) in catalog.indexes_of(old) {
                 let new = new_name(&name);
                 if is_renamed || new != name {
@@ -187,7 +200,7 @@ impl Moves {
                 self.relation(&mut read.table);
             }
             renew(&mut new.columns);
-            if let Some(sql) = self.query(&new.sql)? {
+            if let Some(sql) = self.query(&new.sql, &keys)? {
                 new.sql = sql;
             }
             let name = new_name(&view.name);

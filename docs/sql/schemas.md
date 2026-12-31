@@ -90,4 +90,6 @@ Whoever has no `USAGE` on a schema doesn't find its tables without the schema's 
 - If somebody drops or renames `public` while a transaction of somebody else makes a table in it, both can work. The table is then in no schema
   until there is a `public` again: `CREATE SCHEMA public`.
 - `USAGE` isn't checked for types that a cast or a column names, or for `nextval` of a sequence by its name.
+- `SET CONSTRAINTS` goes by names. If `SET SCHEMA` brings a table beside another one with a foreign key of the same name, in the same transaction,
+  both wait or don't wait as was said for the table that has moved. The commit checks both in any case.
 - Nothing can go into the system schemas, such as `pg_catalog`, and they can't be changed.

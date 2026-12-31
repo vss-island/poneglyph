@@ -2451,7 +2451,7 @@ impl Session {
             sources,
             expects_free,
             used_sequences,
-            own,
+            mut own,
             ..
         } = open;
         let writes = writes.into_transaction();
@@ -2567,6 +2567,8 @@ impl Session {
         }
         if result.is_ok() && sources.len() >= MIN_LEFT && !sources.iter().any(is_change) {
             // The client needn't wait until all of them are freed. If there is no thread for that, it happens here.
+            // These keep the database open, so whoever closes it must not have to wait for that thread.
+            drop((own.numbers.take(), own.as_of.take()));
             let _ = std::thread::Builder::new().spawn(move || drop((sources, own)));
         } else if result.is_ok() && sources.iter().any(is_change) {
             // If this fails, the shard has stopped. The commit still counts, and the next

@@ -10,10 +10,11 @@ use crate::sql::enums::no_type;
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
 use crate::sql::name::{Name, PUBLIC};
-use crate::sql::plan::{DropKind, DropPlan, Only, SchemaPlan, check_new_schema};
+use crate::sql::plan::{DropKind, DropPlan, Only, SchemaPlan, check_new_schema, names_in_quotes};
 use crate::sql::rights::{Access, Common, Kind, Rights};
 use crate::sql::schema::{Schema, no_schema};
 use crate::sql::system::SchemaTable;
+use crate::sql::view::View;
 
 impl Session {
     pub(super) async fn change_schemas(&mut self, plan: &SchemaPlan) -> Result<(), SqlError> {
@@ -229,11 +230,20 @@ impl Open {
         for kind in [DropKind::View, DropKind::Table, DropKind::Sequence] {
             let catalog = self.own.catalog(db);
             let names: Vec<Name> = match kind {
-                DropKind::View => catalog.all_views().map(|view| view.name.clone()).collect(),
+                DropKind::View => {
+                    // Also those elsewhere that name something of the schemas only in quotes.
+                    let quotes = |view: &View| {
+                        names_in_quotes(&view.new.sql).is_ok_and(|n| n.iter().any(is_there))
+                    };
+                    let views = catalog.all_views();
+                    let views = views.filter(|view| is_there(&view.name) || quotes(view));
+                    views.map(|view| view.name.clone()).collect()
+                }
                 DropKind::Table => catalog.all_tables().map(|t| t.name.clone()).collect(),
                 _ => catalog.all_sequences().map(|s| s.name.clone()).collect(),
             };
-            let names: Vec<_> = names.into_iter().filter(is_there).collect();
+            let is_dropped = |name: &Name| kind == DropKind::View || is_there(name);
+            let names: Vec<_> = names.into_iter().filter(is_dropped).collect();
             if !names.is_empty() {
                 let drop = DropPlan {
                     kind,
@@ -318,10 +328,10 @@ impl Open {
             return Ok(false);
         }
         if let Some(table) = catalog.table(name) {
-            let mut references = table.references.iter();
+            let references = &table.references;
             self.deferred
                 .move_named(name.schema(), schema, |constraint| {
-                    references.any(|reference| reference.name == constraint)
+                    references.iter().any(|r| r.name == constraint)
                 });
         }
         self.change_tables(db, &catalog, moves.apply(&catalog)?)

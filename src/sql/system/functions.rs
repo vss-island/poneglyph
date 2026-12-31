@@ -511,12 +511,11 @@ impl System {
                 [schema] => Some(schema.as_str()),
                 _ => return None,
             };
-            let array = || self.types.find(schema, own.strip_prefix('_')?);
-            let (made, is_array) = match self.types.find(schema, own) {
-                Some(made) => (made, is_array),
-                None => (array().filter(|_| !is_array)?, true),
-            };
-            Some(i64::from(made.ty.id().oid()) + i64::from(is_array))
+            let (made, is_listed_array) = self.types.find_listed(schema, own)?;
+            if is_array && is_listed_array {
+                return None;
+            }
+            Some(i64::from(made.ty.id().oid()) + i64::from(is_array || is_listed_array))
         };
         type_oid(name).or_else(made)
     }
