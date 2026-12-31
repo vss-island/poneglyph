@@ -400,11 +400,24 @@ async fn open_transactions_follow_the_newest_rights() {
     let who = maker.query_one("SELECT current_user::text", &[]).await;
     assert_eq!(who.unwrap().get::<_, String>(0), "own_role");
     run(&maker, "RESET ROLE").await;
+    let sql = "CREATE USER member CREATEROLE; REVOKE CREATE ON SCHEMA public FROM PUBLIC";
+    run(&first, sql).await;
+    let member = connect(&server, "member").await;
+    let sql = "BEGIN; CREATE ROLE gone; GRANT gone TO member WITH SET TRUE; SET ROLE gone;
+               SET LOCAL ROLE NONE; DROP ROLE gone; COMMIT";
+    run(&member, sql).await;
+    run(&first, "CREATE ROLE replacement SUPERUSER").await;
+    let error = simple(&member, "SELECT * FROM secret").await;
+    assert_eq!(state(&error.expect_err("SELECT")), "42501");
 
     // Two owners that the transaction can't know are not the same one.
     let sql = "CREATE VIEW shown AS SELECT * FROM secret; GRANT SELECT ON shown TO ann";
     run(&first, sql).await;
     run(&ann, begin.replace("own", "scratch").as_str()).await;
+    run(&ann, "SELECT * FROM shown").await;
+    let sql = "CREATE ROLE both; GRANT CREATE ON SCHEMA public TO both;
+               ALTER TABLE secret OWNER TO both; ALTER VIEW shown OWNER TO both";
+    run(&first, sql).await;
     run(&ann, "SELECT * FROM shown").await;
     let sql = "CREATE ROLE one; CREATE ROLE two; GRANT CREATE ON SCHEMA public TO one, two;
                ALTER TABLE secret OWNER TO one; ALTER VIEW shown OWNER TO two";

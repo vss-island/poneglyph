@@ -39,6 +39,11 @@ impl Role {
         Self(oid)
     }
 
+    /// Stands for this one where its number means something else. It is only the same as itself.
+    fn hidden(self) -> Self {
+        Self(Self::NOBODY.0 - self.0)
+    }
+
     pub fn oid(self) -> i64 {
         self.0
     }
@@ -431,16 +436,14 @@ impl Access {
         self.owner = owner;
     }
 
-    /// Leaves out what is about some roles.
+    /// Leaves out what is about some roles. An owner among them gets a number that no role has.
     pub fn forget(&mut self, roles: &BTreeSet<Role>) {
-        let columns = self.columns.values_mut();
-        self.acl
-            .iter_mut()
-            .chain(columns)
-            .for_each(|acl| acl.forget(roles));
         if roles.contains(&self.owner) {
-            self.owner = Role::NOBODY;
+            self.set_owner(self.owner.hidden());
         }
+        let columns = self.columns.values_mut();
+        let all = self.acl.iter_mut().chain(columns);
+        all.for_each(|acl| acl.forget(roles));
     }
 
     /// All roles that it is about.

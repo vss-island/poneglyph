@@ -245,8 +245,10 @@ impl Open {
             let number = number_of(role.oid());
             number.is_some_and(|number| catalog.place_among_new(number).is_some())
         });
-        let has_role = (self.writes.len() > 1 || is_chosen)
-            && (self.sources.iter()).any(|source| matches!(source, Source::User(_)));
+        // It can even have been dropped again, and then nobody else may get the number.
+        let has_role = is_chosen
+            || self.writes.len() > 1
+                && (self.sources.iter()).any(|source| matches!(source, Source::User(_)));
         if !has_role && !self.writes.writes.iter().any(is_new) {
             // A table that was dropped again has only kept a number for the later ones.
             self.retain_writes(|_, write| {
