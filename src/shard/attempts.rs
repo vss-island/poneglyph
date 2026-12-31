@@ -380,6 +380,14 @@ impl<S: Storage, T> Shard<S, T> {
     /// Finds out what became of an own attempt that was undecided at a crash. The client may have an answer already.
     pub(super) fn recover_own(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
         let own = self.own_hold(hold);
+        // This is a `Record::Prepared` of an older version, because an attempt starts before its `Record::Staged`. That version
+        // had to log a decision before anybody could hear of it. And in a backup, a decision can be missing because it was later.
+        if own.held_at == own.prepared_at {
+            let participants = own.participants.clone();
+            self.write(Record::Aborted { hold })?;
+            self.resolve(hold, participants, None);
+            return Ok(());
+        }
         let votes = Votes::new(own.participants.iter().copied(), own.held_at);
         self.recovering.insert(hold, votes);
         self.ask_again(hold, None);

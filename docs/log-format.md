@@ -87,6 +87,9 @@ the Unix epoch and strictly increase within a shard.
 - An attempt is final as soon as "staged" and the "held" of every participant are on disk. Its posting time is one more than the
   latest of their timestamps. After a crash, the coordinator asks the participants about each attempt that it still holds.
   If one of them doesn't hold its part, it logs "refused" and says so, and the attempt is called off.
+- The exception is "released" in the coordinator's log. It counts more than all holds, and the coordinator logs it if it gives up
+  before it has heard of the last one, for example because that shard has stopped.
+- A "prepared" record without a decision was called off, because the older versions that wrote it logged each decision.
 - An attempt that a participant holds and the coordinator neither holds nor has made was called off.
 - Writes are a count (4), then each write as a type (1) and its fields. A shard stores only the
   writes that it has a part in, so the coordinator's list can be empty.

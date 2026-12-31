@@ -92,10 +92,10 @@ fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
     assert!(held > 10, "{held}");
 }
 
-/// Much older versions logged the coordinator's hold too, and named the attempt after the record's position. They called it off
-/// after a restart, but as nobody has an answer yet, it can just as well be made.
+/// Much older versions logged the coordinator's hold too, and named the attempt after the record's position. They logged every
+/// decision, so it is called off without one, although all shards hold their parts.
 #[test]
-fn a_hold_in_the_log_of_an_older_version_is_ended() {
+fn a_hold_in_the_log_of_an_older_version_is_called_off() {
     let mut c = Cluster::new(1, 2);
     let part = |shard: usize| LoggedWrite::InsertRow {
         key: row_key(shard, 1),
@@ -132,17 +132,15 @@ fn a_hold_in_the_log_of_an_older_version_is_ended() {
     c.start().unwrap();
     assert!(c.shards.iter().all(|shard| shard.state().has_holds()));
     c.drain();
-    let posted_at = c.shards[0].state().committed(hold).unwrap();
-    assert_eq!(posted_at, Some(Time::new(5_002)));
     for (i, shard) in c.shards.iter().enumerate() {
         assert!(!shard.state().has_holds());
-        let row = shard.state().row(&row_key(i, 1)).unwrap();
-        assert_eq!(row.map(|row| row.posted_at), posted_at);
+        assert_eq!(shard.state().row(&row_key(i, 1)).unwrap(), None);
     }
-    // The client finds out when it sends the transaction again.
+    // A new attempt has another number.
     c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
     c.drain();
     c.check_settled();
+    assert_eq!(c.shards[0].state().committed(hold).unwrap(), None);
     assert_eq!(c.acknowledged.len(), 2);
 }
 
@@ -376,10 +374,13 @@ fn others_hear_that_an_attempt_waits_for_a_shard_that_has_stopped() {
     c.recovered[1] = true;
     c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
     c.submit(all_of([insert(2, 1, 20)]));
+    let has_answer = Arc::new(AtomicBool::new(false));
+    let answered = has_answer.clone();
     c.inboxes[2].push_back(Input::Read {
         scope: Scope::Row(row_key(2, 1)),
-        run: Box::new(|state, _| {
+        run: Box::new(move |state, _| {
             assert_eq!(state.err(), Some(ShardId(1)));
+            answered.store(true, Ordering::Relaxed);
             None
         }),
     });
@@ -394,6 +395,7 @@ fn others_hear_that_an_attempt_waits_for_a_shard_that_has_stopped() {
     let unavailable = Err(Reject::ShardUnavailable(ShardId(1)));
     assert_eq!(c.answers.get(&1), Some(&unavailable));
     assert_eq!(c.shards[2].waiting_reads(), 0);
+    assert!(has_answer.load(Ordering::Relaxed));
     assert!(c.shards[2].state().has_holds());
     c.inboxes[0].push_back(Input::PeerStarted(ShardId(1)));
     c.drain();

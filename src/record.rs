@@ -363,7 +363,7 @@ pub(crate) enum Record {
     /// changes nothing about what the shard has.
     Copies(Copies),
     /// Held on the coordinator, whose part can be empty. The participants are the other shards. The transaction is final as soon
-    /// as all of them have a [`Record::Held`].
+    /// as all of them have a [`Record::Held`], unless the coordinator has given up and logged [`Record::Released`].
     Staged {
         attempt: Attempt,
         prepared_at: Time,
