@@ -1150,6 +1150,9 @@ impl<'a> Join<'a> {
             std::mem::swap(&mut left, &mut right);
         }
         let (left, right) = (&left, &right);
+        // Otherwise other clients of this thread would have to wait for long. That goes for the index too.
+        let pairs = left.len().max(1).saturating_mul(right.len().max(1));
+        let is_quick = pairs <= MAX_QUICK_PAIRS;
         let holds = |conditions: &[&Condition], row: &[u32]| -> Result<bool, SqlError> {
             for c in conditions {
                 if !c.expr.holds(&JoinedRow { join: self, row })? {
@@ -1201,66 +1204,67 @@ impl<'a> Join<'a> {
                     Ok(result)
                 })
             };
-            return match left.len().saturating_mul(right.len()) > MAX_QUICK_PAIRS {
-                true => block_in_place(join_all),
-                false => join_all(),
+            return match is_quick {
+                true => join_all(),
+                false => block_in_place(join_all),
             };
         }
-        let index = Index::new(self, right, Keys::new(self, right_keys))?;
-        let lonely = if kind == Kind::Full { right.len() } else { 0 };
-        let has_partner: Vec<_> = (0..lonely).map(|_| AtomicBool::new(false)).collect();
-        let join_some = |range: Range<usize>| {
-            let mut result = new()?;
-            let mut both = vec![NONE; left.width];
-            let mut computed = Vec::new();
-            let mut steps = Steps::new();
-            let mut pairs = Pairs {
-                all: &self.pairs,
-                count: 0,
-                most: MAX_PAIRS,
-            };
-            for number in range {
-                steps.next()?;
-                let row = left.get(number);
-                computed.clear();
-                left_keys.compute(self, row, &mut computed)?;
-                let mut found = false;
-                for number in index.find(self, right, || left_keys.of(self, row, &computed)) {
+        let join_all = || {
+            let index = Index::new(self, right, Keys::new(self, right_keys))?;
+            let lonely = if kind == Kind::Full { right.len() } else { 0 };
+            let has_partner: Vec<_> = (0..lonely).map(|_| AtomicBool::new(false)).collect();
+            let join_some = |range: Range<usize>| {
+                let mut result = new()?;
+                let mut both = vec![NONE; left.width];
+                let mut computed = Vec::new();
+                let mut steps = Steps::new();
+                let mut pairs = Pairs {
+                    all: &self.pairs,
+                    count: 0,
+                    most: MAX_PAIRS,
+                };
+                for number in range {
                     steps.next()?;
-                    pairs.next()?;
-                    let partner = right.get(number as usize);
-                    for ((both, a), b) in both.iter_mut().zip(row).zip(partner) {
-                        *both = *a.min(b);
+                    let row = left.get(number);
+                    computed.clear();
+                    left_keys.compute(self, row, &mut computed)?;
+                    let mut found = false;
+                    for number in index.find(self, right, || left_keys.of(self, row, &computed)) {
+                        steps.next()?;
+                        pairs.next()?;
+                        let partner = right.get(number as usize);
+                        for ((both, a), b) in both.iter_mut().zip(row).zip(partner) {
+                            *both = *a.min(b);
+                        }
+                        if holds(&others, &both)? {
+                            found = true;
+                            if let Some(has_partner) = has_partner.get(number as usize) {
+                                has_partner.store(true, Ordering::Relaxed);
+                            }
+                            if emit(&mut result, &both)?.is_full() {
+                                return Ok(result);
+                            }
+                        }
                     }
-                    if holds(&others, &both)? {
-                        found = true;
-                        if let Some(has_partner) = has_partner.get(number as usize) {
-                            has_partner.store(true, Ordering::Relaxed);
-                        }
-                        if emit(&mut result, &both)?.is_full() {
-                            return Ok(result);
-                        }
+                    if !found && kind != Kind::Inner && emit(&mut result, row)?.is_full() {
+                        return Ok(result);
                     }
                 }
-                if !found && kind != Kind::Inner && emit(&mut result, row)?.is_full() {
-                    return Ok(result);
+                Ok(result)
+            };
+            let mut results = helpers::split(left.len(), least, join_some)?;
+            let last = results.last_mut().expect("there is at least one");
+            for (row, has_partner) in right.iter().zip(has_partner) {
+                if !has_partner.into_inner() && emit(last, row)?.is_full() {
+                    break;
                 }
             }
-            Ok(result)
+            Ok(results)
         };
-        let work = || helpers::split(left.len(), least, join_some);
-        // Other clients of this thread don't have to wait for long.
-        let mut results = match left.len().saturating_mul(right.len()) > MAX_QUICK_PAIRS {
-            true => block_in_place(work),
-            false => work(),
-        }?;
-        let last = results.last_mut().expect("there is at least one");
-        for (row, has_partner) in right.iter().zip(has_partner) {
-            if !has_partner.into_inner() && emit(last, row)?.is_full() {
-                break;
-            }
+        match is_quick {
+            true => join_all(),
+            false => block_in_place(join_all),
         }
-        Ok(results)
     }
 
     /// Finds out which rows of the left side have a partner on the right side.
