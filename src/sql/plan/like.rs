@@ -13,6 +13,7 @@ use super::{NewUnique, relation_named};
 use crate::sql::about::{About, Part};
 use crate::sql::catalog::{Catalog, Column, Default, Numbered, Table, UniqueKind};
 use crate::sql::error::{SqlError, code};
+use crate::sql::generated::Generated;
 use crate::sql::name::{Name, PUBLIC};
 use crate::sql::needs::{self, Need};
 use crate::sql::rights::Rights;
@@ -170,6 +171,13 @@ impl Like {
             });
         };
         needs::note(Need::of(&name, Rights::SELECT));
+        // They can name their table.
+        let mut table = Table::clone(&table);
+        for column in &mut table.columns {
+            if let Some(Default::Generated(generated)) = &mut column.default {
+                generated.sql = renamed_condition(&generated.sql, None, Some(new))?;
+            }
+        }
         let mut checks = Vec::new();
         if including.contains(&"constraints") {
             for check in &table.checks {
@@ -186,7 +194,7 @@ impl Like {
             }
         }
         Ok(Some(Self {
-            table,
+            table: table.into(),
             including,
             checks,
         }))
@@ -223,6 +231,12 @@ impl Like {
                 }
                 Some(Default::Sequence(name, _)) if self.has("defaults") => {
                     column.default = Some(Default::Sequence(name.clone(), None));
+                }
+                Some(Default::Generated(generated)) => {
+                    if self.has("generated") {
+                        let new = Generated::unresolved(generated.sql.clone());
+                        column.default = Some(Default::Generated(new));
+                    }
                 }
                 default if self.has("defaults") => column.default.clone_from(default),
                 _ => {}

@@ -69,6 +69,12 @@ pub(super) fn plan_insert(
 
     let is_generated = |index: usize| table.columns[index].identity() == Some(Numbered::Always);
     let check_chosen = |index: usize| {
+        if table.columns[index].generated().is_some() {
+            let column = &table.columns[index].name;
+            let message = format!("cannot insert a non-DEFAULT value into column \"{column}\"");
+            return Err(SqlError::new(code::IDENTITY, message)
+                .hint(format!("Column \"{column}\" is a generated column.")));
+        }
         if insert.overriding.is_some() || !is_generated(index) {
             return Ok(());
         }
@@ -352,6 +358,12 @@ fn bind_assignments(
             }
             let value = match value {
                 NewValue::Alone(e) if is_default(e) => default_value(table, index),
+                _ if column.generated().is_some() => {
+                    let message =
+                        format!("column \"{}\" can only be updated to DEFAULT", column.name);
+                    return Err(SqlError::new(code::IDENTITY, message)
+                        .hint(format!("Column \"{}\" is a generated column.", column.name)));
+                }
                 _ if column.identity() == Some(Numbered::Always) => {
                     let message =
                         format!("column \"{}\" can only be updated to DEFAULT", column.name);
@@ -473,7 +485,11 @@ fn bind_new_value(binder: &mut Binder, value: &Ast, column: &Column) -> Result<E
     convert_new_value(binder, bound, column)
 }
 
-fn convert_new_value(binder: &mut Binder, bound: Typed, column: &Column) -> Result<Expr, SqlError> {
+pub(super) fn convert_new_value(
+    binder: &mut Binder,
+    bound: Typed,
+    column: &Column,
+) -> Result<Expr, SqlError> {
     binder.convert(bound, column.ty, true).map_err(|mut e| {
         if e.code == code::TYPE_MISMATCH {
             e.message = format!("column \"{}\": {}", column.name, e.message);
@@ -662,7 +678,7 @@ fn next_number(of: Option<TableNumber>, is_own: bool) -> Expr {
 pub(crate) fn default_value(table: &Table, index: usize) -> Expr {
     let column = &table.columns[index];
     match &column.default {
-        None => Expr::Const(Value::Null),
+        None | Some(Default::Generated(_)) => Expr::Const(Value::Null),
         Some(Default::Constant(value)) => Expr::Const(value.clone()),
         Some(Default::Now) => {
             let now = Expr::Call(Function::Now, Vec::new());

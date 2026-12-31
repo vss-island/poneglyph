@@ -108,6 +108,16 @@ impl Open {
             if !has(&table.columns, new) {
                 continue;
             }
+            // It can have the name as a text, and no row is written again.
+            let mut read = table.generated().flat_map(|(_, g)| &g.reads);
+            if matches!(change, TypeChange::RenameLabel { .. })
+                && read.any(|index| has(&table.columns[*index..=*index], new))
+            {
+                let what =
+                    "renaming a value that a generated column or an index can have as a text";
+                return Err(SqlError::unsupported(what)
+                    .hint(format!("It is one of the table \"{}\".", table.name)));
+            }
             let mut table = Table::clone(table);
             new.renew(&mut table.columns);
             let definition = table.encode();

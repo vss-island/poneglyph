@@ -140,6 +140,19 @@ pub(in crate::sql) fn renamed_condition(
 }
 
 fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr, SqlError> {
+    bind_fixed(table, condition, types, "a CHECK", |binder, condition| {
+        binder.bind_condition(condition, "CHECK")
+    })
+}
+
+/// Resolves an expression about a row, which must always have the same value for the same row. `what` is what it is for.
+pub(super) fn bind_fixed(
+    table: &Arc<Table>,
+    e: &Ast,
+    types: &Types,
+    what: &str,
+    bind: impl FnOnce(&mut Binder, &Ast) -> Result<Expr, SqlError>,
+) -> Result<Expr, SqlError> {
     let mut params = Vec::new();
     let mut around = Vec::new();
     let mut binder = Binder::new(
@@ -149,7 +162,7 @@ fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr
         None,
     );
     binder.types = types;
-    let mut bound = binder.bind_condition(condition, "CHECK")?;
+    let mut bound = bind(&mut binder, e)?;
     if !params.is_empty() {
         let message = format!("there is no parameter ${}", params.len());
         return Err(SqlError::new(code::NO_PARAMETER, message));
@@ -172,12 +185,14 @@ fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr
         );
     });
     if bound.looks_up() {
-        let what = "a CHECK that looks at the system tables";
-        return Err(SqlError::unsupported(what));
+        return Err(SqlError::unsupported(format!(
+            "{what} that looks at the system tables"
+        )));
     }
     if varies {
-        let what = "a CHECK with the time or random values";
-        return Err(SqlError::unsupported(what));
+        return Err(SqlError::unsupported(format!(
+            "{what} with the time or random values"
+        )));
     }
     Ok(bound)
 }

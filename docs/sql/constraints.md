@@ -33,6 +33,38 @@ UPDATE accounts SET held = 600 WHERE id = 1;
 ERROR:  23514: new row for relation "accounts" violates check constraint "enough_money"
 ```
 
+## Columns worked out from others
+
+The value of a column can always come from others in the same row:
+
+```sql
+CREATE TABLE lines (
+    id integer PRIMARY KEY,
+    amount bigint NOT NULL,
+    count integer NOT NULL,
+    total bigint GENERATED ALWAYS AS (amount * count) STORED
+);
+INSERT INTO lines VALUES (1, 250, 4), (2, 99, 1);
+UPDATE lines SET count = 3 WHERE id = 2;
+SELECT * FROM lines ORDER BY id;
+```
+
+```text
+ id | amount | count | total
+----+--------+-------+-------
+  1 |    250 |     4 |  1000
+  2 |     99 |     3 |   297
+```
+
+- The value is stored, so it can be in a primary key, an index, `UNIQUE`, `CHECK` and `REFERENCES`.
+- `INSERT` and `UPDATE` can't give it another value than `DEFAULT`. `COPY` leaves the column out.
+- The expression can't use other columns of this kind, the time, random values or subqueries.
+- `ALTER TABLE … ADD COLUMN` works for a table with rows. It reads all of them, because each must have a value, but doesn't write them. Such a column can't have an index, a
+  key or a `CHECK`, and gets `NOT NULL` only afterwards, with `ALTER COLUMN … SET NOT NULL`.
+- `ALTER COLUMN` can't change or drop the expression, or the type of a column that it uses.
+- Virtual columns, which Postgres 18 has, aren't supported.
+- Many transactions can't add to a column at the same time if another one is worked out from it. They wait for each other then.
+
 ## UNIQUE
 
 It can be about one or more columns, as in `reference text UNIQUE` or `UNIQUE (account, number)`. As in Postgres, any number of rows can

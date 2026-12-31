@@ -44,7 +44,7 @@ pub(crate) fn rows(
     let mut size = 0;
     let mut add = |mut values: Vec<Value>| {
         table.check_all(&mut values)?;
-        table.check_row(&values)?;
+        table.finish_row(&mut values)?;
         let row = NewRow {
             key: table.row_key(&values),
             stored: encode_row(&values),

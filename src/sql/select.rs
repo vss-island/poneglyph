@@ -740,6 +740,10 @@ fn run_filled(
 fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
     // Somebody else can have made another table with the name and the number of a new one.
     let newest = catalog.newest(table).filter(|_| !table.is_new)?;
+    // The transaction is just adding a column.
+    if newest.columns.len() + usize::from(table.shows_time) < table.columns.len() {
+        return None;
+    }
     Some(match table.shows_time {
         true => Arc::new(newest.with_time()),
         false => newest.clone(),

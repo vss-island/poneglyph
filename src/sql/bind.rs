@@ -2654,6 +2654,10 @@ impl<'a> Binder<'a> {
                 }
                 let otherwise = match call {
                     Call::Always(value) => Expr::Const(value),
+                    _ if converted.len() == 3 => {
+                        let pretty = converted.pop().expect("there are three");
+                        Expr::Call(Function::Unwrap, vec![converted.swap_remove(0), pretty])
+                    }
                     _ => converted.swap_remove(0),
                 };
                 let null = Expr::Const(Value::Null);

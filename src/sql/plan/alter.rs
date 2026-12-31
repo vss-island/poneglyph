@@ -24,6 +24,7 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
+use super::generated::resolve_generated;
 use super::parse::{IN_SCHEMA, ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
 use super::user::RoleName;
@@ -914,12 +915,14 @@ impl<'a> Draft<'a> {
                 self.add_column(plan_column(column, self.catalog)?)
             }
             TableChange::DropColumn {
-                name, if_exists, ..
+                name,
+                if_exists,
+                cascade,
             } => {
                 if *if_exists && self.table.column(name).is_none() {
                     return Ok(());
                 }
-                self.drop_column(name)
+                self.drop_column(name, *cascade)
             }
             TableChange::RenameColumn { name, to } => {
                 let index = self.column(name)?;
@@ -927,6 +930,7 @@ impl<'a> Draft<'a> {
                 for check in &mut self.table().checks {
                     check.sql = renamed_condition(&check.sql, Some((name, to)), None)?;
                 }
+                self.rename_in_generated(Some((name, to)), None)?;
                 self.table().columns[index].name.clone_from(to);
                 Ok(())
             }
@@ -934,6 +938,13 @@ impl<'a> Draft<'a> {
                 let index = self.column(column)?;
                 if self.table.columns[index].identity().is_some() {
                     return Err(self.is_identity(column));
+                }
+                if self.table.columns[index].generated().is_some() {
+                    let table = &self.table.name;
+                    let message = format!(
+                        "column \"{column}\" of relation \"{table}\" is a generated column"
+                    );
+                    return Err(SqlError::new(code::SYNTAX, message));
                 }
                 let value = value.as_deref();
                 let value =
@@ -1017,6 +1028,14 @@ impl<'a> Draft<'a> {
             } => self.add_numbers(column, *kind, options),
             TableChange::SetType { column, ty, limit } => {
                 let index = self.column(column)?;
+                if self.table.generated_from(index).next().is_some() {
+                    let message = "cannot alter type of a column used by a generated column";
+                    return Err(SqlError::new(code::UNSUPPORTED, message));
+                }
+                if self.table.columns[index].generated().is_some() {
+                    let what = "another type for a generated column";
+                    return Err(SqlError::unsupported(what).hint("Drop it, and add it again."));
+                }
                 let old = &self.table.columns[index];
                 if !is_wider((old.ty, old.limit), (*ty, *limit)) {
                     let message = format!(
@@ -1078,6 +1097,7 @@ impl<'a> Draft<'a> {
                 for check in &mut self.table().checks {
                     check.sql = renamed_condition(&check.sql, None, Some(&new))?;
                 }
+                self.rename_in_generated(None, Some(&new))?;
                 Ok(())
             }
         }
@@ -1184,7 +1204,28 @@ impl<'a> Draft<'a> {
         }
         let missing = self.value_for_old_rows(&column)?;
         let index = self.table.columns.len();
-        if missing.is_null() && column.not_null && self.table.is_new {
+        let is_generated = column.generated().is_some();
+        if is_generated {
+            let what = if !is_unique.is_empty() || is_key || !references.is_empty() {
+                Some("a new generated column with a key")
+            } else if !checks.is_empty() {
+                Some("a new generated column with a CHECK")
+            } else {
+                None
+            };
+            if let Some(what) = what {
+                return Err(SqlError::unsupported(what)
+                    .hint("Make it together with the table, or leave that out."));
+            }
+        }
+        if is_generated && column.not_null {
+            let what = "a new generated column with NOT NULL";
+            return Err(SqlError::unsupported(what)
+                .hint("Add it without that, and use ALTER COLUMN … SET NOT NULL afterwards."));
+        }
+        if is_generated {
+            // The session looks whether the old rows have a value there.
+        } else if missing.is_null() && column.not_null && self.table.is_new {
             // The transaction knows whether there are rows.
             column.may_have_nulls = true;
             self.unchecked.push((Constraint::NotNull(index), true));
@@ -1203,6 +1244,9 @@ impl<'a> Draft<'a> {
         let name = column.name.clone();
         column.missing = Some(missing.clone());
         self.table().columns.push(column);
+        if is_generated {
+            resolve_generated(&mut self.table, &self.catalog.types)?;
+        }
         let old: Vec<_> = self.table.checks.iter().map(|c| c.name.clone()).collect();
         let checks = plan_checks(&self.table, &checks, &self.catalog.types)?;
         for check in checks.iter().filter(|check| !old.contains(&check.name)) {
@@ -1267,6 +1311,7 @@ impl<'a> Draft<'a> {
         new.check()?;
         for index in &new.columns {
             check_key_type(self.table.columns[*index].ty)?;
+            self.table.check_can_have_index(*index)?;
         }
         for index in &new.columns {
             self.set_not_null(*index);
@@ -1298,6 +1343,7 @@ impl<'a> Draft<'a> {
         new.check()?;
         for index in &new.columns {
             check_key_type(self.table.columns[*index].ty)?;
+            self.table.check_can_have_index(*index)?;
         }
         let has_name = new.name.is_some();
         let name = new.name(&self.table, |name| {
@@ -1459,8 +1505,38 @@ impl<'a> Draft<'a> {
         column.check(value.eval(&|_| unreachable!("a default has no columns"))?)
     }
 
-    fn drop_column(&mut self, name: &str) -> Result<(), SqlError> {
+    /// Tells the columns that are worked out from others that these or the table have other names now.
+    fn rename_in_generated(
+        &mut self,
+        column: Option<(&str, &str)>,
+        table: Option<&Name>,
+    ) -> Result<(), SqlError> {
+        for of in &mut self.table().columns {
+            if let Some(Default::Generated(generated)) = &mut of.default {
+                generated.sql = renamed_condition(&generated.sql, column, table)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_column(&mut self, name: &str, cascade: bool) -> Result<(), SqlError> {
         let index = self.column(name)?;
+        let from_it = self.table.generated_from(index);
+        let from_it: Vec<_> = from_it
+            .map(|(other, _)| self.table.columns[other].name.clone())
+            .collect();
+        for other in &from_it {
+            if !cascade {
+                let table = &self.table.name;
+                let message = format!(
+                    "cannot drop column {name} of table {table} because other objects depend on it"
+                );
+                return Err(SqlError::new(code::NEEDED, message).hint(format!(
+                    "Column {other} is worked out from it. Use DROP ... CASCADE to drop the dependent objects too."
+                )));
+            }
+            self.drop_column(other, cascade)?;
+        }
         if self.table.key.contains(&index) {
             let what = "dropping a column of the primary key";
             return Err(SqlError::unsupported(what));

@@ -241,6 +241,7 @@ impl<'a> Output<'a> {
                 *read = true;
             }
         }
+        table.mark_needed(&mut reads);
         Self {
             select,
             table,

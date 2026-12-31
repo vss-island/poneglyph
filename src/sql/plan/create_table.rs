@@ -9,6 +9,7 @@ use sqlparser::ast::{
 };
 
 use super::check::plan_checks;
+use super::generated::{plan_generated, resolve_generated};
 use super::index::MAX_INDEX_COLUMNS;
 use super::like::Like;
 use super::parse::{NAMED, parse, parse_expression};
@@ -235,6 +236,7 @@ pub(super) fn plan_create_table(
         about: about.into(),
     };
     let mut table = Arc::new(table);
+    resolve_generated(&mut table, types)?;
     if !checks.is_empty() {
         let checks = plan_checks(&table, &checks, types)?;
         Arc::make_mut(&mut table).checks = checks;
@@ -401,14 +403,17 @@ pub(super) fn plan_column<'a>(
     let nulls = has(|o| matches!(o, ColumnOption::Null));
     let not_nulls = has(|o| {
         use ColumnOption::{Generated, NotNull, PrimaryKey};
-        matches!(o, NotNull | PrimaryKey(_) | Generated { .. })
+        matches!(o, NotNull | PrimaryKey(_))
+            || matches!(o, Generated { generated_as, .. } if *generated_as != GeneratedAs::ExpStored)
     });
     let name = &new.column.name;
     if nulls > 0 && (not_nulls > 0 || serial.is_some()) {
         let message = format!("conflicting NULL/NOT NULL for column \"{name}\"");
         return Err(SqlError::new(code::SYNTAX, message));
     }
-    let identities = has(|o| matches!(o, ColumnOption::Generated { .. }));
+    let is_worked_out = |o: &ColumnOption| matches!(o, ColumnOption::Generated { generated_as, .. } if *generated_as == GeneratedAs::ExpStored);
+    let worked_out = has(is_worked_out);
+    let identities = has(|o| matches!(o, ColumnOption::Generated { .. })) - worked_out;
     if identities > 1 {
         let message = format!("multiple identity specifications for column \"{name}\"");
         return Err(SqlError::new(code::SYNTAX, message));
@@ -416,6 +421,22 @@ pub(super) fn plan_column<'a>(
     let defaults = has(|o| matches!(o, ColumnOption::Default(_))) + usize::from(serial.is_some());
     if identities > 0 && defaults > 0 {
         let message = format!("both default and identity specified for column \"{name}\"");
+        return Err(SqlError::new(code::SYNTAX, message));
+    }
+    let generated = match worked_out {
+        0 => None,
+        1 if defaults > 0 => Some(format!(
+            "both default and generation expression specified for column \"{name}\""
+        )),
+        1 if identities > 0 => Some(format!(
+            "both identity and generation expression specified for column \"{name}\""
+        )),
+        1 => None,
+        _ => Some(format!(
+            "multiple generation clauses specified for column \"{name}\""
+        )),
+    };
+    if let Some(message) = generated {
         return Err(SqlError::new(code::SYNTAX, message));
     }
     if defaults > 1 {
@@ -465,6 +486,13 @@ pub(super) fn plan_column<'a>(
                 new.column.default = Some(Default::Number(numbered(generated_as)));
                 new.column.not_null = true;
             }
+            ColumnOption::Generated {
+                generated_as: GeneratedAs::ExpStored,
+                sequence_options: None,
+                generation_expr: Some(e),
+                generation_expr_mode: Some(ast::GeneratedExpressionMode::Stored),
+                generated_keyword: true,
+            } => new.column.default = Some(plan_generated(e, &catalog.types)),
             option => return Err(unsupported_constraint(option)),
         }
     }

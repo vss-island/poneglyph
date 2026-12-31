@@ -1,0 +1,158 @@
+# Generated columns that are added to a table with rows, and what isn't supported
+
+statement ok
+create table s1 (a int primary key)
+
+statement ok
+insert into s1 values (1000), (5)
+
+statement error (22003)
+alter table s1 add column e3 numeric(3, 1) generated always as (a * 200) stored
+
+statement error (22012)
+alter table s1 add column e4 int generated always as (1 / (a - 5)) stored
+
+statement error (22003)
+alter table s1 add column e5 varchar(1) generated always as (a::text) stored
+
+statement ok
+alter table s1 add column e5 varchar(4) generated always as (a::text) stored
+
+statement error (0A000)
+alter table s1 add column e6 int not null generated always as (a) stored
+
+statement ok
+alter table s1 add column e6 int generated always as (nullif(a, 5)) stored
+
+statement error (23502)
+alter table s1 alter column e6 set not null
+
+statement ok
+alter table s1 alter column e5 set not null
+
+statement error (0A000)
+alter table s1 add column e7 int generated always as (a) stored unique
+
+statement error (0A000)
+alter table s1 add column e7 int generated always as (a) stored check (e7 > 5)
+
+statement error (0A000)
+create index on s1 (e5)
+
+statement error (0A000)
+create unique index on s1 (e5)
+
+statement error (0A000)
+alter table s1 add unique (e5)
+
+statement error (0A000)
+alter table s1 alter column e5 type text
+
+statement ok
+alter table s1 rename a to aa
+
+query ?
+select * from s1 order by aa
+----
+5 5 NULL
+1000 1000 1000
+
+query ?
+select e5 from s1 where aa = 5
+----
+5
+
+query ?
+select aa from s1 where e5 = '5'
+----
+5
+
+query ?
+select max(e6), count(e5) from s1
+----
+1000 2
+
+statement ok
+begin
+
+statement ok
+alter table s1 add column e8 int generated always as (aa + 1) stored
+
+statement ok
+commit
+
+query ?
+insert into s1 values (6) returning *
+----
+6 6 6 7
+
+query ?
+update s1 set aa = 7 where aa = 5 returning *
+----
+7 7 7 8
+
+query ?
+select * from s1 order by aa
+----
+6 6 6 7
+7 7 7 8
+1000 1000 1000 1001
+
+statement error (42601)
+create table v1 (a int, b int generated always as (a) virtual)
+
+statement error (0A000)
+create table n1 (a int, b timestamptz generated always as (now()) stored)
+
+statement error (0A000)
+create table n1 (a int, b text generated always as (current_user) stored)
+
+statement ok
+create schema gs
+
+statement ok
+create type gs.mood as enum ('sad', 'ok')
+
+statement ok
+create table gs.t (id int primary key, m gs.mood generated always as (case when id > 1 then 'ok'::gs.mood else 'sad' end) stored)
+
+statement ok
+insert into gs.t values (1), (2)
+
+statement ok
+alter schema gs rename to gs2
+
+statement error (0A000)
+alter type gs2.mood rename value 'ok' to 'fine'
+
+statement ok
+insert into gs2.t values (3)
+
+query ?
+select * from gs2.t order by id
+----
+1 sad
+2 ok
+3 ok
+
+statement ok
+drop schema gs2 cascade
+
+# No row is written again, so the names of an enum that it uses must stay.
+statement ok
+create type mood as enum ('sad', 'happy')
+
+statement ok
+create table moods (id int primary key, m mood, t text generated always as (m::text) stored)
+
+statement error (0A000)
+alter type mood rename value 'sad' to 'blue'
+
+statement ok
+alter type mood add value 'ok' before 'happy'
+
+statement ok
+alter table moods drop column t
+
+statement ok
+alter type mood rename value 'sad' to 'blue'

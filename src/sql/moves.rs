@@ -113,6 +113,15 @@ impl Moves {
                         *sql = new;
                     }
                 }
+                Some(Default::Generated(generated)) => {
+                    if let Some(new) = self.expression(&generated.sql)? {
+                        generated.sql = new;
+                    }
+                    if table.name != old.name {
+                        let to = Some(&table.name);
+                        generated.sql = renamed_condition(&generated.sql, None, to)?;
+                    }
+                }
                 _ => {}
             }
         }
