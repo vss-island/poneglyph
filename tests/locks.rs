@@ -284,11 +284,11 @@ async fn locks_of_arguments_stay_while_an_update_tries_again() {
     let (a, b, c) = tokio::join!(server.connect(), server.connect(), server.connect());
     run(
         &a,
-        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0)",
+        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0); CREATE SEQUENCE tries",
     )
     .await;
     run(&a, "SELECT pg_advisory_lock(1)").await;
-    let update = "UPDATE t SET n = n + 1 WHERE id = 1 AND $1 RETURNING n, pg_advisory_lock(1)";
+    let update = "UPDATE t SET n = n + 1 WHERE id = 1 AND $1 RETURNING n, pg_advisory_lock(1), nextval('tries')";
     run(&b, &format!("PREPARE p (bool) AS {update}")).await;
     let next = async {
         sleep(A_MOMENT * 2).await;
@@ -306,7 +306,8 @@ async fn locks_of_arguments_stay_while_an_update_tries_again() {
     };
     let execute = simple(&b, "EXECUTE p (pg_try_advisory_xact_lock(7))");
     let (result, ..) = tokio::join!(execute, next, other);
-    assert_eq!(result.unwrap().0[0][0], "11");
+    let (rows, _) = result.unwrap();
+    assert_eq!((&*rows[0][0], &*rows[0][2]), ("11", "2"));
     assert!(is_free(&a, 7).await && !is_free(&a, 1).await);
 }
 
