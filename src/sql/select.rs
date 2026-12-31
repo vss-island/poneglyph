@@ -163,9 +163,13 @@ pub(crate) async fn run_on_runtime(
 /// themselves. That is cheaper for a small join.
 fn waits_by_itself(select: &Select, own: &OwnRows) -> bool {
     let is_table = |relation: &Relation| matches!(relation, Relation::Table(_));
-    let mut exprs = select.of_result().chain(select.of_rows());
+    let Some(joined) = &select.joined else {
+        return false;
+    };
+    let mut exprs = (select.of_result())
+        .chain(select.of_rows())
+        .chain(joined.conditions());
     select.tables.iter().all(is_table)
-        && select.joined.is_some()
         && select.subqueries.is_empty()
         && select.with.is_empty()
         && !makes_lists(select)

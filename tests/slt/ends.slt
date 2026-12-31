@@ -227,3 +227,13 @@ query ?
 SELECT max(id), max(day), min(is_open::int) FROM entries
 ----
 295 2026-01-30 0
+
+# A part of a sum can be too long for a numeric, although the sum isn't.
+
+query ?
+SELECT length(sum(v)::text) FROM (VALUES (-1::numeric), (repeat('9', 131072)::numeric), (('1.' || repeat('0', 40))::numeric)) t(v)
+----
+131113
+
+statement error (22003)
+SELECT sum(v) FROM (VALUES (1::numeric), (repeat('9', 131072)::numeric), (('1.' || repeat('0', 40))::numeric)) t(v)

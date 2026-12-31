@@ -286,3 +286,35 @@ query ?
 SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.town IN (SELECT town FROM owners q WHERE q.id = p.age))
 ----
 271 43644
+
+# So many rows with the same key that looking at all pairs would take too long.
+
+statement ok
+CREATE TABLE same (id bigint PRIMARY KEY, k int, v int)
+
+statement ok
+INSERT INTO same SELECT i, 1, i % 2 FROM generate_series(1, 4000) i
+
+query ?
+SELECT count(*) FROM same a WHERE EXISTS (SELECT 1 FROM same b WHERE b.k = a.k AND b.v > a.v)
+----
+2000
+
+# Whoever stops early doesn't know which rows have no partner.
+
+statement ok
+CREATE TABLE lefts (id bigint PRIMARY KEY, x int)
+
+statement ok
+CREATE TABLE rights (id bigint PRIMARY KEY, l bigint, y int)
+
+statement ok
+INSERT INTO lefts VALUES (1, 10)
+
+statement ok
+INSERT INTO rights SELECT i, 1, i FROM generate_series(1, 200) i
+
+query ?
+SELECT count(*) FROM (SELECT a.x, b.y FROM lefts a FULL JOIN rights b ON a.id = b.l GROUP BY a.x, b.y LIMIT 3) q WHERE x IS NULL
+----
+0

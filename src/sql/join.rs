@@ -1242,17 +1242,22 @@ impl<'a> Join<'a> {
                                 has_partner.store(true, Ordering::Relaxed);
                             }
                             if emit(&mut result, &both)?.is_full() {
-                                return Ok(result);
+                                return Ok((result, true));
                             }
                         }
                     }
                     if !found && kind != Kind::Inner && emit(&mut result, row)?.is_full() {
-                        return Ok(result);
+                        return Ok((result, true));
                     }
                 }
-                Ok(result)
+                Ok((result, false))
             };
-            let mut results = helpers::split(left.len(), least, join_some)?;
+            let results = helpers::split(left.len(), least, join_some)?;
+            let (mut results, are_full): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+            if are_full.contains(&true) {
+                // It hasn't looked at all rows, so nobody knows which of the right side have no partner.
+                return Ok(results);
+            }
             let last = results.last_mut().expect("there is at least one");
             for (row, has_partner) in right.iter().zip(has_partner) {
                 if !has_partner.into_inner() && emit(last, row)?.is_full() {
@@ -1309,10 +1314,11 @@ impl<'a> Join<'a> {
                     };
                     if let Some(pairs) = &mut pairs {
                         steps.next()?;
+                        // Also those that are left out below take time, if many rows have the same key.
+                        pairs.next()?;
                         if has_partner[of_left].load(Ordering::Relaxed) {
                             continue;
                         }
-                        pairs.next()?;
                         let partner = first.get(other as usize);
                         for ((both, a), b) in both.iter_mut().zip(row).zip(partner) {
                             *both = *a.min(b);

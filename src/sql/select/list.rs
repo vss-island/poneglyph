@@ -7,7 +7,7 @@ use super::super::expr::Expr;
 use super::super::memory::{Reserved, size_of_values};
 use super::super::plan::Select;
 use super::super::value::Value;
-use super::Row;
+use super::{Row, check_values};
 
 /// So many rows are in a block at most. It has to be a power of two.
 const BLOCK: usize = if cfg!(test) { 4 } else { 4096 };
@@ -144,8 +144,9 @@ impl Taken {
     }
 }
 
-/// Counts the memory of a row.
+/// Counts the memory of a row, and refuses one that is too large.
 fn count(row: &[Value], memory: Option<&mut Reserved>) -> Result<(), SqlError> {
+    check_values(row)?;
     match memory {
         Some(memory) => memory.grow(size_of_values(row) + size_of_val(row)),
         None => Ok(()),

@@ -1011,8 +1011,19 @@ impl Total {
         if short.is_some_and(|(digits, scale)| self.add_digits(digits, scale).is_some()) {
             return Ok(());
         }
+        self.add_long(n.clone())
+    }
+
+    /// Adds a number that has no room in [`Total::sum`], which goes to the long ones too. So the limit is checked for
+    /// the whole sum, and not for a part that can be larger.
+    fn add_long(&mut self, n: BigDecimal) -> Result<(), SqlError> {
+        let (sum, scale) = (
+            std::mem::take(&mut self.sum),
+            std::mem::take(&mut self.scale),
+        );
+        let sum = BigDecimal::new(sum.into(), scale.into());
         let numeric = &mut self.rest().numeric;
-        *numeric = check_numeric(add(std::mem::take(numeric), n.clone()))?;
+        *numeric = check_numeric(add(add(std::mem::take(numeric), sum), n))?;
         Ok(())
     }
 
@@ -1151,7 +1162,9 @@ impl Total {
         }
         rest.interval.merge(other.interval);
         rest.float.merge(other.float);
-        rest.numeric = check_numeric(add(std::mem::take(&mut rest.numeric), other.numeric))?;
+        if other.numeric.as_bigint_and_scale() != BigDecimal::default().as_bigint_and_scale() {
+            self.add_long(other.numeric)?;
+        }
         Ok(())
     }
 

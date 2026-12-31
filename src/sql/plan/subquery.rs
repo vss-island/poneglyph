@@ -345,4 +345,18 @@ impl Joined {
             on.iter_mut().for_each(f);
         }
     }
+
+    /// All conditions.
+    pub fn conditions(&self) -> Vec<&Expr> {
+        let Self::Join {
+            left, right, on, ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut all = left.conditions();
+        all.extend(right.conditions());
+        all.extend(on);
+        all
+    }
 }
