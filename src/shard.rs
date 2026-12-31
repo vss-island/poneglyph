@@ -56,6 +56,7 @@
 //! can have an answer, and it is called off. That participant first logs that it has [refused](Record::Refused) the attempt,
 //! because its part can still be on its way. Otherwise a leader that was replaced and doesn't know it could get its vote later, and tell
 //! the client that all is well. While a participant can't be reached, the coordinator has to wait, and refuses whatever needs the same rows.
+//! It tells the others that ask about the attempt, so that they do the same.
 //!
 //! The attempts that the coordinator has no hold for and hasn't made were called off, or it crashed before the hold was in the log. A
 //! participant asks about each hold it still has, and hears "aborted" then.
@@ -77,7 +78,8 @@
 //!   participant remembers that and does nothing. It must not go by its rows, because the one that the
 //!   attempt made can be gone again, and an amount could be added to a row twice. For attempts from
 //!   so long ago that it doesn't remember, it votes "start again", which does nothing if they have ended.
-//! - Only the coordinator's log says what the outcome is, and it never changes.
+//! - The outcome follows from the holds in all logs, or from a release in the coordinator's, and it never changes. The
+//!   participants only hear of it from the coordinator, once that has logged it.
 //!
 //! # Refusals
 //!
@@ -629,7 +631,9 @@ impl<S: Storage, T> Shard<S, T> {
                     coordinator: *from,
                     number: *hold,
                 }),
-                PeerMessage::Query { .. } | PeerMessage::Ask { .. } => 0,
+                PeerMessage::Query { .. }
+                | PeerMessage::Blocked { .. }
+                | PeerMessage::Ask { .. } => 0,
                 PeerMessage::Answer { hold, .. } => of_hold(self.own(*hold)),
             },
             _ => 0,

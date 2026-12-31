@@ -72,6 +72,12 @@ pub(crate) enum PeerMessage {
     Query {
         hold: AttemptNumber,
     },
+    /// The answer if the coordinator can't know that after a crash, because it needs another shard that has stopped. So nobody
+    /// should wait for it.
+    Blocked {
+        hold: AttemptNumber,
+        by: ShardId,
+    },
     /// Asks a participant whether it holds its part, because a crash has hidden the votes from the coordinator. If not, it must
     /// never do so from then on.
     Ask {
@@ -91,6 +97,7 @@ impl PeerMessage {
             Self::Prepare { hold, .. }
             | Self::Vote { hold, .. }
             | Self::Resolve { hold, .. }
+            | Self::Blocked { hold, .. }
             | Self::Ask { hold, .. }
             | Self::Answer { hold, .. }
             | Self::Query { hold } => *hold,

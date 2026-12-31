@@ -189,10 +189,21 @@ impl<S: Storage, T> Shard<S, T> {
             }
             PeerMessage::Query { hold } => {
                 if self.state.hold(self.own(hold)).is_some() {
-                    return Ok(()); // Not decided yet. The outcome is sent when it is known.
+                    // Not decided yet. The outcome is sent when it is known.
+                    if let Some(by) = self.stopped_for(self.own(hold)) {
+                        self.send(from, PeerMessage::Blocked { hold, by });
+                    }
+                    return Ok(());
                 }
                 let posted_at = self.state.committed(hold)?;
                 self.send(from, PeerMessage::Resolve { hold, posted_at });
+            }
+            PeerMessage::Blocked { hold, by } => {
+                let attempt = Attempt {
+                    coordinator: from,
+                    number: hold,
+                };
+                self.fail_waiters(&[attempt], by);
             }
             PeerMessage::Ask { hold, prepared_at } => {
                 let attempt = Attempt {
@@ -202,8 +213,10 @@ impl<S: Storage, T> Shard<S, T> {
                 self.waiting_parts.remove(&attempt);
                 let held_at = self.state.hold(attempt).map(|hold| hold.held_at);
                 // A `Prepare` can still be on its way, and a coordinator that doesn't know that another copy leads now would
-                // take the vote for the last one. So this must be on disk before the answer.
-                if held_at.is_none() && self.state.has_posted(attempt, prepared_at) == HasPosted::No
+                // take the vote for the last one. So this must be on disk before the answer. That also goes for an attempt
+                // from too long ago, because after a crash the shard can remember more than now.
+                if held_at.is_none()
+                    && self.state.has_posted(attempt, prepared_at) != HasPosted::Yes
                 {
                     self.write(Record::Refused { attempt })?;
                 }
@@ -468,6 +481,12 @@ impl<S: Storage, T> Shard<S, T> {
             .copied()
             .filter(|attempt| self.stopped_for(*attempt) == Some(peer))
             .collect();
+        self.fail_waiters(&blocked, peer);
+        Ok(())
+    }
+
+    /// Refuses whatever waits for these attempts, because their outcome can't be known without a shard that has stopped.
+    fn fail_waiters(&mut self, blocked: &[Attempt], peer: ShardId) {
         let unavailable = Reject::ShardUnavailable(peer);
         let waiters: Vec<_> = blocked
             .iter()
@@ -491,7 +510,6 @@ impl<S: Storage, T> Shard<S, T> {
                 Waiter::Commit(pending) => self.finish(*pending, Err(unavailable)),
             }
         }
-        Ok(())
     }
 
     /// Carries on with whatever waited for a hold that has just ended. `posted_at` is `None` if it was

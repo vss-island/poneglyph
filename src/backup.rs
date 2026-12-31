@@ -5,9 +5,10 @@
 //!
 //! 1. All shards are asked for their clocks. The highest one is the time of the backup, so everything
 //!    that was confirmed before is in it.
-//! 2. Each shard promises to write nothing up to that time any more, and says where its log ends. See
+//! 2. Everything that a shard has held since before that time has to end, so that the logs say how.
+//! 3. Each shard promises to write nothing up to that time any more, and says where its log ends. See
 //!    [`Input::End`](crate::shard::Input::End).
-//! 3. The logs are copied up to there, while new records are added behind it.
+//! 4. The logs are copied up to there, while new records are added behind it.
 //!
 //! The copies also have some records from after that time. Restoring leaves them out. What is left on
 //! the shards fits together, for any time up to that of the backup, and `src/shard.rs` explains why. So
@@ -316,6 +317,9 @@ impl Ledger {
         if old.as_ref().is_some_and(|old| old.as_of > as_of) {
             return Err(is_older(dir));
         }
+        // Otherwise a coordinator could call something off after the end of its copy, although all shards hold their parts in
+        // theirs. The new database would make that, and its client has heard that it has failed.
+        with_patience(|deadline| self.wait_for_holds_before(as_of, deadline))?;
         let ends = with_patience(|deadline| self.ends(shards(), as_of, deadline))?;
         // Shard 0 has made all of them that count, or knows that it has to.
         let tables = with_patience(|deadline| self.tables(None, Some(deadline)))?;

@@ -2,6 +2,7 @@
 //! another one.
 
 use super::*;
+use crate::state::HasPosted;
 
 /// A late question about an aborted attempt must not be answered with a later attempt's success.
 #[test]
@@ -356,4 +357,105 @@ fn an_attempt_waits_for_a_shard_that_has_stopped() {
     c.check_settled();
     let row = c.shards[0].state().row(&row_key(0, 1)).unwrap();
     assert!(row.is_some());
+}
+
+/// The same for a third shard, which only knows the coordinator. It would wait for as long as the other one is away.
+#[test]
+fn others_hear_that_an_attempt_waits_for_a_shard_that_has_stopped() {
+    let mut c = Cluster::new(1, 3);
+    c.submit(all_of([
+        insert(0, 1, 10),
+        insert(1, 1, 10),
+        insert(2, 1, 10),
+    ]));
+    for shard in 0..3 {
+        c.step(shard, 1).unwrap();
+    }
+    c.unanswered.clear();
+    c.start().unwrap();
+    c.recovered[1] = true;
+    c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
+    c.submit(all_of([insert(2, 1, 20)]));
+    c.inboxes[2].push_back(Input::Read {
+        scope: Scope::Row(row_key(2, 1)),
+        run: Box::new(|state, _| {
+            assert_eq!(state.err(), Some(ShardId(1)));
+            None
+        }),
+    });
+    // Its question can come before the news that the shard has stopped, but it asks again.
+    for _ in 0..3 {
+        c.remind(2).unwrap();
+        c.step(2, 64).unwrap();
+        c.step(0, 64).unwrap();
+        c.step(2, 64).unwrap();
+        c.inboxes[1].clear();
+    }
+    let unavailable = Err(Reject::ShardUnavailable(ShardId(1)));
+    assert_eq!(c.answers.get(&1), Some(&unavailable));
+    assert_eq!(c.shards[2].waiting_reads(), 0);
+    assert!(c.shards[2].state().has_holds());
+    c.inboxes[0].push_back(Input::PeerStarted(ShardId(1)));
+    c.drain();
+    c.check_settled();
+    let row = c.shards[2].state().row(&row_key(2, 1)).unwrap();
+    assert!(row.is_some());
+}
+
+/// A shard forgets old attempts, but can remember them again after a crash, if what it posted last is lost. So it has to log that
+/// it refuses such an attempt too.
+#[test]
+fn an_attempt_from_long_ago_is_refused_for_good() {
+    let mut c = Cluster::new(1, 2);
+    c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
+    c.step(0, 1).unwrap();
+    let (hold, prepared_at, _) = first_prepare(&mut c);
+    c.inboxes[1].clear();
+    for local in 2..10 {
+        c.submit(all_of([insert(0, local, 10), insert(1, local, 10)]));
+        c.step(0, 1).unwrap();
+        while !c.inboxes[1].is_empty() {
+            c.step(1, 1).unwrap();
+            c.step(0, 1).unwrap();
+        }
+    }
+    let attempt = Attempt {
+        coordinator: ShardId(0),
+        number: hold,
+    };
+    let known = c.shards[1].state().has_posted(attempt, prepared_at);
+    assert_eq!(known, HasPosted::Unknown);
+    let ask = Input::Peer {
+        from: ShardId(0),
+        at: prepared_at,
+        message: PeerMessage::Ask { hold, prepared_at },
+    };
+    c.shards[1].step([ask], Time::ZERO).unwrap();
+    let known = c.shards[1].state().has_posted(attempt, prepared_at);
+    assert_eq!(known, HasPosted::Yes);
+}
+
+/// A backup waits like this before it asks where the logs end. If the coordinator could call the attempt off after that, the
+/// copies would only have the holds, and the new database would make it.
+#[test]
+fn a_backup_waits_for_what_the_coordinator_holds() {
+    let mut c = Cluster::new(1, 2);
+    c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
+    c.step(0, 1).unwrap();
+    c.step(1, 1).unwrap();
+    let as_of = c.shards.iter().map(|shard| shard.clock()).max().unwrap();
+    let vote = std::mem::take(&mut c.inboxes[0]);
+    c.inboxes[0].push_back(Input::Read {
+        scope: Scope::Snapshot(as_of),
+        run: Box::new(|_, _| None),
+    });
+    c.step(0, 1).unwrap();
+    assert_eq!(c.shards[0].waiting_reads(), 1);
+    drop(vote); // It gets lost.
+    c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
+    c.step(0, 1).unwrap();
+    assert_eq!((c.shards[0].waiting_reads(), c.rejected), (0, 1));
+    for shard in c.restored(as_of) {
+        assert!(rows_of(shard.state(), ROWS).is_empty());
+    }
 }

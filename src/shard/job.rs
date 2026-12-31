@@ -388,6 +388,7 @@ impl<S: Storage, T> Shard<S, T> {
                 let coordinator = match message {
                     PeerMessage::Prepare { .. }
                     | PeerMessage::Resolve { .. }
+                    | PeerMessage::Blocked { .. }
                     | PeerMessage::Ask { .. } => *from,
                     PeerMessage::Vote { .. }
                     | PeerMessage::Query { .. }
