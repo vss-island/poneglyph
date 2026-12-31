@@ -2822,6 +2822,8 @@ async fn errors_have_no_names_of_the_planner() {
         ("UPDATE lists SET a[1] = 2 b", "42601"),
         ("UPDATE lists SET a[1] = ()", "42601"),
         ("UPDATE lists SET a[1] = 1 LIMIT 1", "42601"),
+        // The client wrote this zero byte itself, so only the server leaves it out.
+        (r"SELECT U&'a\0000b'", "0A000"),
     ] {
         let (code, message) = failure(&client, sql).await;
         assert_eq!(code, expected, "{sql}");
