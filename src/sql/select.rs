@@ -827,7 +827,14 @@ fn fetch_for_names(
 ) -> Result<Vec<PartResult>, SqlError> {
     let mut rest = select.clone();
     let conditions = rest.filter.take().into_iter().flat_map(Expr::conditions);
-    let (here, there): (Vec<_>, Vec<_>) = conditions.partition(Expr::looks_up);
+    // One that can fail must not see a row that an earlier one leaves out, see `Select::add_conditions`.
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    for condition in conditions {
+        match condition.looks_up() || !here.is_empty() && !condition.cannot_fail() {
+            true => here.push(condition),
+            false => there.push(condition),
+        }
+    }
     rest.filter = Expr::all(here);
     let of_rows = rest.of_rows();
     let columns: BTreeSet<_> = of_rows.into_iter().flat_map(Expr::columns).collect();
@@ -1104,9 +1111,13 @@ pub(super) fn know(db: &Database, own: Option<&OwnRows>, function: CatalogFuncti
     if function.needs_tables() {
         return Known::System(system(db, own));
     }
-    if function == CatalogFunction::CurrentUser {
+    if function.is_user() {
         let numbers = own.and_then(|own| own.numbers.as_ref());
-        return numbers.map_or(Known::Nothing, |numbers| Known::User(numbers.user()));
+        let name = numbers.map(|numbers| match function {
+            CatalogFunction::SessionUser => numbers.session_user(),
+            _ => numbers.actor().name.as_str().into(),
+        });
+        return name.map_or(Known::Nothing, Known::User);
     }
     match own.and_then(|own| own.numbers.clone()) {
         Some(numbers) => {

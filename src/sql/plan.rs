@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{self, SetExpr, Statement as Sql};
 
-pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
+pub(crate) use alter::{AlterPlan, Altered, Constraint, Only, TableChange, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
 use comment::plan_comment;
@@ -27,6 +27,8 @@ use cursor::{plan_declare, with_cursors};
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use explain::{ExplainPlan, plan_explain};
+pub(crate) use grant::{GrantOn, GrantPlan, RightsChange, check_kind};
+use grant::{plan_default_rights, plan_grant, plan_revoke};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
 pub(crate) use operation::{Operation, OperationKind};
@@ -47,8 +49,8 @@ pub(crate) use truncate::TruncatePlan;
 use truncate::plan_truncate;
 pub(crate) use types::{TypeChange, TypePlan};
 use types::{plan_alter_type, plan_create_type};
-pub(crate) use user::{UserChange, UserPlan};
-use user::{plan_alter_user, plan_create_user};
+pub(crate) use user::{JoinOption, RoleName, UserChange, UserPlan};
+use user::{plan_alter_user, plan_create_user, plan_join, plan_leave};
 pub(crate) use view::ViewPlan;
 use view::plan_create_view;
 pub(super) use view::{check_view, parse_view};
@@ -64,6 +66,8 @@ use super::bind::{Aggregate, cast, name_of, split_name};
 use super::catalog::{Catalog, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::Expr;
+use super::needs::{self, Need};
+use super::rights::Rights;
 use super::sequence::NewSequence;
 use super::session::Prepared;
 use super::system::{CatalogFunction, Known, SchemaTable};
@@ -82,6 +86,7 @@ mod cursor;
 mod drop;
 mod explain;
 mod from;
+mod grant;
 mod index;
 mod operation;
 mod parse;
@@ -122,6 +127,7 @@ pub(crate) enum Plan {
     Drop(DropPlan),
     Truncate(TruncatePlan),
     User(UserPlan),
+    Grant(GrantPlan),
     Type(TypePlan),
     Alter(AlterPlan),
     /// `CREATE SEQUENCE` or `ALTER SEQUENCE`
@@ -151,6 +157,13 @@ pub(crate) enum Plan {
         change: SetChange,
         /// Only until the transaction ends.
         is_local: bool,
+    },
+    /// `SET ROLE`, or `SET SESSION AUTHORIZATION` if `is_session`. Without a name, it is the one who has connected again.
+    SetRole {
+        is_session: bool,
+        name: Option<String>,
+        is_local: bool,
+        tag: &'static str,
     },
     /// `SET CONSTRAINTS`. No names mean `ALL`.
     SetConstraints {
@@ -241,6 +254,22 @@ impl Plan {
         )
     }
 
+    /// Whether it changes something in the schema that is there already, which needs an owner instead of the rights in
+    /// [`needs`].
+    pub fn changes_a_definition(&self) -> bool {
+        match self {
+            Self::Alter(_)
+            | Self::Drop(_)
+            | Self::Truncate(_)
+            | Self::Comment(_)
+            | Self::CreateIndex(_) => true,
+            Self::Sequence(plan) => plan.alter.is_some(),
+            Self::Type(plan) => !matches!(plan, TypePlan::Create { .. }),
+            Self::Grant(plan) => matches!(plan.on, GrantOn::Named(..) | GrantOn::All(_)),
+            _ => false,
+        }
+    }
+
     /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
     pub fn alters_tables(&self) -> bool {
         match self {
@@ -256,6 +285,10 @@ impl Plan {
 fn plan_lock(lock: &ast::Lock, catalog: &Catalog) -> Result<Plan, SqlError> {
     for table in &lock.tables {
         check_maintained(Some(&table.name), &[], catalog)?;
+        let (schema, name) = split_name(&table.name)?;
+        if schema.is_none_or(|schema| schema == "public") && catalog.has(&name) {
+            needs::note(Need::of(&name, Rights::SELECT));
+        }
     }
     match lock.lock_mode {
         Some(ast::LockTableMode::AccessShare) => Ok(Plan::LockTable),
@@ -608,6 +641,11 @@ pub(crate) fn plan(
         } => plan_comment(*object_type, object_name, comment.as_ref()),
         Sql::CreateRole(create) => plan_create_user(create),
         Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
+        Sql::Grant(grant) => plan_grant(grant),
+        Sql::Revoke(revoke) => plan_revoke(revoke),
+        Sql::AlterDefaultPrivileges(alter) => plan_default_rights(alter),
+        Sql::GrantRole(grant) => plan_join(grant),
+        Sql::RevokeRole(revoke) => plan_leave(revoke),
         Sql::AlterTable(alter) => plan_alter_table(alter, catalog),
         Sql::CreateSequence {
             temporary: false,

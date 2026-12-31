@@ -15,14 +15,17 @@ use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
+use super::about::About;
+use super::actor::Actor;
 use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
-use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
 use super::plan::{FIRST_ISOLATION, ISOLATION};
-use super::settings::{Settings, checked, late_isolation, no_setting};
+use super::rights::{Kind, Rights, Role};
+use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
+use super::user::Users;
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
@@ -56,7 +59,7 @@ pub(crate) struct Sequence {
     pub is_of_column: bool,
     pub ty: Type,
     pub options: Options,
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
     /// Its row, see [`State`].
     rows: Arc<Table>,
 }
@@ -104,10 +107,10 @@ impl Options {
 
 /// The last number that somebody took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct State {
-    last: i64,
+pub(crate) struct State {
+    pub last: i64,
     /// False if `last` is still to come, as after `setval(…, false)`.
-    is_called: bool,
+    pub is_called: bool,
 }
 
 /// Numbers that somebody has taken.
@@ -144,7 +147,7 @@ impl Sequence {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         Self {
             number,
@@ -155,7 +158,7 @@ impl Sequence {
             is_of_column: new.ty.is_none(),
             ty,
             options: new.options,
-            comments: new.comments,
+            about: new.about,
             rows: Arc::new(rows),
         }
     }
@@ -415,7 +418,14 @@ impl Database {
 
 /// What a connection knows about sequences, and who it is.
 pub(crate) struct Numbers {
-    user: OnceLock<Arc<str>>,
+    /// Who has connected. The role stays the same if somebody gives it another name.
+    user: Mutex<(Arc<str>, Option<Role>)>,
+    /// The name of the one that `SET SESSION AUTHORIZATION` has chosen.
+    session_user: Mutex<Option<Arc<str>>>,
+    /// Whom the statement runs for.
+    actor: Mutex<Arc<Actor>>,
+    /// The rights that count now, if the transaction has its own list of tables. That can have older ones.
+    rights: Mutex<Option<Arc<Catalog>>>,
     db: Arc<Database>,
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
@@ -516,7 +526,10 @@ fn schemas_in(path: &str) -> Vec<&'static str> {
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
-            user: OnceLock::new(),
+            user: Mutex::new((USER.into(), Some(Role::FIRST))),
+            session_user: Mutex::default(),
+            actor: Mutex::new(Actor::first().into()),
+            rights: Mutex::default(),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
@@ -604,11 +617,23 @@ impl Numbers {
         std::mem::take(&mut lock(&self.settings).changes)
     }
 
+    /// One of the settings that only show who the client is.
+    pub fn shown_role(&self, name: &str) -> String {
+        match name {
+            SESSION_USER => self.session_user().to_string(),
+            _ if self.actor().is_superuser() => "on".into(),
+            _ => "off".into(),
+        }
+    }
+
     fn call_setting(&self, args: &[Value]) -> Result<Value, SqlError> {
         let [Value::Text(name), rest @ ..] = args else {
             return Err(SqlError::new("22004", "SET requires parameter name"));
         };
         let name = name.to_lowercase();
+        if [SESSION_USER, IS_SUPERUSER].contains(&name.as_str()) && rest.len() < 2 {
+            return Ok(Value::Text(self.shown_role(&name)));
+        }
         let mut shown = lock(&self.settings);
         if let [value, is_local] = rest {
             let value = match value {
@@ -657,12 +682,65 @@ impl Numbers {
     }
 
     /// Whoever has connected. This can only be said once.
-    pub fn set_user(&self, name: &str) {
-        let _ = self.user.set(name.into());
+    pub fn set_user(&self, name: &str, role: Option<Role>) {
+        *lock(&self.user) = (name.into(), role);
     }
 
+    /// The one that has connected, whatever `SET ROLE` says.
     pub fn user(&self) -> Arc<str> {
-        self.user.get().cloned().unwrap_or_else(|| USER.into())
+        lock(&self.user).0.clone()
+    }
+
+    /// The role of [`Self::user`].
+    pub fn user_role(&self, users: &Users) -> Role {
+        let (name, role) = &*lock(&self.user);
+        role.or_else(|| users.role(name)).unwrap_or(Role::NOBODY)
+    }
+
+    /// Looks whether the user has got another name.
+    pub fn renew_user(&self, users: &Users) {
+        let mut user = lock(&self.user);
+        if let Some(name) = user.1.and_then(|role| users.known_name(role))
+            && *user.0 != *name
+        {
+            user.0 = name.into();
+        }
+    }
+
+    /// The same, but `SET SESSION AUTHORIZATION` counts.
+    pub fn session_user(&self) -> Arc<str> {
+        let chosen = lock(&self.session_user).clone();
+        chosen.unwrap_or_else(|| self.user())
+    }
+
+    /// Whom `SET SESSION AUTHORIZATION` has chosen.
+    pub fn set_session_user(&self, name: Option<&str>) {
+        let mut known = lock(&self.session_user);
+        if known.as_deref() != name {
+            *known = name.map(Into::into);
+        }
+    }
+
+    pub fn actor(&self) -> Arc<Actor> {
+        lock(&self.actor).clone()
+    }
+
+    pub fn set_actor(&self, actor: Arc<Actor>) {
+        *lock(&self.actor) = actor;
+    }
+
+    /// See [`OwnRows::rights`](super::change::OwnRows::rights).
+    pub fn set_rights(&self, rights: Option<Arc<Catalog>>) {
+        *lock(&self.rights) = rights;
+    }
+
+    /// Fails unless the client has one of these rights on a sequence.
+    fn check_rights(&self, sequence: &Sequence, any: Rights) -> Result<(), SqlError> {
+        let rights = lock(&self.rights).clone();
+        let newest = rights.as_ref().and_then(|r| r.sequence(sequence.number));
+        let access = &newest.map_or(&sequence.about, |s| &s.about).access;
+        let actor = self.actor();
+        actor.check(access, Kind::Sequence, any, "sequence", &sequence.name)
     }
 
     pub fn set_read_only(&self, is_read_only: bool) {
@@ -756,6 +834,19 @@ impl Numbers {
                     CatalogFunction::Cancel => Reason::Canceled,
                     _ => Reason::Terminated,
                 };
+                if let Some(role) = self.db.clients.user_of(*number) {
+                    let (actor, users) = (self.actor(), &catalog.users);
+                    let may = actor.is_superuser()
+                        || actor.roles.contains(&role) && !users.is_superuser(role);
+                    if !may {
+                        let what = match function {
+                            CatalogFunction::Cancel => "cancel query",
+                            _ => "terminate process",
+                        };
+                        let message = format!("permission denied to {what}");
+                        return Err(SqlError::new(code::DENIED, message));
+                    }
+                }
                 return Ok(Value::Bool(self.db.clients.interrupt(*number, reason)));
             }
             _ => {}
@@ -764,6 +855,9 @@ impl Numbers {
             let last = lock(&self.session).last;
             let message = "lastval is not yet defined in this session";
             let last = last.ok_or_else(|| SqlError::new(code::NOT_POSSIBLE_NOW, message))?;
+            if let Some(sequence) = catalog.all_sequences().find(|s| s.number == last.0) {
+                self.check_rights(sequence, Rights::USAGE.and(Rights::SELECT))?;
+            }
             return Ok(Value::Int(last.1));
         };
         let Value::Int(oid) = *oid else {
@@ -771,6 +865,15 @@ impl Numbers {
         };
         let sequence = self.sequence(oid, catalog)?;
         let number = sequence.number;
+        let rights = match function {
+            CatalogFunction::NextNumber => Rights::USAGE.and(Rights::UPDATE),
+            CatalogFunction::SetNumber => Rights::UPDATE,
+            _ => Rights::USAGE.and(Rights::SELECT),
+        };
+        // An identity column takes its numbers for whoever may insert rows.
+        if args != [Value::Bool(true)] {
+            self.check_rights(&sequence, rights)?;
+        }
         let what = match function {
             CatalogFunction::NextNumber => "nextval()",
             CatalogFunction::SetNumber => "setval()",
@@ -800,23 +903,7 @@ impl Numbers {
                 last: *value,
                 is_called,
             };
-            sequence.check_inside(*value)?;
-            if !sequence.is_new {
-                self.db.set_number(&sequence, state)?;
-            }
-            let mut session = lock(&self.session);
-            if let Some((_, last)) = session.last.as_mut().filter(|(last, _)| *last == number)
-                && is_called
-            {
-                *last = *value;
-            }
-            if sequence.is_new {
-                let new = session.new.entry(number).or_default();
-                new.state = Some(state);
-                new.last = is_called.then_some(*value).or(new.last);
-            } else if is_called {
-                session.last_of.insert(number, *value);
-            }
+            self.set_number(&sequence, state)?;
             return Ok(Value::Int(*value));
         }
         let next = match sequence.is_new {
@@ -835,6 +922,29 @@ impl Numbers {
         };
         lock(&self.session).last = Some((number, next));
         Ok(Value::Int(next))
+    }
+
+    /// Runs `setval`, but for whoever may alter the sequence.
+    pub fn set_number(&self, sequence: &Arc<Sequence>, state: State) -> Result<(), SqlError> {
+        let (number, State { last, is_called }) = (sequence.number, state);
+        sequence.check_inside(last)?;
+        if !sequence.is_new {
+            self.db.set_number(sequence, state)?;
+        }
+        let mut session = lock(&self.session);
+        if let Some((_, known)) = session.last.as_mut().filter(|(of, _)| *of == number)
+            && is_called
+        {
+            *known = last;
+        }
+        if sequence.is_new {
+            let new = session.new.entry(number).or_default();
+            new.state = Some(state);
+            new.last = is_called.then_some(last).or(new.last);
+        } else if is_called {
+            session.last_of.insert(number, last);
+        }
+        Ok(())
     }
 
     fn sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
@@ -868,7 +978,7 @@ pub(crate) struct NewSequence {
     /// `None` for that of the column that it is made for, see [`Sequence::is_of_column`].
     pub ty: Option<Type>,
     pub options: Options,
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
 }
 
 /// Says that a definition is one of a sequence, see [`Listing`](super::catalog::Listing).
@@ -882,7 +992,7 @@ impl NewSequence {
             owner: sequence.owner.clone(),
             ty: (!sequence.is_of_column).then_some(sequence.ty),
             options: sequence.options,
-            comments: sequence.comments.clone(),
+            about: sequence.about.clone(),
         }
     }
 
@@ -892,7 +1002,7 @@ impl NewSequence {
             owner: Some(Owner { table, column }),
             ty: None,
             options,
-            comments: Arc::default(),
+            about: Arc::default(),
         }
     }
 
@@ -934,11 +1044,11 @@ impl NewSequence {
             Value::Bool(cycles),
         ];
         row.extend(self.ty.and_then(to_stored));
-        self.comments.encode(encode_row(&row))
+        self.about.encode(encode_row(&row))
     }
 
     pub fn decode(definition: &[u8]) -> Option<Self> {
-        let (comments, definition) = Comments::decode(definition)?;
+        let (about, definition) = About::decode(definition)?;
         let values = super::addition::load_row(definition)?;
         let [
             Value::Int(version),
@@ -982,7 +1092,7 @@ impl NewSequence {
                 max: optional(max)?,
                 cycles: *cycles,
             },
-            comments: Arc::new(comments),
+            about: Arc::new(about),
         })
     }
 }
@@ -996,7 +1106,7 @@ mod tests {
             owner: None,
             ty: Some(ty),
             options,
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         Sequence::new("s".into(), (TableNumber::new(2), 0), ty, new)
     }

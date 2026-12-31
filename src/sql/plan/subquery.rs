@@ -164,7 +164,17 @@ impl Select {
 
     /// Adds those conditions on the result that can be checked in this query. They have to be checked again
     /// outside, where the others are.
+    ///
+    /// A condition that can fail, such as `text::int = 1`, must not see a row that something else leaves out: its message would
+    /// show a value to somebody who may only read a view without that row. So it is only added if the other conditions here
+    /// are checked before it.
     pub fn add_conditions(&mut self, filter: Option<&Expr>) {
+        let is_last = self.joined.is_none() && self.subqueries.is_empty() && self.having.is_none();
+        self.add_conditions_if(filter, is_last);
+    }
+
+    /// The same, but only those that can't fail unless `can_fail`.
+    pub fn add_conditions_if(&mut self, filter: Option<&Expr>, mut can_fail: bool) {
         let mut rest: Vec<_> = filter.into_iter().collect();
         while let Some(condition) = rest.pop() {
             if let Expr::And(a, b) = condition {
@@ -173,7 +183,15 @@ impl Select {
             }
             let has_origin = |column| self.origin(column).is_some();
             // What has no columns can be something random, which would be computed for other rows.
-            if condition.columns().is_empty() || !condition.has_only(&has_origin) {
+            if condition.columns().is_empty()
+                || !condition.has_only(&has_origin)
+                || condition.has(Expr::is_random)
+            {
+                // It is only checked outside, so later than what follows it would be here.
+                can_fail = false;
+                continue;
+            }
+            if !can_fail && !condition.cannot_fail() {
                 continue;
             }
             let mut condition = condition.clone();
@@ -182,9 +200,7 @@ impl Select {
                     *index = self.origin(*index).expect("it has one");
                 }
             });
-            if !condition.has(Expr::is_random) {
-                self.add_condition(condition);
-            }
+            self.add_condition(condition);
         }
     }
 

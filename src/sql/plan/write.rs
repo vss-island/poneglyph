@@ -21,6 +21,8 @@ use crate::sql::bind::{
 use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
+use crate::sql::needs::{self, Need};
+use crate::sql::rights::Rights;
 use crate::sql::system::{CatalogFunction, Known, oid_of};
 use crate::sql::value::{Type, Value};
 
@@ -109,6 +111,8 @@ pub(super) fn plan_insert(
     let defaults: Vec<Expr> = all.map(|index| default_value(&table, index)).collect();
     let mut query = Select::nothing();
     let mut rows = None;
+    // How many columns the statement has values for.
+    let mut count = 0;
     let values = insert.source.as_ref().map(|source| (source, &*source.body));
     if let Some((source, SetExpr::Values(values))) = values {
         let mut blank = blank_query("VALUES (1)");
@@ -120,6 +124,7 @@ pub(super) fn plan_insert(
         for values in &values.rows {
             let values = &values.content;
             check_count(values.len())?;
+            count = count.max(values.len());
             let mut row = defaults.clone();
             for (value, index) in values.iter().zip(&targets) {
                 if is_default(value) {
@@ -141,6 +146,7 @@ pub(super) fn plan_insert(
         let types: Vec<_> = targets.iter().map(|i| table.columns[*i].ty).collect();
         let source = plan_source(source, tables, binder.params, binder.around, &types)?;
         check_count(source.columns.len())?;
+        count = source.columns.len();
         query.output = defaults;
         for (position, (from, index)) in source.columns.iter().zip(&targets).enumerate() {
             let value = Typed {
@@ -226,6 +232,33 @@ pub(super) fn plan_insert(
             Some(returning)
         }
     };
+    // The others get their defaults.
+    targets.truncate(count);
+    if targets.is_empty() {
+        targets = (0..table.columns.len()).collect();
+    }
+    needs::note(Need {
+        columns: targets,
+        is_any: count == 0,
+        ..Need::of(&table.name, Rights::INSERT)
+    });
+    let is_read = |e: &Expr| e.columns().iter().any(|i| *i < table.columns.len());
+    let mut reads = returning.iter().flat_map(|r| &r.output).any(is_read);
+    // It looks for a row with these values.
+    reads |= matches!(
+        &on_conflict,
+        OnConflict::Skip(Conflict::Key | Conflict::Unique(_))
+    );
+    if let OnConflict::Update { set, .. } = &on_conflict {
+        reads = true;
+        needs::note(Need {
+            columns: set.iter().map(|(target, _)| *target).collect(),
+            ..Need::of(&table.name, Rights::UPDATE)
+        });
+    }
+    if reads {
+        needs::note(Need::of(&table.name, Rights::SELECT));
+    }
     query.subqueries = binder.subqueries;
     Ok(Insert {
         table,
@@ -527,7 +560,9 @@ fn plan_change(
     if !from.joins.is_empty() {
         return Err(unsupported_clause(from));
     }
-    let (relation, name) = plan_table(&from.relation, &Tables::new(tables.catalog))?;
+    // Whether it has to be readable is only clear at the end.
+    let (found, _) = needs::collect(|| plan_table(&from.relation, &Tables::new(tables.catalog)));
+    let (relation, name) = found?;
     let Relation::Table(table) = relation else {
         let message = format!("cannot change \"{}\"", relation.name());
         return Err(SqlError::new(code::UNSUPPORTED, message));
@@ -567,6 +602,24 @@ fn plan_change(
             false => Expr::Const(Value::Null),
         }));
     }
+    needs::note(match &set {
+        Some(set) => Need {
+            columns: set.iter().map(|(target, _)| *target).collect(),
+            ..Need::of(&table.name, Rights::UPDATE)
+        },
+        None => Need::of(&table.name, Rights::DELETE),
+    });
+    let own = first..first + count;
+    let values = set.iter().flatten().map(|(_, value)| value);
+    let shown = returning.iter().flat_map(|returning| &returning.output);
+    let for_subqueries = binder.subqueries.iter().flat_map(|subquery| &subquery.args);
+    let used = values.chain(&filter).chain(shown).chain(for_subqueries);
+    if used
+        .flat_map(Expr::columns)
+        .any(|column| own.contains(&column))
+    {
+        needs::note(Need::of(&table.name, Rights::SELECT));
+    }
     Ok(Change {
         rows: Select {
             output,
@@ -585,9 +638,11 @@ fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
-fn next_number(of: Option<TableNumber>) -> Expr {
+/// `is_own` says that the column is an identity, so that nobody needs a right on its sequence.
+fn next_number(of: Option<TableNumber>, is_own: bool) -> Expr {
     let oid = of.map_or(Value::Null, |number| Value::Int(oid_of(number)));
-    let args = vec![Expr::Const(oid)];
+    let mut args = vec![Expr::Const(oid)];
+    args.extend(is_own.then_some(Expr::Const(Value::Bool(true))));
     Expr::Catalog(CatalogFunction::NextNumber, args, Known::default())
 }
 
@@ -608,11 +663,14 @@ pub(crate) fn default_value(table: &Table, index: usize) -> Expr {
         Some(Default::Computed(_, value)) => value.clone(),
         Some(Default::Number(_)) => {
             let sequence = table.sequence_of(index);
-            next_number(sequence.map(|sequence| sequence.number))
+            next_number(
+                sequence.map(|sequence| sequence.number),
+                column.identity().is_some(),
+            )
         }
         Some(Default::Sequence(_, number)) => match column.ty {
-            Type::Int2 | Type::Int4 | Type::Int8 => next_number(*number),
-            ty => Expr::Cast(next_number(*number).into(), Type::Int8, ty),
+            Type::Int2 | Type::Int4 | Type::Int8 => next_number(*number, false),
+            ty => Expr::Cast(next_number(*number, false).into(), Type::Int8, ty),
         },
     }
 }

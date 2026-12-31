@@ -577,6 +577,33 @@ impl Expr {
         }
     }
 
+    /// Whether it can be computed for every row.
+    pub fn cannot_fail(&self) -> bool {
+        let all = |parts: &[Self]| parts.iter().all(Self::cannot_fail);
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Column(_) => true,
+            Self::Cast(e, Type::Int2, Type::Int4 | Type::Int8 | Type::Numeric)
+            | Self::Cast(e, Type::Int4, Type::Int8 | Type::Numeric)
+            | Self::Cast(e, Type::Int8, Type::Numeric)
+            | Self::Not(e)
+            | Self::IsNull(e)
+            | Self::InSet(e, _) => e.cannot_fail(),
+            Self::Compare(_, a, b) | Self::And(a, b) | Self::Or(a, b) | Self::IsSame(a, b) => {
+                a.cannot_fail() && b.cannot_fail()
+            }
+            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.cannot_fail()),
+            Self::In(e, items) => e.cannot_fail() && all(items),
+            Self::Row(items) => all(items),
+            Self::Like { text, pattern, .. } => {
+                // A backslash at the end of a pattern is an error.
+                let is_simple =
+                    matches!(&**pattern, Self::Const(Value::Text(p)) if !p.contains('\\'));
+                is_simple && text.cannot_fail()
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this or something in it is what `f` looks for.
     pub fn has(&self, f: impl Fn(&Self) -> bool) -> bool {
         let mut found = false;

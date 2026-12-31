@@ -5,14 +5,15 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Constraint, DATABASE, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of,
-    quoted,
+    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of, quoted,
 };
 use crate::sql::USER;
-use crate::sql::catalog::{Catalog, DATABASE_NAME};
+use crate::sql::catalog::Catalog;
 use crate::sql::enums::Id;
 use crate::sql::error::{SqlError, code};
+use crate::sql::rights::Role;
 use crate::sql::sequence::{Numbers, Sequence};
+use crate::sql::user::no_user;
 use crate::sql::value::Value;
 
 /// What Postgres calls the encoding.
@@ -32,6 +33,8 @@ pub(crate) enum CatalogFunction {
     TypeOrNull,
     SchemaName,
     SchemaNamed,
+    RoleTitle,
+    RoleNamed,
     /// Whether a table or an index is found without its schema. `pg_table_is_visible`
     IsVisible,
     /// `pg_get_indexdef`, also with the number of a column.
@@ -62,8 +65,10 @@ pub(crate) enum CatalogFunction {
     LastNumber,
     /// `current_user`
     CurrentUser,
-    /// `has_table_privilege` and similar: what is asked for, and whether the first argument is a user.
-    HasPrivilege(Privilege, bool),
+    /// The one that has connected, whatever `SET ROLE` says.
+    SessionUser,
+    /// `has_table_privilege` and similar. The first argument is a user.
+    HasPrivilege(Privilege),
     /// `current_setting`
     Setting,
     /// `set_config`
@@ -118,7 +123,7 @@ impl Privilege {
     }
 
     /// The names of what one can do with it.
-    fn names(self) -> &'static [&'static str] {
+    pub(super) fn names(self) -> &'static [&'static str] {
         match self {
             Self::Table => &[
                 "select",
@@ -135,26 +140,6 @@ impl Privilege {
             Self::Database => &["create", "connect", "temporary", "temp"],
             Self::Role => &["usage", "member", "set"],
         }
-    }
-
-    /// Refuses a list of privileges with one that there isn't.
-    fn check(self, list: &str) -> Result<(), SqlError> {
-        for asked in list.split(',') {
-            let asked = asked.trim();
-            let lower = asked.to_ascii_lowercase();
-            let known = self.names().iter().any(|name| {
-                lower.strip_prefix(name).is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest == " with grant option"
-                        || (self == Self::Role && rest == " with admin option")
-                })
-            });
-            if !known {
-                let message = format!("unrecognized privilege type: \"{asked}\"");
-                return Err(SqlError::new(code::INVALID_PARAMETER, message));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -202,7 +187,12 @@ impl CatalogFunction {
 
     /// Whether it needs [`Known::System`].
     pub fn needs_tables(self) -> bool {
-        !self.is_about_session() && self != Self::CurrentUser
+        !self.is_about_session() && !self.is_user()
+    }
+
+    /// Whether it is only the name of a role.
+    pub fn is_user(self) -> bool {
+        matches!(self, Self::CurrentUser | Self::SessionUser)
     }
 
     /// Whether it changes something, so that each call counts.
@@ -243,7 +233,7 @@ impl CatalogFunction {
                 _ => Err(unknown()),
             };
         }
-        if self == Self::CurrentUser {
+        if self.is_user() {
             return match known {
                 Known::User(name) => text(name.to_string()),
                 _ => Err(unknown()),
@@ -252,7 +242,11 @@ impl CatalogFunction {
         match (self, args) {
             // This is how Postgres shows that there is nothing.
             (
-                Self::RelationName | Self::TypeName | Self::SchemaName | Self::FunctionName,
+                Self::RelationName
+                | Self::TypeName
+                | Self::SchemaName
+                | Self::FunctionName
+                | Self::RoleTitle,
                 [Value::Int(0)],
             ) => text("-".into()),
             (Self::FunctionName, [Value::Int(oid)]) => number(oid),
@@ -263,10 +257,7 @@ impl CatalogFunction {
                 Ok(Value::Int(oid))
             }
             (Self::DefaultPrivileges, [Value::Text(kind), Value::Int(owner)]) => {
-                let owner = match system()?.users.get(owner) {
-                    Some(name) => quoted(name),
-                    None => owner.to_string(),
-                };
+                let owner = quoted(&system()?.users.name_of(Role::with_oid(*owner)));
                 default_privileges(kind, &owner)
             }
             (Self::RelationName, [Value::Int(oid)]) => match system()?.relations.get(oid) {
@@ -319,6 +310,25 @@ impl CatalogFunction {
                 let message = || format!("schema \"{name}\" does not exist");
                 let (oid, _) = found.ok_or_else(|| SqlError::new("3F000", message()))?;
                 Ok(Value::Int(*oid))
+            }
+            (Self::RoleTitle, [Value::Int(oid)]) => {
+                let users = &system()?.users;
+                let found = users.roles().find(|(role, _)| role.oid() == *oid);
+                match found {
+                    Some((_, name)) => text(quoted(name)),
+                    None => number(oid),
+                }
+            }
+            (Self::RoleNamed, [Value::Text(name)]) => {
+                if let Some(oid) = oid_in(name) {
+                    return Ok(Value::Int(oid));
+                }
+                let parts = split_names(name).unwrap_or_default();
+                let [name] = &parts[..] else {
+                    return Err(SqlError::new(code::INVALID_NAME, "invalid name syntax"));
+                };
+                let role = system()?.users.role(name).ok_or_else(|| no_user(name))?;
+                Ok(Value::Int(role.oid()))
             }
             (Self::IsVisible, [Value::Int(oid)]) => {
                 let listed = system()?.relations.get(oid);
@@ -409,10 +419,10 @@ impl CatalogFunction {
                 })
             }
             (Self::RoleName, [Value::Int(OWNER)]) => text(USER.into()),
-            (Self::RoleName, [Value::Int(oid)]) if let Some(name) = system()?.users.get(oid) => {
-                text(name.clone())
+            (Self::RoleName, [Value::Int(oid)]) => {
+                let name = system()?.users.known_name(Role::with_oid(*oid));
+                text(name.map_or_else(|| format!("unknown (OID={oid})"), Into::into))
             }
-            (Self::RoleName, [Value::Int(oid)]) => text(format!("unknown (OID={oid})")),
             (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
             (Self::EncodingName, [Value::Int(_)]) => text(String::new()),
             (Self::SequenceOf, [Value::Text(table), Value::Text(column)]) => {
@@ -422,12 +432,12 @@ impl CatalogFunction {
                 }
             }
             (Self::PrettySize, [Value::Int(size)]) => text(pretty_size(*size)),
-            (Self::HasPrivilege(what, has_user), args) => {
+            (Self::HasPrivilege(what), args) => {
                 let (privilege, args) = args.split_last().expect("it has some");
                 let Value::Text(privilege) = privilege else {
                     unreachable!("a privilege {privilege:?}");
                 };
-                system()?.has_privilege(what, has_user, args, privilege)
+                system()?.has_privilege(what, args, privilege)
             }
             (function, args) => unreachable!("{function:?} of {args:?}"),
         }
@@ -532,7 +542,7 @@ impl System {
         Some(self.relations.get(&oid)?.name())
     }
 
-    fn constraint_sql(&self, constraint: &Constraint) -> String {
+    pub(super) fn constraint_sql(&self, constraint: &Constraint) -> String {
         let end = |is_valid| if is_valid { "" } else { " NOT VALID" };
         match constraint {
             Constraint::Key(index) => match self.index(*index) {
@@ -574,86 +584,6 @@ impl System {
                 )
             }
         }
-    }
-}
-
-impl System {
-    /// Whether a user has a right. Every user may do everything, so this is about whether there is such a thing. It is
-    /// null for the number of something that isn't there.
-    fn has_privilege(
-        &self,
-        what: Privilege,
-        has_user: bool,
-        args: &[Value],
-        privilege: &str,
-    ) -> Result<Value, SqlError> {
-        let user_exists = |user: &Value| match user {
-            Value::Text(name) if self.users.values().any(|known| known == name) => Ok(true),
-            Value::Text(name) => Err(crate::sql::user::no_user(name)),
-            Value::Int(oid) => Ok(self.users.contains_key(oid)),
-            other => unreachable!("a user {other:?}"),
-        };
-        let (users, object) = args.split_at(usize::from(has_user));
-        // It stands for all users, but it isn't one that others can be members of.
-        let is_public = |user: &Value| {
-            what != Privilege::Role
-                && (*user == Value::Int(0) || matches!(user, Value::Text(name) if name == "public"))
-        };
-        // Postgres says that a user who isn't there may do nothing.
-        let is_user = users
-            .iter()
-            .map(|user| Ok::<_, SqlError>(is_public(user) || user_exists(user)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let is_user = is_user.into_iter().all(|exists| exists);
-        let relation = |oid: &i64| self.relations.get(oid);
-        let exists = match (what, object) {
-            (Privilege::Table | Privilege::AnyColumn, [Value::Int(oid)]) => relation(oid).is_some(),
-            (Privilege::Sequence, [Value::Int(oid)]) => match relation(oid) {
-                Some(Listed::Sequence(_)) => true,
-                Some(other) => {
-                    let message = format!("\"{}\" is not a sequence", other.name());
-                    return Err(SqlError::new(code::WRONG_OBJECT, message));
-                }
-                None => false,
-            },
-            (Privilege::Column, [Value::Int(oid), column]) => match (relation(oid), column) {
-                (None, _) => false,
-                (Some(listed), Value::Int(n)) => {
-                    usize::try_from(*n).is_ok_and(|n| n > 0 && n <= listed.columns().len())
-                }
-                (Some(listed), Value::Text(name)) => {
-                    if !listed.columns().iter().any(|c| c.name == *name) {
-                        let of = listed.name();
-                        let message =
-                            format!("column \"{name}\" of relation \"{of}\" does not exist");
-                        return Err(SqlError::new(code::NO_COLUMN, message));
-                    }
-                    true
-                }
-                (_, other) => unreachable!("a column {other:?}"),
-            },
-            (Privilege::Schema, [Value::Int(oid)]) => SCHEMAS.iter().any(|(known, _)| known == oid),
-            (Privilege::Database, [Value::Int(oid)]) => *oid == DATABASE,
-            (Privilege::Database, [Value::Text(name)]) => {
-                if name != DATABASE_NAME {
-                    let message = format!("database \"{name}\" does not exist");
-                    return Err(SqlError::new("3D000", message));
-                }
-                true
-            }
-            (Privilege::Role, [role]) => {
-                user_exists(role)?;
-                // Everybody has all of them, also those that aren't there.
-                true
-            }
-            (what, object) => unreachable!("{what:?} of {object:?}"),
-        };
-        what.check(privilege)?;
-        Ok(if exists {
-            Value::Bool(is_user)
-        } else {
-            Value::Null
-        })
     }
 }
 

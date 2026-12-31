@@ -27,6 +27,7 @@
 - [Constraints](sql/constraints.md)
 - [Indexes](sql/indexes.md)
 - [Views](sql/views.md)
+- [Roles and rights](sql/roles.md)
 - [EXPLAIN](sql/explain.md)
 - [Settings and time limits](sql/settings.md)
 - [Error codes](sql/errors.md)

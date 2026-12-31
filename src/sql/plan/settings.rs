@@ -7,7 +7,7 @@ use super::parse::CONSTRAINTS;
 use crate::numbers::Time;
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
-use crate::sql::settings::checked;
+use crate::sql::settings::{ROLE, SESSION_USER, checked};
 
 /// What a `SET` or `RESET` changes.
 #[derive(Clone, Debug)]
@@ -22,6 +22,32 @@ pub(crate) enum SetChange {
 pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     let mut is_local = false;
     let (name, values) = match set {
+        ast::Set::SetRole {
+            context_modifier,
+            role_name,
+        } => {
+            return Ok(Plan::SetRole {
+                is_session: false,
+                name: role_name
+                    .as_ref()
+                    .map(name_of)
+                    .filter(|name| name != "none"),
+                is_local: *context_modifier == Some(ast::ContextModifier::Local),
+                tag: "SET",
+            });
+        }
+        ast::Set::SetSessionAuthorization(to) => {
+            use ast::SetSessionAuthorizationParamKind as To;
+            return Ok(Plan::SetRole {
+                is_session: true,
+                name: match &to.kind {
+                    To::Default => None,
+                    To::User(name) => Some(name_of(name)),
+                },
+                is_local: to.scope == ast::ContextModifier::Local,
+                tag: "SET",
+            });
+        }
         ast::Set::SingleAssignment {
             scope,
             hivevar: false,
@@ -103,6 +129,15 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             v => v.to_string(),
         })
         .collect();
+    if [ROLE, SESSION_USER].contains(&name.as_str()) && values.len() == 1 {
+        let is_none = is_default || (name == ROLE && values[0] == "none");
+        return Ok(Plan::SetRole {
+            is_session: name == SESSION_USER,
+            name: (!is_none).then(|| values[0].trim_matches('"').into()),
+            is_local,
+            tag: "SET",
+        });
+    }
     if values.len() > 1 && !["search_path", "datestyle"].contains(&name.as_str()) {
         let message = format!("SET {name} takes only one argument");
         return Err(SqlError::new(code::INVALID_PARAMETER, message));
@@ -123,13 +158,15 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
 pub(super) fn plan_reset(reset: &ast::Reset) -> Result<Plan, SqlError> {
     let change = match reset {
         ast::Reset::ALL => SetChange::All,
-        // Nobody can take another name.
-        ast::Reset::SessionAuthorization => return Ok(Plan::Accepted("RESET")),
+        ast::Reset::SessionAuthorization => return Ok(reset_role(true)),
         ast::Reset::ConfigurationParameter(name) => {
             let name = match split_name(name)? {
                 (None, name) => name,
                 (Some(schema), name) => format!("{schema}.{name}"),
             };
+            if [ROLE, SESSION_USER].contains(&name.as_str()) {
+                return Ok(reset_role(name == SESSION_USER));
+            }
             checked(&name, None)?;
             SetChange::Back(name)
         }
@@ -139,6 +176,15 @@ pub(super) fn plan_reset(reset: &ast::Reset) -> Result<Plan, SqlError> {
         change,
         is_local: false,
     })
+}
+
+fn reset_role(is_session: bool) -> Plan {
+    Plan::SetRole {
+        is_session,
+        name: None,
+        is_local: false,
+        tag: "RESET",
+    }
 }
 
 /// `SET CONSTRAINTS`, see [`CONSTRAINTS`].

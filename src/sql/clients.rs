@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::sync::Notify;
 
 use super::interrupt::{Interrupt, Reason};
+use super::rights::Role;
 
 /// The clients that have signed in, by the numbers that they know themselves by.
 #[derive(Default)]
@@ -23,6 +24,8 @@ struct Entry {
 pub(crate) struct Client {
     /// Once it has signed in.
     number: OnceLock<i32>,
+    /// The one that it has signed in as.
+    user: OnceLock<Role>,
     now: Mutex<Now>,
     is_terminated: AtomicBool,
     terminated: Notify,
@@ -43,8 +46,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Clients {
-    pub fn enter(&self, number: i32, key: Vec<u8>, client: Arc<Client>) {
+    pub fn enter(&self, number: i32, key: Vec<u8>, user: Role, client: Arc<Client>) {
         let _ = client.number.set(number);
+        let _ = client.user.set(user);
         lock(&self.0).insert(number, Entry { key, client });
     }
 
@@ -63,6 +67,13 @@ impl Clients {
         if let Some(client) = client {
             client.interrupt(Reason::Canceled);
         }
+    }
+
+    /// The user of a client.
+    pub fn user_of(&self, number: i64) -> Option<Role> {
+        let clients = lock(&self.0);
+        let client = &clients.get(&i32::try_from(number).ok()?)?.client;
+        client.user.get().copied()
     }
 
     /// Does the same for another client. Returns whether there is one with this number.
@@ -134,7 +145,7 @@ mod tests {
     fn only_what_runs_is_canceled() {
         let clients = Clients::default();
         let client = Arc::new(Client::default());
-        clients.enter(7, vec![1, 2], client.clone());
+        clients.enter(7, vec![1, 2], Role::FIRST, client.clone());
         // Nothing runs.
         clients.cancel(7, &[1, 2]);
         client.begin();

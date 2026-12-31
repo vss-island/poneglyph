@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::sql::catalog::Reference;
+use crate::sql::rights::Common;
+use crate::sql::system::number_of;
 use crate::types::RowRange;
 
 /// A number for a catalog that only this transaction has.
@@ -48,6 +50,7 @@ impl Open {
             | Source::Sequence(name)
             | Source::View(name) => name.as_str().into(),
             Source::User(name) => user::entry_name(name),
+            Source::Common => Common::ENTRY.into(),
             Source::Type(name) => enums::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
@@ -103,6 +106,7 @@ impl Open {
             Source::Sequence(_) => Source::Sequence(name.to_string()),
             Source::View(_) => Source::View(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
+            Source::Common => Source::Common,
             Source::Type(_) => Source::Type(enums::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
@@ -220,8 +224,12 @@ impl Open {
 
     /// If there are rows of new tables, says which numbers these must get. Returns the writes that can only be there
     /// already because of this: the rows, if another table has got the number, and tables that may not be somebody
-    /// else's, although it wouldn't matter otherwise.
-    pub(super) fn number_new_tables(&mut self, db: &Database) -> BTreeSet<usize> {
+    /// else's, although it wouldn't matter otherwise. `settings` are those that the client has afterwards.
+    pub(super) fn number_new_tables(
+        &mut self,
+        db: &Database,
+        settings: &Settings,
+    ) -> BTreeSet<usize> {
         let mut relied_on = BTreeSet::new();
         if !self.own.has_changed_tables() {
             return relied_on;
@@ -231,7 +239,17 @@ impl Open {
             Key::Row(key) => catalog.place_among_new(key.table).is_some(),
             _ => false,
         };
-        if !self.writes.writes.iter().any(is_new) {
+        // Other entries know a role by its number, and so does SET ROLE.
+        let chosen = [settings.chosen_role(), settings.chosen_session_role()];
+        let is_chosen = chosen.into_iter().flatten().any(|(_, role)| {
+            let number = number_of(role.oid());
+            number.is_some_and(|number| catalog.place_among_new(number).is_some())
+        });
+        // It can even have been dropped again, and then nobody else may get the number.
+        let has_role = is_chosen
+            || self.writes.len() > 1
+                && (self.sources.iter()).any(|source| matches!(source, Source::User(_)));
+        if !has_role && !self.writes.writes.iter().any(is_new) {
             // A table that was dropped again has only kept a number for the later ones.
             self.retain_writes(|_, write| {
                 !matches!(write, Write::CreateTable { definition, .. } if definition.is_empty())

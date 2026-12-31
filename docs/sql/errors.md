@@ -23,6 +23,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `42P01`, `42703`, `42883` | There is no such table, column or function. `42883` also comes if a function exists, but not for these types |
 | `42704`, `3B001` | There is no such setting, index, constraint or user, or no such savepoint |
 | `42P07`, `42701`, `42710` | There is a table or index, column, constraint, type or user with this name already |
+| `42501` | The user doesn't have the [right](roles.md) to do this |
+| `0LP01` | A `GRANT` gives a right that such a thing doesn't have, or makes a role a member of itself |
 | `42939` | A user can't have this name |
 | `42702`, `42725` | A name could mean several columns or functions. Put the table in front, or cast an argument |
 | `42803`, `42P20` | An aggregate or window function is where it can't be, or a column isn't in `GROUP BY` |

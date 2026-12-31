@@ -6,16 +6,17 @@ use std::sync::{Arc, OnceLock};
 use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
 
+use super::about::About;
 use super::addition::load_row;
-use super::comments::Comments;
 use super::enums::{self, Definition, ENUM_VERSION, Enum, Made, Types};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::interval::Interval;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
+use super::rights::{Access, Common, Role};
 use super::sequence::{FREE_SEQUENCE_VERSION, NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
-use super::user::{self, USER_VERSION, User, Users};
+use super::user::{self, USER_VERSIONS, User, Users};
 use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
 use super::view::{self, NewView, VIEW_VERSION, View};
 use crate::numbers::{RowPlace, TableNumber, Time};
@@ -79,7 +80,7 @@ pub(crate) struct Table {
     pub sequences: Vec<Arc<Sequence>>,
     /// The shards don't need them either.
     #[serde(skip)]
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
 }
 
 /// An index of a table. The shards keep it up to date, see `src/indexes.rs`.
@@ -191,7 +192,7 @@ impl Unique {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         Self {
             name: name.into(),
@@ -220,6 +221,7 @@ pub(crate) enum Listing {
     Index((TableNumber, Version), String, NewIndex),
     Sequence((TableNumber, Version), String, NewSequence),
     User(String, User),
+    Common(TableNumber, Common),
     View(Arc<View>),
     Type(Made),
 }
@@ -231,7 +233,7 @@ impl Listing {
         name: &str,
         definition: &[u8],
     ) -> Option<Self> {
-        let (comments, mut rest) = Comments::decode(definition)?;
+        let (about, mut rest) = About::decode(definition)?;
         let version = Value::load(&mut rest)?;
         if [SEQUENCE_VERSION, FREE_SEQUENCE_VERSION].contains(&match version {
             Value::Int(version) => version,
@@ -245,21 +247,21 @@ impl Listing {
             let view = View::new(number, redefined, name.into(), view);
             return Some(Self::View(Arc::new(view)));
         }
-        if version == Value::Int(USER_VERSION) {
+        if matches!(version, Value::Int(v) if USER_VERSIONS.contains(&v)) {
             let (name, user) = user::decode(number, name, definition)?;
             return Some(Self::User(name, user));
         }
+        if version == Value::Int(Common::VERSION) {
+            let common = Common::decode(definition).filter(|_| name == Common::ENTRY)?;
+            return Some(Self::Common(number, common));
+        }
         if version == Value::Int(ENUM_VERSION) {
-            let ty = Definition::decode(Comments::decode(definition)?.1)?;
+            let ty = Definition::decode(About::decode(definition)?.1)?;
             let is_named = enums::entry_name(&ty.name) == name.into();
             let entry = (number, redefined);
             let ty = ty.share();
-            let comments = Arc::new(comments);
-            return is_named.then_some(Self::Type(Made {
-                entry,
-                ty,
-                comments,
-            }));
+            let about = Arc::new(about);
+            return is_named.then_some(Self::Type(Made { entry, ty, about }));
         }
         let Value::Int(version) = version else {
             return None;
@@ -921,7 +923,7 @@ impl Table {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         }
     }
 
@@ -1104,8 +1106,8 @@ impl Table {
     /// Drops the other foreign keys, with their comments.
     pub fn keep_references(&mut self, is_kept: impl Fn(&Reference) -> bool) {
         for reference in self.references.extract_if(.., |r| !is_kept(r)) {
-            if self.comments.has(&reference.name) {
-                Arc::make_mut(&mut self.comments).forget(&reference.name);
+            if self.about.has(&reference.name) {
+                Arc::make_mut(&mut self.about).forget(&reference.name);
             }
         }
     }
@@ -1222,11 +1224,11 @@ impl Table {
                 put(Value::Array(to.collect()));
             }
         }
-        self.comments.encode(out.into())
+        self.about.encode(out.into())
     }
 
     pub fn decode(number: TableNumber, name: &str, definition: &[u8]) -> Option<Self> {
-        let (comments, mut input) = Comments::decode(definition)?;
+        let (about, mut input) = About::decode(definition)?;
         let input = &mut input;
         fn int(input: &mut &[u8]) -> Option<i64> {
             match Value::load(input)? {
@@ -1409,7 +1411,7 @@ impl Table {
             references,
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::new(comments),
+            about: Arc::new(about),
         });
         let checks = checks.into_iter().zip(are_checks_valid);
         let checks = checks.map(|((name, sql), is_valid)| {
@@ -1469,6 +1471,9 @@ pub(crate) struct Catalog {
     sequences: Sequences,
     views: BTreeMap<String, Arc<View>>,
     pub users: Users,
+    pub common: Common,
+    /// Its entry in the list, if there is one.
+    pub common_entry: Option<TableNumber>,
     pub types: Types,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
@@ -1478,6 +1483,8 @@ pub(crate) struct Catalog {
     referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
     /// How often the list of tables had changed, see [`changes`](crate::state::changes).
     pub changes: u64,
+    /// The same for the rights. Those of a transaction can be newer than its tables, see [`Self::with_rights_of`].
+    pub rights_as_of: u64,
     pub edition: Edition,
     /// All tables with an earlier time than this one are here.
     pub as_of: Time,
@@ -1588,6 +1595,7 @@ impl Catalog {
         let mut indexes = HashMap::new();
         let mut sequences = Sequences::default();
         let mut users = Users::default();
+        let (mut common, mut common_entry) = (Common::default(), None);
         let mut types = Types::default();
         let mut views = BTreeMap::new();
         // After TRUNCATE, a sequence can come before its table.
@@ -1612,6 +1620,7 @@ impl Catalog {
                     sequences.add(of, number, name, new, false)?;
                 }
                 Listing::User(name, user) => users.insert(name, user),
+                Listing::Common(number, new) => (common, common_entry) = (new, Some(number)),
                 Listing::Type(made) => types.insert(made),
                 Listing::View(view) => {
                     views.insert(view.name.clone(), view);
@@ -1630,8 +1639,11 @@ impl Catalog {
             sequences,
             views,
             users,
+            common,
+            common_entry,
             types,
             changes,
+            rights_as_of: changes,
             edition,
             list: [].into(),
             first_new: None,
@@ -1715,6 +1727,9 @@ impl Catalog {
                 new.sequences.fill_in(&mut new.tables);
             }
             Listing::User(name, user) => new.users.insert(name, user),
+            Listing::Common(number, common) => {
+                (new.common, new.common_entry) = (common, Some(number));
+            }
             Listing::Type(made) => new.types.insert(made),
             Listing::View(view) => {
                 new.views.insert(view.name.clone(), view);
@@ -1738,6 +1753,8 @@ impl Catalog {
     fn with_list(&self, list: Vec<state::Table>, view: u64) -> Result<Self, Error> {
         let mut new = Self::load(list, self.as_of)?;
         new.changes = self.changes;
+        // Those in the list are the ones from then.
+        new.rights_as_of = self.changes;
         new.edition.view = view;
         new.first_new = self.first_new;
         let is_new = |number: TableNumber| self.first_new.is_some_and(|first| number >= first);
@@ -1765,6 +1782,88 @@ impl Catalog {
         }
         new.referrers = referrers(&new.tables);
         Ok(new)
+    }
+
+    /// The same tables with the rights that others have changed meanwhile, or `None` if nobody has changed anything. This
+    /// one is of a transaction, and `newest` is the shared one.
+    ///
+    /// Without this, a transaction that makes a table would keep the rights from when it did. One that has changed something
+    /// older can't go on when this returns something, see [`Self::is_too_old`].
+    pub fn with_rights_of(&self, newest: &Self) -> Option<Self> {
+        if newest.changes == self.rights_as_of {
+            return None;
+        }
+        // Later numbers can stand for something else there.
+        let is_same = |number: TableNumber| self.place_among_new(number).is_none();
+        let mut new = self.clone();
+        new.rights_as_of = newest.changes;
+        new.system = OnceLock::new();
+        new.system_with_schemas = OnceLock::new();
+        let later = newest.users.all().filter(|(_, user)| !is_same(user.number));
+        let later: BTreeSet<_> = later.map(|(_, user)| Role::of(user.number)).collect();
+        new.users = Users::default();
+        for (name, user) in newest.users.all().filter(|(_, user)| is_same(user.number)) {
+            let mut user = user.clone();
+            user.forget(&later);
+            new.users.insert(name.into(), user);
+        }
+        for (name, user) in self.users.all().filter(|(_, user)| !is_same(user.number)) {
+            new.users.insert(name.into(), user.clone());
+        }
+        if self.common_entry.is_none_or(is_same) {
+            new.common.clone_from(&newest.common);
+            new.common.forget(&later);
+        }
+        let tables = newest.tables.values();
+        let mut rights: HashMap<_, _> = tables.map(|t| (t.number, &t.about.access)).collect();
+        let views = newest.views.values();
+        rights.extend(views.map(|v| (v.number, &v.new.about.access)));
+        let sequences = newest.sequences.by_number.values();
+        rights.extend(sequences.map(|s| (s.number, &s.about.access)));
+        let newer = |number, access: &Access| {
+            let newer = rights.get(&number).filter(|_| is_same(number))?;
+            if **newer == *access {
+                return None;
+            }
+            let mut newer = Access::clone(newer);
+            newer.forget(&later);
+            Some(newer)
+        };
+        for sequence in new.sequences.by_number.values_mut() {
+            if let Some(access) = newer(sequence.number, &sequence.about.access) {
+                Arc::make_mut(&mut Arc::make_mut(sequence).about).access = access;
+            }
+        }
+        for table in new.tables.values_mut() {
+            if let Some(access) = newer(table.number, &table.about.access) {
+                Arc::make_mut(&mut Arc::make_mut(table).about).access = access;
+            }
+            if !table.sequences.is_empty() {
+                for sequence in &mut Arc::make_mut(table).sequences {
+                    if let Some(newer) = new.sequences.by_number.get(&sequence.number) {
+                        sequence.clone_from(newer);
+                    }
+                }
+            }
+        }
+        for view in new.views.values_mut() {
+            if let Some(access) = newer(view.number, &view.new.about.access) {
+                Arc::make_mut(&mut Arc::make_mut(view).new.about).access = access;
+            }
+        }
+        new.referrers = referrers(&new.tables);
+        Some(new)
+    }
+
+    /// Whether the commit of a transaction that has changed `pending` will fail, because others have changed something as
+    /// well. This one is the transaction's own.
+    pub fn is_too_old(&self, newest: &Self, pending: &Pending) -> bool {
+        let is_old = |number: &TableNumber| self.place_among_new(*number).is_none();
+        let mut numbers = pending.dropped.iter().chain(pending.redefined.keys());
+        // Or both have made the entry with the rights on the schema.
+        let is_common_twice =
+            self.common_entry.is_some_and(|n| !is_old(&n)) && newest.common_entry.is_some();
+        newest.changes != self.changes && numbers.any(is_old) || is_common_twice
     }
 
     /// Which of the new tables and indexes this is, from 0, or `None` if it isn't new.
@@ -1821,6 +1920,49 @@ impl Catalog {
 
     pub fn all_sequences(&self) -> impl Iterator<Item = &Arc<Sequence>> {
         self.sequences.by_number.values()
+    }
+
+    /// All that have an owner, with what messages call them.
+    pub fn owned(&self) -> impl Iterator<Item = (String, &Access)> {
+        let title = |what: &str, name: &str| format!("{what} {name}");
+        let tables = self.tables.values();
+        let tables = tables.map(move |t| (title("table", &t.name), &t.about.access));
+        let views = self.views.values();
+        let views = views.map(move |v| (title("view", &v.name), &v.new.about.access));
+        let sequences = self.sequences.by_number.values();
+        let sequences = sequences.map(move |s| (title("sequence", &s.name), &s.about.access));
+        let types = self.types.all();
+        let types = types.map(move |t| (title("type", &t.ty.definition().name), &t.about.access));
+        let common = [
+            ("schema public".into(), &self.common.schema),
+            ("database".into(), &self.common.database),
+        ];
+        tables
+            .chain(views)
+            .chain(sequences)
+            .chain(types)
+            .chain(common)
+    }
+
+    /// What keeps a role from being dropped.
+    pub fn uses_of(&self, role: Role) -> Vec<String> {
+        let mut found = Vec::new();
+        for (title, access) in self.owned() {
+            if access.owner == role {
+                found.push(format!("owner of {title}"));
+            } else if access.roles().contains(&role) {
+                found.push(format!("privileges for {title}"));
+            }
+        }
+        found.sort();
+        let defaults = self.common.defaults.iter();
+        let mut defaults = defaults.filter(|((owner, ..), acl)| {
+            *owner == role || acl.0.iter().any(|g| [g.to, g.by].contains(&role))
+        });
+        if defaults.next().is_some() {
+            found.push("default privileges".into());
+        }
+        found
     }
 
     pub fn table(&self, name: &str) -> Option<&Arc<Table>> {
@@ -1964,7 +2106,7 @@ mod tests {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));

@@ -36,3 +36,7 @@ schemas whose names start with `poneglyph_test_`.
 
 In the answers, `NULL` is null, and a text that is empty or has a space in it is in quotes. When a bug
 is fixed, add the statement that showed it.
+
+Roles belong to a whole Postgres, and rights on a schema to `public`, so the scripts about them (`rights.slt`,
+`roles.slt` and `default_rights.slt` in `poneglyph/`) don't run there with the others. Their answers were compared by hand
+with those of a Postgres 16 database with nothing else in it, whose first user has another name.

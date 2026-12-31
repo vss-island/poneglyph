@@ -74,6 +74,8 @@ pub enum Named {
     Schema,
     /// `regproc`. No function has a number here.
     Function,
+    /// `regrole`
+    Role,
 }
 
 /// The type of what is in an array.
@@ -182,6 +184,7 @@ impl Type {
             Self::Named(Named::Relation) => "regclass",
             Self::Named(Named::Type) => "regtype",
             Self::Named(Named::Schema) => "regnamespace",
+            Self::Named(Named::Role) => "regrole",
             Self::Named(Named::Function) => "regproc",
             Self::Vector(element) if element.ty() == Self::Oid => "oidvector",
             Self::Vector(_) => "int2vector",
@@ -243,6 +246,7 @@ impl Type {
             Self::Named(Named::Relation) => (2205, 2210),
             Self::Named(Named::Type) => (2206, 2211),
             Self::Named(Named::Schema) => (4089, 4090),
+            Self::Named(Named::Role) => (4096, 4097),
             Self::Named(Named::Function) => (24, 1008),
             Self::Json => (114, 199),
             Self::Jsonb => (3802, 3807),
@@ -278,7 +282,14 @@ impl Type {
             30 => return Self::Oid.vector(),
             _ => {}
         }
-        let named = [Named::Relation, Named::Type, Named::Schema, Named::Function].map(Self::Named);
+        let named = [
+            Named::Relation,
+            Named::Type,
+            Named::Schema,
+            Named::Function,
+            Named::Role,
+        ];
+        let named = named.map(Self::Named);
         let mut types = Self::ELEMENTS.into_iter().chain(named);
         types.find_map(|ty| match ty.numbers() {
             (own, _) if own == oid => Some(ty),

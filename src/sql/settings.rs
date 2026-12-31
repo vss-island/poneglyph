@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::error::{SqlError, code};
+use super::rights::Role;
 
 /// Settings with the value that they have at first. For most, this is the only one.
-const SETTINGS: [(&str, &str); 30] = [
+const SETTINGS: [(&str, &str); 33] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -40,8 +41,23 @@ const SETTINGS: [(&str, &str); 30] = [
     // psql asks before it makes a text of a new password.
     ("password_encryption", "scram-sha-256"),
     ("server_version_num", "160000"),
+    // These are about who the client is, see `is_role`.
+    (ROLE, "none"),
+    (SESSION_USER, ""),
+    (IS_SUPERUSER, "on"),
     ("server_version", crate::sql::SERVER_VERSION),
 ];
+
+/// Whom the statements run for, if that isn't the one who has connected.
+pub(crate) const ROLE: &str = "role";
+/// Who has connected, or what `SET SESSION AUTHORIZATION` says.
+pub(crate) const SESSION_USER: &str = "session_authorization";
+pub(crate) const IS_SUPERUSER: &str = "is_superuser";
+
+/// Whether only `SET ROLE` and `SET SESSION AUTHORIZATION` can change it, which look whether that is allowed.
+pub(crate) fn is_role(name: &str) -> bool {
+    [ROLE, SESSION_USER, IS_SUPERUSER].contains(&name)
+}
 
 /// Whether a `COPY` commits what it has read from time to time, if it isn't in a transaction.
 pub(crate) const COPY_IN_PARTS: &str = "poneglyph.copy_in_parts";
@@ -78,7 +94,7 @@ pub(crate) fn is_fixed(name: &str) -> bool {
         "transaction_isolation",
         "default_transaction_isolation",
     ];
-    setting(name).is_some() && !has_words.contains(&name) && !is_kept(name)
+    setting(name).is_some() && !is_role(name) && !has_words.contains(&name) && !is_kept(name)
 }
 
 pub(crate) fn late_isolation() -> SqlError {
@@ -93,7 +109,12 @@ pub(crate) fn no_setting(name: &str) -> SqlError {
 
 /// What a connection has set. Clones share it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Settings(Option<Arc<BTreeMap<String, String>>>);
+pub(crate) struct Settings {
+    set: Option<Arc<BTreeMap<String, String>>>,
+    /// The roles that [`ROLE`] and [`SESSION_USER`] name. Somebody else can get such a name later.
+    role: Option<Role>,
+    session_role: Option<Role>,
+}
 
 /// The most bytes of all names and values, because a client can make up names such as `shop.user`.
 const MAX_SIZE: usize = 64 << 10;
@@ -110,18 +131,18 @@ impl Settings {
 
     /// Whether a transaction that begins to read now sees everything as of one time.
     pub fn is_repeatable(&self) -> bool {
-        self.0.is_some() && self.get("transaction_isolation") == Some("repeatable read")
+        self.set.is_some() && self.get("transaction_isolation") == Some("repeatable read")
     }
 
     /// The same, but only if the connection has set it.
     pub fn get_set(&self, name: &str) -> Option<&str> {
-        self.0.as_ref()?.get(name).map(String::as_str)
+        self.set.as_ref()?.get(name).map(String::as_str)
     }
 
     /// Takes a value that comes from [`checked`].
     pub fn set(&mut self, name: &str, value: Option<&str>) -> Result<(), SqlError> {
         // Without what this replaces.
-        let others = self.0.iter().flat_map(|all| all.iter());
+        let others = self.set.iter().flat_map(|all| all.iter());
         let others = others.filter(|(other, _)| *other != name);
         let size: usize = others.map(|(name, value)| name.len() + value.len()).sum();
         if value.is_some_and(|value| size + name.len() + value.len() > MAX_SIZE) {
@@ -134,17 +155,58 @@ impl Settings {
 
     /// The same for what [`Self::set`] has accepted before.
     pub fn keep(&mut self, name: &str, value: Option<&str>) {
-        let mut all = self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default();
+        let mut all = self
+            .set
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
         match value {
             Some(value) => all.insert(name.into(), value.into()),
             None => all.remove(name),
         };
-        self.0 = (!all.is_empty()).then(|| Arc::new(all));
+        self.set = (!all.is_empty()).then(|| Arc::new(all));
+    }
+
+    /// Whom `SET ROLE` has chosen, or `SET SESSION AUTHORIZATION`.
+    pub fn chosen_role(&self) -> Option<(&str, Role)> {
+        let role = self.get_set(ROLE).zip(self.role);
+        role.or_else(|| self.chosen_session_role())
+    }
+
+    /// Whom `SET SESSION AUTHORIZATION` has chosen.
+    pub fn chosen_session_role(&self) -> Option<(&str, Role)> {
+        self.get_set(SESSION_USER).zip(self.session_role)
+    }
+
+    /// Takes the name and the number of a role that the client may be.
+    pub fn choose_role(
+        &mut self,
+        is_session: bool,
+        chosen: Option<(&str, Role)>,
+    ) -> Result<(), SqlError> {
+        let (name, role) = chosen.unzip();
+        if is_session {
+            self.set(SESSION_USER, name)?;
+            self.session_role = role;
+            // It ends what `SET ROLE` has said.
+            self.set(ROLE, None)?;
+            self.role = None;
+        } else {
+            self.set(ROLE, name)?;
+            self.role = role;
+        }
+        Ok(())
+    }
+
+    /// Takes the roles from others.
+    pub fn keep_roles_of(&mut self, other: &Self) -> Result<(), SqlError> {
+        self.choose_role(true, other.chosen_session_role())?;
+        self.choose_role(false, other.get_set(ROLE).zip(other.role))
     }
 
     /// How long something may take, if that is limited.
     pub fn timeout(&self, name: &str) -> Option<Duration> {
-        self.0.as_ref()?;
+        self.set.as_ref()?;
         let value = milliseconds(name, self.get(name)?).ok()?;
         (value > 0).then(|| Duration::from_millis(value))
     }
@@ -233,6 +295,10 @@ fn is_own(name: &str) -> bool {
 /// Checks a value for a setting, and returns it as it is shown, or `None` if it is what the setting is without this.
 /// No value stands for the keyword `DEFAULT`.
 pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>, SqlError> {
+    if name == IS_SUPERUSER {
+        let message = format!("parameter \"{name}\" cannot be changed");
+        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
+    }
     let Some(given) = given else {
         return match setting(name).is_some() || is_own(name) {
             true => Ok(None),
@@ -240,6 +306,10 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         };
     };
     let value = given.to_lowercase();
+    if is_role(name) {
+        let what = format!("{name} in this place");
+        return Err(SqlError::unsupported(what).hint("Use SET ROLE."));
+    }
     if is_own(name) {
         return Ok(Some(given.into()));
     }

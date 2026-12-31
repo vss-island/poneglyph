@@ -15,9 +15,8 @@ Set `PGOPTIONS` only for the program that writes to Poneglyph, because Postgres 
 
 `pg_restore -h 127.0.0.1 -d poneglyph --no-owner --no-privileges shop.dump` does the same with a file that `pg_dump -Fc` has made.
 
-- **`--no-owner`:** without it, the users that own the tables have to exist. `CREATE USER shop` makes one. Nobody owns anything in
-  Poneglyph, so `OWNER TO` only looks whether there is such a user.
-- **`--no-privileges`:** there is no `GRANT` yet.
+- **`--no-owner` and `--no-privileges`:** leave them out to keep the owners and the [rights](../sql/roles.md). Then their roles have to exist
+  first, and `CREATE ROLE shop` makes one.
 - **`copy_in_parts`:** a transaction can write [24 MiB](../sql/limits.md). With this setting, `COPY` commits every now and then, see
   [Load and save many rows](load-data.md#more-than-one-transaction). For the same reason, `pg_restore` can't use `--single-transaction` for more than that.
 - **No `--jobs`:** transactions of `pg_restore` that change tables at the same time make each other fail.

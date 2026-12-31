@@ -736,13 +736,13 @@ fn distinct(keys: impl Iterator<Item = Vec<Value>>) -> Vec<Vec<Value>> {
     keys.filter(|key| seen.insert(encode_row(key))).collect()
 }
 
-fn describe(unique: &Unique, entry: &[Value]) -> String {
+fn describe(unique: &Unique, entry: &[Value]) -> NamedRow {
     insert::describe_key(&unique.entries, entry)
 }
 
-pub(super) fn not_unique(name: &str, values: &str) -> SqlError {
+pub(super) fn not_unique(name: &str, values: &NamedRow) -> SqlError {
     let message = format!(
         "duplicate key value violates unique constraint \"{name}\", because {values} is there already"
     );
-    SqlError::new(code::UNIQUE, message)
+    SqlError::new(code::UNIQUE, message).about(values)
 }

@@ -9,9 +9,9 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Default, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{Restart, SequencePlan};
-use crate::sql::sequence::{NewSequence, Owner, Sequence};
-use crate::sql::system::CatalogFunction;
-use crate::sql::value::{Type, Value};
+use crate::sql::rights::{Kind, Role};
+use crate::sql::sequence::{NewSequence, Owner, Sequence, State};
+use crate::sql::value::Type;
 
 impl Open {
     /// Makes or alters a sequence. Returns `false` if nothing changes.
@@ -34,20 +34,21 @@ impl Open {
                 false => Err(super::table_exists(&plan.name)),
             };
         }
+        self.check_may_make(&catalog)?;
         let ty = plan.ty.unwrap_or(Type::Int8);
         let mut needs = Vec::new();
         let owner = match plan.owner.iter().flatten().next() {
             None => None,
             Some((table, column)) => {
                 needs.extend(self.table(db, table)?.1);
-                Some(owner(&catalog, table, column)?)
+                Some(owner(&catalog, (table, column), self.actor().role)?)
             }
         };
         let new = NewSequence {
             owner,
             ty: Some(ty),
             options: plan.options(ty, None)?,
-            comments: Arc::default(),
+            about: self.first_about(&catalog, Kind::Sequence),
         };
         self.writes.must_be_new.insert(self.writes.len());
         let source = Source::Sequence(plan.name.clone());
@@ -75,6 +76,8 @@ impl Open {
                 false => Err(SqlError::no_table(name)),
             };
         };
+        self.actor()
+            .check_owner(&sequence.about.access, "sequence", name)?;
         let mut new = NewSequence::of(sequence);
         let mut change = Pending::default();
         let ty = plan.ty.unwrap_or(sequence.ty);
@@ -87,7 +90,9 @@ impl Open {
         new.options = plan.options(ty, Some((sequence.ty, sequence.options)))?;
         if let Some(of) = &plan.owner {
             let of = of.as_ref();
-            let of = of.map(|(table, column)| owner(&catalog, table, column));
+            let of = of.map(|(table, column)| {
+                owner(&catalog, (table, column), sequence.about.access.owner)
+            });
             let of = of.transpose()?;
             if sequence.is_of_column && of != sequence.owner {
                 // From now on, the default of its old column has to say which one it is.
@@ -125,18 +130,18 @@ impl Open {
         {
             let catalog = self.own.catalog(db);
             let sequence = catalog.sequence_named(name).expect("it was just made");
-            let args = [
-                Value::Int(sequence.oid()),
-                Value::Int(number),
-                Value::Bool(false),
-            ];
-            numbers.call(CatalogFunction::SetNumber, &catalog, &args)?;
+            let state = State {
+                last: number,
+                is_called: false,
+            };
+            numbers.set_number(sequence, state)?;
         }
         Ok(true)
     }
 }
 
-fn owner(catalog: &Catalog, table: &str, column: &str) -> Result<Owner, SqlError> {
+/// `role` is the one that the sequence belongs to.
+fn owner(catalog: &Catalog, (table, column): (&str, &str), role: Role) -> Result<Owner, SqlError> {
     let Some(of) = catalog.table(table) else {
         if catalog.has(table) {
             let message = format!("sequence cannot be owned by relation \"{table}\"");
@@ -144,6 +149,10 @@ fn owner(catalog: &Catalog, table: &str, column: &str) -> Result<Owner, SqlError
         }
         return Err(SqlError::no_table(table));
     };
+    if of.about.access.owner != role {
+        let message = "sequence must have same owner as table it is linked to";
+        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
+    }
     let index = of.column(column).ok_or_else(|| {
         let message = format!("column \"{column}\" of relation \"{table}\" does not exist");
         SqlError::new(code::NO_COLUMN, message)

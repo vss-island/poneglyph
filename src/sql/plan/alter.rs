@@ -24,22 +24,22 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
-use super::parse::ONLY_SEQUENCE;
+use super::parse::{ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
+use super::user::RoleName;
 use super::write::default_value;
-use super::{DropKind, IndexPlan, NewUnique, Plan};
+use super::{IndexPlan, NewUnique, Plan};
 use crate::numbers::TableNumber;
+use crate::sql::about::Part;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
     Catalog, Check, Column, Default, Limit, NewIndex, Numbered, Pending, Reference, Table,
     TableIndex, Unique, UniqueKind,
 };
-use crate::sql::comments::Part;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::{NewSequence, Sequence};
 use crate::sql::system::{CatalogFunction, Known};
-use crate::sql::user::no_user;
 use crate::sql::value::{Type, Value};
 use crate::sql::view::View;
 
@@ -48,9 +48,8 @@ use crate::sql::view::View;
 pub(crate) enum AlterPlan {
     Table {
         name: String,
-        /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
-        /// `ALTER VIEW` or `ALTER SEQUENCE`, which only change that. Otherwise, it can be anything.
-        only: Option<DropKind>,
+        /// `ALTER VIEW` and the like only change that. `ALTER TABLE` can rename a view too, or give it another owner.
+        only: Option<Only>,
         if_exists: bool,
         /// Made one after another, in this order.
         changes: Vec<TableChange>,
@@ -59,6 +58,24 @@ pub(crate) enum AlterPlan {
         name: String,
         to: String,
     },
+}
+
+/// What a statement can only be about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Only {
+    View,
+    Sequence,
+    Type,
+}
+
+impl Only {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Sequence => "sequence",
+            Self::Type => "type",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,9 +136,7 @@ pub(crate) enum TableChange {
     Rename {
         to: String,
     },
-    /// Nobody owns anything, because every user may do everything. So this only has to be a user, or `None` for the
-    /// current one.
-    SetOwner(Option<String>),
+    SetOwner(RoleName),
 }
 
 /// The name of something in the only schema.
@@ -180,8 +195,13 @@ pub(super) fn plan_alter_table(
     let is_view = table_type.is_some();
     let mut name = name.clone();
     let first = name.0.first().and_then(|part| part.as_ident());
-    let is_sequence = first.is_some_and(|first| first.value == ONLY_SEQUENCE);
-    if is_sequence {
+    let only = match first.map(|first| first.value.as_str()) {
+        Some(ONLY_SEQUENCE) => Some(Only::Sequence),
+        Some(ONLY_VIEW) => Some(Only::View),
+        Some(ONLY_TYPE) => Some(Only::Type),
+        _ => None,
+    };
+    if only.is_some() {
         name.0.remove(0);
     }
     if is_view && !matches!(operations[..], [Operation::RenameTable { .. }]) {
@@ -216,11 +236,7 @@ pub(super) fn plan_alter_table(
     });
     Ok(Plan::Alter(AlterPlan::Table {
         name: public_name(&name)?,
-        only: match (is_view, is_sequence) {
-            (true, _) => Some(DropKind::View),
-            (_, true) => Some(DropKind::Sequence),
-            _ => None,
-        },
+        only: if is_view { Some(Only::View) } else { only },
         if_exists: *if_exists,
         changes,
     }))
@@ -286,8 +302,9 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
             to: new_name(name)?,
         },
         Operation::OwnerTo { new_owner } => TableChange::SetOwner(match new_owner {
-            ast::Owner::Ident(name) => Some(name_of(name)),
-            _ => None,
+            ast::Owner::Ident(name) => RoleName::Named(name_of(name)),
+            ast::Owner::CurrentRole | ast::Owner::CurrentUser => RoleName::Current,
+            ast::Owner::SessionUser => RoleName::Session,
         }),
         Operation::RenameConstraint { old_name, new_name } => {
             let to = name_of(new_name);
@@ -614,6 +631,34 @@ impl Constraint {
     }
 }
 
+impl TableChange {
+    /// The tables that it lets the table refer to, with the columns there that it names.
+    pub fn referred(&self) -> Result<Vec<(String, Vec<String>)>, SqlError> {
+        let mut found = Vec::new();
+        let mut add = |key: &ast::ForeignKeyConstraint| {
+            let columns = key.referred_columns.iter().map(name_of).collect();
+            found.push((split_name(&key.foreign_table)?.1, columns));
+            Ok::<_, SqlError>(())
+        };
+        match self {
+            Self::AddConstraint { constraint, .. } => {
+                if let TableConstraint::ForeignKey(key) = &**constraint {
+                    add(key)?;
+                }
+            }
+            Self::AddColumn { column, .. } => {
+                for option in &column.options {
+                    if let ast::ColumnOption::ForeignKey(key) = &option.option {
+                        add(key)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(found)
+    }
+}
+
 impl AlterPlan {
     /// The columns whose default it sets. A new column can't have the numbers of a sequence as its default.
     pub fn given_defaults(&self) -> Vec<String> {
@@ -670,7 +715,7 @@ impl AlterPlan {
         let (table, changes) = match self {
             Self::Table {
                 name,
-                only: Some(DropKind::View),
+                only: Some(Only::View),
                 ..
             } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
                 let message = format!("\"{name}\" is not a view");
@@ -678,7 +723,7 @@ impl AlterPlan {
             }
             Self::Table {
                 name,
-                only: Some(DropKind::Sequence),
+                only: Some(Only::Sequence),
                 ..
             } if catalog.has(name) && !catalog.has_sequence(name) => {
                 let message = format!("\"{name}\" is not a sequence");
@@ -700,13 +745,6 @@ impl AlterPlan {
                     (catalog.sequence_named(name), &changes[..]) =>
                 {
                     return rename_sequence(sequence, to, catalog).map(Some);
-                }
-                // Of a view, a sequence, an index or a type.
-                None if let [TableChange::SetOwner(owner)] = &changes[..]
-                    && (catalog.has(name) || catalog.types.get(name).is_some()) =>
-                {
-                    check_owner(owner.as_ref(), catalog)?;
-                    return Ok(None);
                 }
                 None if catalog.has(name) => {
                     let message = format!("\"{name}\" is not a table");
@@ -752,13 +790,6 @@ impl AlterPlan {
             return Err(SqlError::unsupported(what).hint("Use an ALTER TABLE for each."));
         }
         draft.finish(table).map(Some)
-    }
-}
-
-fn check_owner(owner: Option<&String>, catalog: &Catalog) -> Result<(), SqlError> {
-    match owner.filter(|name| !catalog.users.has(name)) {
-        Some(name) => Err(no_user(name)),
-        None => Ok(()),
     }
 }
 
@@ -1016,7 +1047,10 @@ impl<'a> Draft<'a> {
                 }
                 Err(self.no_constraint(name))
             }
-            TableChange::SetOwner(owner) => check_owner(owner.as_ref(), self.catalog),
+            // Alone, it has been done somewhere else.
+            TableChange::SetOwner(_) => Err(SqlError::unsupported(
+                "OWNER TO together with other changes",
+            )),
             TableChange::RenameConstraint { name, to } => self.rename_constraint(name, to),
             TableChange::Rename { to } => {
                 self.check_new_name(to)?;
@@ -1462,7 +1496,7 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
-    /// Takes away the comments on what is gone.
+    /// Takes away the comments on what is gone, and the rights.
     fn forget_comments(&mut self) {
         let is_gone = |(part, name): &(Part, String)| match part {
             Part::Constraint => !self.has_constraint(name),
@@ -1471,22 +1505,28 @@ impl<'a> Draft<'a> {
                     && self.table.key_name().as_ref() != Some(name)
             }
         };
-        let of_parts = self.table.comments.parts.keys();
+        let of_parts = self.table.about.parts.keys();
         let parts: Vec<_> = of_parts.filter(|key| is_gone(key)).cloned().collect();
-        let of_columns = self.table.comments.columns.keys().copied();
+        let of_columns = self.table.about.columns.keys().copied();
         let is_dropped = |index: &usize| self.table.columns[*index].is_dropped();
         let columns: Vec<_> = of_columns.filter(is_dropped).collect();
+        let mut with_rights = self.table.about.access.columns.keys();
+        if with_rights.any(is_dropped) {
+            let table = Arc::clone(&self.table);
+            let access = &mut Arc::make_mut(&mut self.table().about).access;
+            (access.columns).retain(|index, _| !table.columns[*index].is_dropped());
+        }
         if parts.is_empty() && columns.is_empty() {
             return;
         }
-        let comments = Arc::make_mut(&mut self.table().comments);
+        let comments = Arc::make_mut(&mut self.table().about);
         comments.parts.retain(|key, _| !parts.contains(key));
         comments.columns.retain(|key, _| !columns.contains(key));
     }
 
     fn rename_comments(&mut self, name: &str, to: &str) {
-        if self.table.comments.has(name) {
-            Arc::make_mut(&mut self.table().comments).rename(name, to);
+        if self.table.about.has(name) {
+            Arc::make_mut(&mut self.table().about).rename(name, to);
         }
     }
 

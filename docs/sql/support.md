@@ -20,7 +20,7 @@ into the box to search this page.
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
 | `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT last_value FROM numbers` and `pg_sequences` show it. See [Sequences](types.md#sequences) |
 | `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences and types |
-| `… OWNER TO` | Partly | Only checks that there is such a user, because nobody owns anything |
+| `… OWNER TO` | Yes | For tables, views, sequences, types and the schema. See [Roles and rights](roles.md) |
 | Dumps of `pg_dump` | Mostly | See [Move from Postgres](../guides/from-postgres.md) |
 | Generated columns | No | |
 | Schemas other than `public` | No | |
@@ -79,7 +79,8 @@ into the box to search this page.
 | `ANALYZE`, `VACUUM` | Yes | Accepted, but there is nothing to do |
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
 | `CREATE USER`, passwords, TLS | Yes | See [Passwords and encryption](../run/passwords.md) |
-| `GRANT`, `REVOKE`, row security | No | Every user can do everything, and `has_table_privilege` and the like say so |
+| `GRANT`, `REVOKE`, `CREATE ROLE`, `SET ROLE` | Mostly | No `SELECT` on single columns. See [Roles and rights](roles.md) |
+| Row security | No | Use a view |
 | `SET`, and `options` in a connection string | Partly | Time limits and own settings work. Most others only take the value that they have. See [Settings and time limits](settings.md) |
 | `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 

@@ -4,12 +4,13 @@
 //! `session`, which keeps transactions and calls `select`, `insert` and `change`. Those turn it into
 //! reads and writes of the shards.
 
+mod about;
+mod actor;
 pub(crate) mod addition;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;
 pub(crate) mod clients;
-mod comments;
 pub(crate) mod copy;
 mod encoding;
 mod enums;
@@ -25,8 +26,10 @@ mod join;
 pub(crate) mod json;
 mod logarithm;
 mod memory;
+mod needs;
 mod pattern;
 pub(crate) mod plan;
+pub(crate) mod rights;
 pub(crate) mod select;
 mod sequence;
 pub(crate) mod session;
@@ -58,8 +61,10 @@ use crate::numbers::Time;
 use crate::record::TABLES_SHARD;
 use crate::state;
 use crate::types::{Error, Reject, Transaction, Write};
+use actor::Actor;
 use catalog::{Catalog, Table, TableIndex};
 use error::{SqlError, code};
+use rights::{Kind, Rights, Role};
 
 /// Drivers read the leading number to decide which features they can use.
 pub(crate) const SERVER_VERSION: &str = "16.0 (Poneglyph)";
@@ -187,6 +192,25 @@ impl Database {
         user::Decoy::new(self.ledger.identity.database)
     }
 
+    /// Fails if a user can't connect, although it knows the password.
+    pub(crate) fn check_may_connect(&self, name: &str, role: Role) -> Result<(), SqlError> {
+        let catalog = self.catalog();
+        let actor = Actor::of(&catalog.users, role, name.into());
+        if !actor.flags.has(user::Flags::LOGIN) {
+            let message = format!("role \"{name}\" is not permitted to log in");
+            return Err(SqlError::new(code::NOT_ALLOWED, message));
+        }
+        let database = &catalog.common.database;
+        let title = "database";
+        actor.check(
+            database,
+            Kind::Database,
+            Rights::CONNECT,
+            title,
+            catalog::DATABASE_NAME,
+        )
+    }
+
     /// Whoever can connect now.
     pub(crate) fn users(&self) -> user::Users {
         if self.has_other_nodes {
@@ -232,6 +256,20 @@ impl Database {
         for index in &table.indexes {
             self.build_index(table, index);
         }
+    }
+
+    pub(crate) fn has_other_nodes(&self) -> bool {
+        self.has_other_nodes
+    }
+
+    /// Loads the list of tables again if another node has changed it.
+    pub(crate) fn hear_of_changes(&self) -> Result<(), Error> {
+        let now = self.ledger.catch_up_with(TABLES_SHARD)?;
+        // Most of the time, this is all.
+        if state::changes(&self.ledger.tables(Some(now), None)?) > self.catalog().changes {
+            self.reload_catalog()?;
+        }
+        Ok(())
     }
 
     /// Must be called after a commit that made or dropped tables.

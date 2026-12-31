@@ -72,4 +72,3 @@ details, and says what is still missing.
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.
 
   [All numbers](benchmarks.md) are from one machine with 4 CPUs, and repeated runs differed by up to about 30%. You can measure the payments on yours with `cargo bench`.
-- **Some users may do less than others.** There are users and passwords, but no `GRANT`: everybody who can connect can do everything.

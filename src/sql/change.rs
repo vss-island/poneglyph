@@ -565,6 +565,21 @@ impl OwnRows {
         }
     }
 
+    /// Takes over the rights that others have changed since the transaction changed a table. Each statement begins with this.
+    pub fn renew_rights(&mut self, db: &Database) {
+        if let Some((_, catalog)) = &mut self.changed
+            && let Some(newer) = catalog.with_rights_of(&db.catalog())
+        {
+            *catalog = newer.into();
+        }
+    }
+
+    /// Whether the commit will fail, because others have changed the tables, users or rights since the transaction did.
+    pub fn is_too_old(&self, db: &Database) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|(pending, catalog)| catalog.is_too_old(&db.catalog(), pending))
+    }
+
     /// Whether the transaction makes, drops or alters tables.
     pub fn has_changed_tables(&self) -> bool {
         self.changed.is_some()

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use sqlparser::ast::Statement;
 use tokio::task::block_in_place;
 
+use super::about::About;
 use super::addition::load_row;
 use super::catalog::{
     self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table,
@@ -24,19 +25,21 @@ use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Versi
 use super::clients::Client;
 use super::copy::CopyFormat;
 use super::enums::{self, type_exists};
-use super::error::{SqlError, code};
+use super::error::{NamedRow, SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::interrupt::{self, Interrupt};
 use super::memory::Reserved;
+use super::needs::{self, Need};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
-    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan,
-    Returning, Select, SelectForUpdate, SetChange, Unchecked, plan,
+    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, Only, OutputColumn, Plan,
+    Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked, plan,
 };
+use super::rights::{Kind, Rights, Role};
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
-use super::settings::{Settings, no_setting};
+use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, no_setting};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
 use super::undo::{Groups, Undo};
@@ -92,6 +95,8 @@ pub(crate) struct Session {
     /// The `COPY` that gets rows now.
     copy: Option<Copy>,
     settings: Settings,
+    /// The role that the last statement ran for, and for which tables it was looked up.
+    acting: Option<((Edition, u64), Role)>,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -235,6 +240,8 @@ enum Source {
     View(String),
     /// The same for a user.
     User(String),
+    /// The rights that belong to nothing else.
+    Common,
     /// The same for a type.
     Type(String),
     /// The last number of a new sequence.
@@ -244,7 +251,7 @@ enum Source {
     /// The entry of a `UNIQUE` constraint.
     Unique {
         name: String,
-        values: String,
+        values: NamedRow,
         /// `ON CONFLICT` hasn't found it.
         was_free: bool,
         /// The version of the constraint's index.
@@ -252,7 +259,7 @@ enum Source {
     },
     /// A row that another one refers to.
     Referred {
-        row: String,
+        row: NamedRow,
         /// The table of the other one, and the name of the foreign key.
         by: (Arc<Table>, String),
     },
@@ -270,21 +277,22 @@ impl Source {
             | Self::Numbers(name)
             | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
-            Self::Tables | Self::User(_) | Self::Type(_) => "",
+            Self::Tables | Self::User(_) | Self::Common | Self::Type(_) => "",
         }
     }
 
-    fn describe(&self) -> String {
+    fn describe(&self) -> NamedRow {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
             Self::Table(name)
             | Self::Index(name)
             | Self::Sequence(name)
             | Self::View(name)
-            | Self::Numbers(name) => format!("\"{name}\""),
-            Self::User(name) => format!("role \"{name}\""),
-            Self::Type(name) => format!("type \"{name}\""),
-            Self::Tables => "a table".into(),
+            | Self::Numbers(name) => format!("\"{name}\"").into(),
+            Self::User(name) => format!("role \"{name}\"").into(),
+            Self::Type(name) => format!("type \"{name}\"").into(),
+            Self::Common => "the rights on the schema".to_string().into(),
+            Self::Tables => "a table".to_string().into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
         }
@@ -305,6 +313,13 @@ enum Part<'a> {
     Planned(&'a Prepared, &'a [Value]),
 }
 
+/// A plan and the rights that it needs.
+#[derive(Debug)]
+struct Planned {
+    plan: Plan,
+    needs: Vec<Need>,
+}
+
 /// A statement that is ready to run with parameters.
 #[derive(Debug)]
 pub(crate) struct Prepared {
@@ -315,8 +330,12 @@ pub(crate) struct Prepared {
     statement: Option<Arc<Statement>>,
     /// The tables that `plan` is for.
     edition: Option<Edition>,
-    /// The same as `plan` for the tables of another moment.
-    newer: Mutex<Option<(Edition, Arc<Plan>)>>,
+    /// The rights that it needs.
+    needs: Vec<Need>,
+    /// Whether it needs no rights, because the database itself asks.
+    is_free: bool,
+    /// The same for the tables of another moment.
+    newer: Mutex<Option<(Edition, Arc<Planned>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,12 +381,27 @@ impl Prepared {
             params: Vec::new(),
             statement: None,
             edition: None,
+            needs: Vec::new(),
+            is_free: false,
+            newer: Mutex::new(None),
+        }
+    }
+
+    /// The same without looking at the rights.
+    fn free(&self) -> Self {
+        Self {
+            plan: self.plan.clone(),
+            params: self.params.clone(),
+            statement: self.statement.clone(),
+            edition: self.edition,
+            needs: Vec::new(),
+            is_free: true,
             newer: Mutex::new(None),
         }
     }
 
     /// The plan for other tables than those that were there when it was prepared.
-    fn plan_again(&self, catalog: &Catalog) -> Result<Option<Arc<Plan>>, SqlError> {
+    fn plan_again(&self, catalog: &Catalog) -> Result<Option<Arc<Planned>>, SqlError> {
         let Some(statement) = &self.statement else {
             return Ok(None);
         };
@@ -382,10 +416,12 @@ impl Prepared {
             return Ok(Some(plan.clone()));
         }
         let mut params = self.params.iter().copied().map(Some).collect();
-        let new = Arc::new(plan(statement, catalog, &mut params)?);
-        if self.plan.as_ref().and_then(columns_of) != columns_of(&new) {
+        let (new, needs) = needs::collect(|| plan(statement, catalog, &mut params));
+        let plan = new?;
+        if self.plan.as_ref().and_then(columns_of) != columns_of(&plan) {
             return Err(result_has_changed());
         }
+        let new = Arc::new(Planned { plan, needs });
         *newer = Some((catalog.edition, new.clone()));
         Ok(Some(new))
     }
@@ -628,6 +664,7 @@ impl Session {
             cursors: Cursors::default(),
             copy: None,
             settings: Settings::default(),
+            acting: None,
             first_settings: Settings::default(),
             client: Arc::default(),
             can_copy: true,
@@ -666,8 +703,8 @@ impl Session {
     }
 
     /// Says who the client is, once it has signed in.
-    pub fn set_user(&self, name: &str) {
-        self.numbers.set_user(name);
+    pub(crate) fn set_user(&self, name: &str, role: Role) {
+        self.numbers.set_user(name, Some(role));
     }
 
     /// The server calls this client by a number, and says there when a statement has to end.
@@ -696,10 +733,35 @@ impl Session {
 
     /// Fails the transaction if a part of it failed.
     fn guard<T>(&mut self, result: Result<T, SqlError>) -> Result<T, SqlError> {
-        if result.is_err() {
+        result.map_err(|e| {
+            let e = self.without_hidden_values(e);
             self.fail();
+            e
+        })
+    }
+
+    /// An error names a row by its key. Whoever may change a table but not read it must not learn that.
+    fn without_hidden_values(&self, e: SqlError) -> SqlError {
+        let Some(row) = &e.row else {
+            return e;
+        };
+        let actor = self.numbers.actor();
+        let can_read = actor.is_superuser() || {
+            let catalog = self.catalog();
+            // Somebody else can have made another table with this name.
+            let table = catalog.table(&row.table).filter(|table| {
+                let mut indexes = table.indexes.iter().map(|index| index.number);
+                row.number
+                    .is_some_and(|n| n == table.number || indexes.any(|index| index == n))
+            });
+            let access = table.map(|table| &table.about.access);
+            let rights = access.map(|access| access.rights_of(Kind::Table, &actor.roles));
+            rights.is_some_and(|rights| rights.has(Rights::SELECT))
+        };
+        match can_read {
+            true => e,
+            false => e.without_values(),
         }
-        result
     }
 
     /// Runs all statements in the text. Also returns the results from before an error.
@@ -921,7 +983,8 @@ impl Session {
         let mut catalog = self.catalog();
         let plan = |s: &Statement, catalog: &Catalog, params: &mut Vec<_>| {
             let own = self.plan_prepared(s, params);
-            own.unwrap_or_else(|| plan(s, catalog, params))
+            let (plan, needs) = needs::collect(|| own.unwrap_or_else(|| plan(s, catalog, params)));
+            plan.map(|plan| Planned { plan, needs })
         };
         let mut planned = statement.map(|s| plan(s, &catalog, &mut params));
         if let (Some(statement), Some(Err(e))) = (statement, &planned)
@@ -940,14 +1003,17 @@ impl Session {
             }
         }
         let ends = match &planned {
-            Some(Ok(plan)) => plan.can_end_failure(),
+            Some(Ok(planned)) => planned.plan.can_end_failure(),
             Some(Err(_)) => false,
             None => true,
         };
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
         }
-        let plan = planned.transpose()?;
+        let (plan, needs) = match planned.transpose()? {
+            Some(Planned { plan, needs }) => (Some(plan), needs),
+            None => (None, Vec::new()),
+        };
         Ok(Prepared {
             plan,
             params: params
@@ -956,6 +1022,8 @@ impl Session {
                 .collect(),
             statement: statement.cloned(),
             edition: Some(catalog.edition),
+            needs,
+            is_free: false,
             newer: Mutex::new(None),
         })
     }
@@ -973,6 +1041,13 @@ impl Session {
         match &self.transaction {
             Some(open) => open.own.catalog(&self.db),
             None => self.db.catalog(),
+        }
+    }
+
+    /// After this, [`Self::catalog`] has the rights that count now.
+    fn renew_rights(&mut self) {
+        if let Some(open) = &mut self.transaction {
+            open.own.renew_rights(&self.db);
         }
     }
 
@@ -1023,6 +1098,7 @@ impl Session {
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
+            self.renew_rights();
             // It can be older than the last change of a table.
             let catalog = self.catalog();
             let newer = match prepared.edition {
@@ -1031,12 +1107,30 @@ impl Session {
             };
             let result = match newer {
                 Ok(newer) => {
-                    let plan = newer.as_deref().unwrap_or(plan);
+                    self.find_actor(&catalog);
+                    let is_own = !catalog.edition.is_shared();
+                    self.numbers.set_rights(is_own.then(|| catalog.clone()));
+                    let (plan, needs) = match newer.as_deref() {
+                        Some(newer) => (&newer.plan, &newer.needs[..]),
+                        None => (plan, &prepared.needs[..]),
+                    };
+                    let needs = if prepared.is_free { &[] } else { needs };
+                    let actor = self.numbers.actor();
+                    // What it has changed itself could give it rights that somebody else has taken away meanwhile.
+                    let open = self.transaction.as_ref();
+                    let is_too_old = open.is_some_and(|open| open.own.is_too_old(&self.db));
+                    let is_allowed = match plan.changes_a_definition() {
+                        _ if is_too_old && !plan.can_end_failure() => Err(tables_changed()),
+                        true => needs::check_schema(&catalog, &actor),
+                        false => Ok(()),
+                    };
+                    let is_allowed =
+                        is_allowed.and_then(|()| needs::check(needs, &catalog, &actor));
                     let changes_rows = matches!(
                         plan,
                         Plan::Insert(_) | Plan::Change(_) | Plan::WithChanges(_)
                     );
-                    match self.begin_to_read(plan) {
+                    match is_allowed.and_then(|()| self.begin_to_read(plan)) {
                         Ok(()) if alone && changes_rows && self.settings().is_repeatable() => {
                             self.change_as_of_one_time(plan, params).await
                         }
@@ -1077,6 +1171,7 @@ impl Session {
                     | Plan::Truncate(_)
                     | Plan::Alter(_)
                     | Plan::User(_)
+                    | Plan::Grant(_)
                     | Plan::Type(_)
                     | Plan::Sequence(_)
                     | Plan::Comment(_)
@@ -1116,8 +1211,12 @@ impl Session {
             Plan::Execute(execute) => {
                 args = self.arguments(execute, params).await?;
                 let prepared = &**prepared.insert(&execute.prepared);
-                let plan = prepared.plan_again(&self.catalog())?;
-                let plan = plan.as_deref().or(prepared.plan());
+                let catalog = self.catalog();
+                let newer = prepared.plan_again(&catalog)?;
+                let needs = newer.as_ref().map_or(&prepared.needs, |newer| &newer.needs);
+                needs::check(needs, &catalog, &self.numbers.actor())?;
+                let newer = newer.as_ref().map(|newer| &newer.plan);
+                let plan = newer.or(prepared.plan());
                 (plan.cloned().unwrap_or(Plan::Rollback), &args[..])
             }
             plan => (plan.clone(), params),
@@ -1216,6 +1315,7 @@ impl Session {
             Plan::DiscardAll => {
                 self.forget_prepared(None);
                 self.close_cursor(None)?;
+                self.set_role(true, None, false)?;
                 self.set(&SetChange::All, false)?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
@@ -1242,6 +1342,15 @@ impl Session {
                 is_local,
             } => {
                 self.set(change, *is_local)?;
+                Ok(Outcome::Done(tag))
+            }
+            Plan::SetRole {
+                is_session,
+                name,
+                is_local,
+                tag,
+            } => {
+                self.set_role(*is_session, name.as_deref(), *is_local)?;
                 Ok(Outcome::Done(tag))
             }
             Plan::Explain(explain) => self.explain(explain, params).await,
@@ -1271,7 +1380,14 @@ impl Session {
                 Ok(Outcome::Done("SET CONSTRAINTS"))
             }
             Plan::Show(name) => {
-                let value = self.settings().get(name).ok_or_else(|| no_setting(name))?;
+                let own;
+                let value = match name.as_str() {
+                    SESSION_USER | IS_SUPERUSER => {
+                        own = self.numbers.shown_role(name);
+                        &own
+                    }
+                    _ => self.settings().get(name).ok_or_else(|| no_setting(name))?,
+                };
                 Ok(Outcome::Rows {
                     tag: "SHOW",
                     columns: show_columns(name),
@@ -1283,6 +1399,8 @@ impl Session {
                     let message = "BACKUP can't run in a transaction";
                     return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
                 }
+                let message = "only a superuser may back up the database";
+                self.numbers.actor().check_superuser(message)?;
                 // This copies files, which can take minutes.
                 let receipt = block_in_place(|| self.db.ledger.back_up(folder));
                 let receipt = receipt.map_err(read_error)?;
@@ -1357,6 +1475,12 @@ impl Session {
                 self.change_users(plan).await?;
                 Ok(Outcome::Done(plan.tag()))
             }
+            Plan::Grant(plan) => {
+                let tag = plan.tag();
+                self.change_tables(tag, |open, db| open.grant(db, plan))
+                    .await?;
+                Ok(Outcome::Done(tag))
+            }
             Plan::Type(plan) => {
                 self.change_types(plan).await?;
                 Ok(Outcome::Done(plan.tag()))
@@ -1364,13 +1488,12 @@ impl Session {
             Plan::Alter(alter) => {
                 let tag = match alter {
                     AlterPlan::Table {
-                        only: Some(DropKind::View),
-                        ..
-                    } => "ALTER VIEW",
-                    AlterPlan::Table {
-                        only: Some(DropKind::Sequence),
-                        ..
-                    } => "ALTER SEQUENCE",
+                        only: Some(only), ..
+                    } => match only {
+                        Only::View => "ALTER VIEW",
+                        Only::Sequence => "ALTER SEQUENCE",
+                        Only::Type => "ALTER TYPE",
+                    },
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
@@ -1540,6 +1663,7 @@ impl Session {
         let open = self
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
+        open.own.renew_rights(&self.db);
         if open.own.catalog(&self.db).has(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
@@ -1550,7 +1674,14 @@ impl Session {
             return Ok(false);
         }
         let mut table = table.clone();
-        open.own.catalog(&self.db).types.renew(&mut table.columns)?;
+        let catalog = open.own.catalog(&self.db);
+        open.check_may_make(&catalog)?;
+        catalog.types.renew(&mut table.columns)?;
+        table.about = open.first_about(&catalog, Kind::Table);
+        for reference in references {
+            let (other, columns) = reference.referred();
+            open.check_may_refer(&catalog, other, columns)?;
+        }
         let mut needs = Vec::new();
         for reference in references {
             let other = if reference.table == *name {
@@ -1584,6 +1715,10 @@ impl Session {
             let name = sequence.name(&table, |name| catalog.has(name));
             open.writes.must_be_new.insert(open.writes.len());
             let source = Source::Sequence(name);
+            let sequence = NewSequence {
+                about: open.first_about(&catalog, Kind::Sequence),
+                ..sequence.clone()
+            };
             open.make(&self.db, source, sequence.encode(), Vec::new())?;
         }
         for unique in uniques {
@@ -1635,8 +1770,11 @@ impl Session {
             // The table or an index with this name may have been made or dropped on another node.
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
+        open.own.renew_rights(&self.db);
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
+        open.check_owns(&catalog, &new.table)?;
+        open.check_may_make(&catalog)?;
         let is_taken = |name: &str| catalog.has(name);
         let (name, index) = new.resolve(&table, is_taken)?;
         if is_taken(&name) {
@@ -1695,6 +1833,7 @@ impl Session {
             let open = self
                 .transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
+            open.own.renew_rights(&self.db);
             let first = open.writes.is_empty();
             if !change(open, &self.db)? {
                 if alone {
@@ -1879,7 +2018,8 @@ impl Session {
     }
 
     async fn finds_a_row(&mut self, sql: &str) -> Result<bool, SqlError> {
-        let search = self.prepare(sql, &[])?;
+        // Only the result says anything about the rows, and whoever alters the table may know that.
+        let search = self.prepare(sql, &[])?.free();
         match self.run(&search, &[]).await? {
             Outcome::Rows { rows, .. } => Ok(!rows.is_empty()),
             _ => unreachable!("it is a SELECT"),
@@ -2260,7 +2400,7 @@ impl Session {
         open.need_referred_rows(&self.db)?;
         open.name_versions();
         open.keep_numbers(&self.db);
-        let relied_on = open.number_new_tables(&self.db);
+        let relied_on = open.number_new_tables(&self.db, &settings);
         let cursors = std::mem::take(&mut open.cursors);
         if open.writes.is_empty() {
             self.settings = settings;
@@ -2320,6 +2460,7 @@ impl Session {
                 | Source::View(name) => table_exists(name),
                 // Two clients have given the built-in user a password.
                 Source::User(name) if name == USER => tables_changed(),
+                Source::Common => tables_changed(),
                 Source::User(name) => user::user_exists(name),
                 Source::Type(name) => type_exists(name),
                 Source::Numbers(_) => tables_changed(),
@@ -2375,7 +2516,14 @@ impl Session {
             use Source::{Index, Sequence, Table, Tables, Type, User, View};
             matches!(
                 source,
-                Table(_) | Index(_) | Sequence(_) | View(_) | User(_) | Type(_) | Tables
+                Table(_)
+                    | Index(_)
+                    | Sequence(_)
+                    | View(_)
+                    | User(_)
+                    | Source::Common
+                    | Type(_)
+                    | Tables
             )
         };
         if result.is_ok() {
@@ -2524,6 +2672,7 @@ impl Open {
                 let message = format!("{what} \"{name}\" does not exist");
                 return Err(SqlError::new(code, message));
             }
+            self.check_owns(&catalog, name)?;
             match (drop.kind, table, index) {
                 (DropKind::Table, Some(table), _) => {
                     numbers.insert(table.number);
@@ -2542,7 +2691,7 @@ impl Open {
                 }
                 (_, _, Some((table, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
-                    if table.comments.has(name) {
+                    if table.about.has(name) {
                         let new = || Table::clone(table);
                         renewed.entry(table.number).or_insert_with(new);
                     }
@@ -2566,7 +2715,7 @@ impl Open {
         let mut change = Pending::default();
         for mut table in renewed.into_values() {
             for name in drop.names.iter().filter(|_| drop.kind == DropKind::Index) {
-                Arc::make_mut(&mut table.comments).forget(name);
+                Arc::make_mut(&mut table.about).forget(name);
             }
             let new = (table.name.as_str().into(), table.encode());
             change.redefined.insert(table.number, new);
@@ -2612,6 +2761,40 @@ impl Open {
         alter: &AlterPlan,
     ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let catalog = self.own.catalog(db);
+        match alter {
+            AlterPlan::Table {
+                name,
+                only,
+                changes,
+                ..
+            } => {
+                let exists = match only {
+                    Some(Only::Type) => catalog.types.get(name).is_some(),
+                    _ => catalog.has(name),
+                };
+                if let [TableChange::SetOwner(to)] = &changes[..]
+                    && exists
+                {
+                    return Ok((self.change_owner(db, name, *only, to)?, None));
+                }
+                self.check_owns(&catalog, name)?;
+                let makes = |c: &TableChange| {
+                    matches!(
+                        c,
+                        TableChange::Rename { .. } | TableChange::AddUniqueIndex(_)
+                    )
+                };
+                if changes.iter().any(makes) {
+                    self.check_may_make(&catalog)?;
+                }
+                for change in changes {
+                    for (other, columns) in change.referred()? {
+                        self.check_may_refer(&catalog, &other, &columns)?;
+                    }
+                }
+            }
+            AlterPlan::RenameIndex { name, .. } => self.check_owns(&catalog, name)?,
+        }
         let now = self.started_at.clone();
         let know = |function| select::know(db, Some(&self.own), function);
         let drops = alter.drops();
@@ -2628,6 +2811,7 @@ impl Open {
         else {
             return Ok((false, None));
         };
+        let unchecked_table = unchecked.table;
         let is_new = catalog.place_among_new(unchecked.table).is_some();
         if is_new {
             // Only the transaction has rows, so the UNIQUE constraints can have all of their entries at once.
@@ -2671,6 +2855,12 @@ impl Open {
         for (name, sequence) in sequences {
             self.writes.must_be_new.insert(self.writes.len());
             let source = Source::Sequence(name);
+            let owner = catalog.table_with(unchecked_table);
+            let owner = owner.map_or(Role::FIRST, |table| table.about.access.owner);
+            let sequence = NewSequence {
+                about: About::of(catalog.common.first(owner, Kind::Sequence)).into(),
+                ..sequence
+            };
             self.make(db, source, sequence.encode(), Vec::new())?;
         }
         Ok((is_changed, unchecked))
@@ -3562,15 +3752,15 @@ fn still_referred(
     key: Vec<Value>,
     (referrer, constraint): (&str, &str),
 ) -> SqlError {
+    let row = describe_referred(table, key);
     let message = format!(
-        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {}",
+        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {row}",
         table.name,
-        describe_referred(table, key)
     );
-    SqlError::new(code::REFERENCE, message)
+    SqlError::new(code::REFERENCE, message).about(&row)
 }
 
-fn describe_referred(table: &Table, key: Vec<Value>) -> String {
+fn describe_referred(table: &Table, key: Vec<Value>) -> NamedRow {
     let mut row = vec![Value::Null; table.columns.len()];
     for (index, value) in table.key.iter().zip(key) {
         row[*index] = value;
@@ -3621,12 +3811,13 @@ fn tables_changed() -> SqlError {
         .hint("Nothing was written. Run the whole transaction again.")
 }
 
-fn row_missing(row: &str, (table, name): &(Arc<Table>, String)) -> SqlError {
+fn row_missing(row: &NamedRow, (table, name): &(Arc<Table>, String)) -> SqlError {
     let message = format!(
         "insert or update on table \"{}\" violates foreign key constraint \"{name}\", because there is no {row}",
         table.name
     );
-    SqlError::new(code::REFERENCE, message)
+    // The values are those of the row that refers to it.
+    SqlError::new(code::REFERENCE, message).about(&row.with_values_of(table))
 }
 
 /// Refuses to drop a `UNIQUE` constraint that a foreign key refers to.
@@ -3715,15 +3906,16 @@ fn drop_lost_references(
     Ok(())
 }
 
-fn row_changed(row: &str) -> SqlError {
+fn row_changed(row: &NamedRow) -> SqlError {
     let message = format!("another transaction has changed {row}");
     SqlError::new(code::SERIALIZATION, message)
         .hint("Nothing was written. Run the whole transaction again.")
+        .about(row)
 }
 
-fn row_exists(row: &str) -> SqlError {
+fn row_exists(row: &NamedRow) -> SqlError {
     let message = format!("duplicate key value violates the primary key of {row}");
-    SqlError::new(code::UNIQUE, message)
+    SqlError::new(code::UNIQUE, message).about(row)
 }
 
 fn table_exists(name: &str) -> SqlError {
@@ -3747,6 +3939,7 @@ mod copy;
 mod create_table_as;
 mod cursors;
 mod deferred;
+mod grants;
 mod new_tables;
 mod options;
 mod prepare;

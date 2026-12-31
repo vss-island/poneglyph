@@ -5,6 +5,7 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{ViewPlan, check_view};
+use crate::sql::rights::Kind;
 use crate::sql::view::{Forbidden, View, view_needed};
 
 impl Open {
@@ -20,8 +21,10 @@ impl Open {
                 let message = format!("\"{name}\" is not a view");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             };
+            let access = &old.new.about.access;
+            self.actor().check_owner(access, "view", name)?;
             let mut new = plan.resolve(&catalog)?;
-            new.comments = old.new.comments.clone();
+            new.about = old.new.about.clone();
             plan.check_replaces(old, &new, &catalog)?;
             if new == old.new {
                 return Ok(false);
@@ -35,7 +38,9 @@ impl Open {
             self.check_new_view(db, name)?;
             return Ok(is_changed);
         }
-        let new = plan.resolve(&catalog)?;
+        self.check_may_make(&catalog)?;
+        let mut new = plan.resolve(&catalog)?;
+        new.about = self.first_about(&catalog, Kind::Table);
         let definition = new.encode()?;
         let mut needs = Vec::new();
         for read in &new.reads {

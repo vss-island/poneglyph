@@ -9,7 +9,10 @@ a password: from then on, every client needs a user and a password.
 
 ```sql
 CREATE USER app PASSWORD 'a long random text';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app;
 ```
+
+A new user can connect and do nothing else, so the second line gives it rights. See [Roles and rights](../sql/roles.md).
 
 With `\password app`, `psql` asks for a new password for a user that is already there, and the server never sees it.
 
@@ -62,8 +65,8 @@ network that you trust. A client that connects never sends the password itself, 
 | `DROP USER ann` | Removes the user. The rows that `ann` has written stay |
 | `SELECT rolname FROM pg_roles` | Shows all users, like `\du` in `psql` |
 
-- **Every user may do everything,** also change other users. There is no `GRANT` yet, and options that would allow less, such as
-  `NOSUPERUSER`, are refused.
+- **What a user may do** depends on its [rights](../sql/roles.md). `CREATE USER ann SUPERUSER` makes one who may do everything.
+  Users that were made before Poneglyph had rights can still do everything. `ALTER USER ann NOSUPERUSER` changes that.
 - The user `poneglyph` is always there, and has no password until you give it one.
 - The last password can't be removed, because anyone could connect then.
 - `current_user` is the name of the user who is connected. With a column such as `made_by text DEFAULT current_user`, a table keeps who has

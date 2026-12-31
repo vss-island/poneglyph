@@ -7,10 +7,14 @@ use tokio::task::block_in_place;
 use super::{Open, Outcome, Session, can_try_again};
 use crate::numbers::Time;
 use crate::old_rows::Pin;
+use crate::sql::actor::Actor;
+use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{FIRST_ISOLATION, ISOLATION, Modes, Plan, SetChange};
 use crate::sql::read_error;
+use crate::sql::rights::Role;
 use crate::sql::settings::{Settings, checked, late_isolation};
+use crate::sql::user::Via;
 use crate::sql::value::Value;
 
 /// The settings of a transaction that has changed some.
@@ -99,11 +103,80 @@ impl Session {
             SetChange::One(name, value) => settings.set(name, value.as_deref()),
             SetChange::Back(name) => settings.set(name, first.get_set(name)),
             SetChange::All => {
-                let isolation = settings.get_set(ISOLATION).map(str::to_string);
-                *settings = first.clone();
-                settings.set(ISOLATION, isolation.as_deref())
+                // Nor do the level and the roles go back.
+                let before = std::mem::replace(settings, first.clone());
+                settings.set(ISOLATION, before.get_set(ISOLATION))?;
+                settings.keep_roles_of(&before)
             }
         };
+        self.change_settings(change, is_local)
+    }
+
+    /// Works out whom the statements run for now.
+    pub(super) fn find_actor(&mut self, catalog: &Catalog) {
+        let users = &catalog.users;
+        // The second one counts what others do while a transaction has its own tables.
+        let edition = (catalog.edition, catalog.rights_as_of);
+        if self.acting.as_ref().is_none_or(|a| a.0 != edition) {
+            self.numbers.renew_user(users);
+        }
+        let session = self.settings().chosen_session_role();
+        let session = session.map(|(name, role)| users.known_name(role).unwrap_or(name));
+        self.numbers.set_session_user(session);
+        // A role stays the same one if it gets another name, and somebody else can have its old name then.
+        let chosen = self.settings().chosen_role();
+        let role = match chosen {
+            Some((_, role)) => role,
+            None => self.numbers.user_role(users),
+        };
+        if let Some((then, known)) = self.acting
+            && known == role
+            // The built-in one can do everything, whatever else changes.
+            && (then == edition || role == Role::FIRST)
+        {
+            return;
+        }
+        let user = self.numbers.user();
+        let name = chosen.map_or(&*user, |(name, _)| name);
+        let actor = Actor::of(users, role, users.known_name(role).unwrap_or(name).into());
+        self.acting = Some((edition, role));
+        self.numbers.set_actor(actor.into());
+    }
+
+    /// Runs `SET ROLE`, or `SET SESSION AUTHORIZATION` if `is_session`.
+    pub(super) fn set_role(
+        &mut self,
+        is_session: bool,
+        name: Option<&str>,
+        is_local: bool,
+    ) -> Result<(), SqlError> {
+        let mut chosen = None;
+        if let Some(name) = name {
+            let catalog = self.catalog();
+            let users = &catalog.users;
+            let role = users.role(name).ok_or_else(|| {
+                let message = format!("role \"{name}\" does not exist");
+                SqlError::new(code::INVALID_PARAMETER, message)
+            })?;
+            let own = match self.settings().chosen_session_role() {
+                Some((_, role)) if !is_session => role,
+                _ => self.numbers.user_role(users),
+            };
+            let may = own == role
+                || users.is_superuser(own)
+                || !is_session && users.roles_of(own, Via::Set).contains(&role);
+            if !may {
+                let what = if is_session {
+                    "session authorization"
+                } else {
+                    "role"
+                };
+                let message = format!("permission denied to set {what} \"{name}\"");
+                return Err(SqlError::new(code::DENIED, message));
+            }
+            chosen = Some((name, role));
+        }
+        let change = |settings: &mut Settings| settings.choose_role(is_session, chosen);
         self.change_settings(change, is_local)
     }
 

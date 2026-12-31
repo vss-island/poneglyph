@@ -6,12 +6,13 @@ use std::sync::Arc;
 use super::{Open, article};
 use crate::numbers::TableNumber;
 use crate::sql::Database;
+use crate::sql::about::{About, Part};
 use crate::sql::catalog::{Catalog, Column, Pending, Table};
-use crate::sql::comments::{Comments, Part};
-use crate::sql::enums::{self, no_type};
+use crate::sql::enums::{self, Made, no_type};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{CommentPlan, Commented};
-use crate::sql::sequence::NewSequence;
+use crate::sql::rights::not_owner;
+use crate::sql::sequence::{NewSequence, Sequence};
 use crate::sql::view::View;
 
 impl Open {
@@ -36,15 +37,11 @@ impl Open {
                 let Some(sequence) = catalog.sequence_named(name) else {
                     return Err(not_found(&catalog, name, "sequence"));
                 };
-                let mut new = NewSequence::of(sequence);
-                new.comments = Arc::new(Comments::on_whole(text.clone()));
-                (sequence.number, (name.as_str().into(), new.encode()))
+                of_sequence(sequence, |comments| comments.whole.clone_from(text))
             }
             Commented::Type(name) => {
                 let made = catalog.types.get(name).ok_or_else(|| no_type(name))?;
-                let comments = Comments::on_whole(text.clone());
-                let new = comments.encode(made.ty.definition().encode());
-                (made.entry.0, (enums::entry_name(name), new))
+                of_type(made, |comments| comments.whole.clone_from(text))
             }
             Commented::Index(name) => {
                 let of_key = |table: &&Arc<Table>| {
@@ -96,6 +93,7 @@ impl Open {
                 }
             }
         };
+        self.check_may_comment(&catalog, &plan.on)?;
         let change = Pending {
             redefined: [(number, new)].into(),
             ..Pending::default()
@@ -104,25 +102,65 @@ impl Open {
     }
 }
 
-/// The number of an entry in the list of tables, and its new name and definition.
-type Entry = (TableNumber, (Arc<str>, Arc<[u8]>));
+impl Open {
+    fn check_may_comment(&self, catalog: &Catalog, on: &Commented) -> Result<(), SqlError> {
+        match on {
+            Commented::Type(name) => {
+                let access = &catalog
+                    .types
+                    .get(name)
+                    .ok_or_else(|| no_type(name))?
+                    .about
+                    .access;
+                self.actor().check_owner(access, "type", name)
+            }
+            Commented::Column { table: name, .. } => {
+                let owns = self.check_owns(catalog, name);
+                owns.map_err(|_| not_owner("relation", name))
+            }
+            Commented::Table(name)
+            | Commented::View(name)
+            | Commented::Sequence(name)
+            | Commented::Index(name)
+            | Commented::Constraint { table: name, .. } => self.check_owns(catalog, name),
+        }
+    }
+}
 
-fn of_table(table: &Arc<Table>, change: impl FnOnce(&mut Comments)) -> Entry {
+/// The number of an entry in the list of tables, and its new name and definition.
+pub(super) type Entry = (TableNumber, (Arc<str>, Arc<[u8]>));
+
+pub(super) fn of_table(table: &Arc<Table>, change: impl FnOnce(&mut About)) -> Entry {
     let mut new = Table::clone(table);
-    change(Arc::make_mut(&mut new.comments));
+    change(Arc::make_mut(&mut new.about));
     (new.number, (new.name.as_str().into(), new.encode()))
 }
 
-fn of_view(view: &View, change: impl FnOnce(&mut Comments)) -> Result<Entry, SqlError> {
+pub(super) fn of_sequence(sequence: &Sequence, change: impl FnOnce(&mut About)) -> Entry {
+    let mut new = NewSequence::of(sequence);
+    change(Arc::make_mut(&mut new.about));
+    let name = sequence.name.as_str().into();
+    (sequence.number, (name, new.encode()))
+}
+
+pub(super) fn of_type(made: &Made, change: impl FnOnce(&mut About)) -> Entry {
+    let mut about = About::clone(&made.about);
+    change(&mut about);
+    let ty = made.ty.definition();
+    let new = about.encode(ty.encode());
+    (made.entry.0, (enums::entry_name(&ty.name), new))
+}
+
+pub(super) fn of_view(view: &View, change: impl FnOnce(&mut About)) -> Result<Entry, SqlError> {
     let mut new = view.new.clone();
-    change(Arc::make_mut(&mut new.comments));
+    change(Arc::make_mut(&mut new.about));
     Ok((view.number, (view.name.as_str().into(), new.encode()?)))
 }
 
-fn put<K: Ord>(comments: &mut BTreeMap<K, String>, key: K, text: &Option<String>) {
+fn put<K: Ord>(about: &mut BTreeMap<K, String>, key: K, text: &Option<String>) {
     match text {
-        Some(text) => comments.insert(key, text.clone()),
-        None => comments.remove(&key),
+        Some(text) => about.insert(key, text.clone()),
+        None => about.remove(&key),
     };
 }
 

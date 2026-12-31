@@ -290,8 +290,8 @@ impl Sums<'_> {
                 match self.eval(known)? {
                     // If this is the first side, the other one isn't computed.
                     Value::Bool(true) if std::ptr::eq(known, a) => Some(()),
-                    Value::Bool(true) => cannot_fail(other).then_some(()),
-                    Value::Null if or_null => cannot_fail(other).then_some(()),
+                    Value::Bool(true) => other.cannot_fail().then_some(()),
+                    Value::Null if or_null => other.cannot_fail().then_some(()),
                     _ => self.demand(other, or_null),
                 }
             }
@@ -328,7 +328,7 @@ impl Sums<'_> {
 
     /// Whether comparing something with `null` gives null, because that is what it is in this row.
     fn is_unknown(&self, null: &Expr, other: &Expr) -> bool {
-        self.stays(null) && self.eval(null).is_some_and(|v| v.is_null()) && cannot_fail(other)
+        self.stays(null) && self.eval(null).is_some_and(|v| v.is_null()) && other.cannot_fail()
     }
 
     fn compare(&mut self, value: &Expr, op: CompareOp, limit: BigDecimal) -> Option<()> {
@@ -484,23 +484,6 @@ impl Sums<'_> {
     }
 }
 
-/// Whether an expression can be computed for every row.
-fn cannot_fail(e: &Expr) -> bool {
-    match e {
-        Expr::Const(_) | Expr::Column(_) => true,
-        Expr::Cast(e, Type::Int2, Type::Int4 | Type::Int8 | Type::Numeric)
-        | Expr::Cast(e, Type::Int4, Type::Int8 | Type::Numeric)
-        | Expr::Cast(e, Type::Int8, Type::Numeric)
-        | Expr::Not(e)
-        | Expr::IsNull(e) => cannot_fail(e),
-        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::IsSame(a, b) => {
-            cannot_fail(a) && cannot_fail(b)
-        }
-        Expr::Between(e, low, high) => [e, low, high].iter().all(|e| cannot_fail(e)),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::change::work_out;
@@ -575,7 +558,7 @@ mod tests {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         })
     }
 

@@ -18,6 +18,8 @@ use super::{Derived, Plan, plan_subquery, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
+use crate::sql::needs::{self, Need};
+use crate::sql::rights::Rights;
 use crate::sql::system::SchemaTable;
 use crate::sql::view::{self, Forbidden, NewView, ParsedView, Read, View};
 
@@ -144,7 +146,7 @@ impl ViewPlan {
             columns,
             reads: seen.take(),
             sql,
-            comments: Arc::default(),
+            about: Arc::default(),
         })
     }
 
@@ -215,6 +217,12 @@ impl Tables<'_> {
                 _ => self.catalog.find(schema, current)?,
             },
         };
+        if !matches!(found, Relation::Schema(_)) {
+            needs::note(Need {
+                by: self.views.within.as_ref().map(|view| view.name.clone()),
+                ..Need::of(current, Rights::SELECT)
+            });
+        }
         if let Some(seen) = &self.views.seen {
             if matches!(found, Relation::Schema(_)) {
                 return Err(SqlError::unsupported("a view of a system table"));

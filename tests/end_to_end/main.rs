@@ -115,7 +115,7 @@ fn pg_dump_can_move_a_database() {
     let dir = TempDir::new().unwrap();
     let start = |name: &str| {
         let server = Server::start(poneglyph().arg(dir.path().join(name)));
-        let sql = "CREATE USER postgres";
+        let sql = "CREATE USER postgres SUPERUSER";
         succeed(of_postgres("psql", &server).args(["-X", "-c", sql]));
         server
     };

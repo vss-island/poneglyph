@@ -5,6 +5,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::catalog::Table;
+use crate::numbers::TableNumber;
 use crate::storage::StorageError;
 
 /// See <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
@@ -69,6 +71,9 @@ pub(crate) mod code {
     pub const NO_SETTING: &str = "42704";
     pub const INVALID_NAME: &str = "42602";
     pub const RESERVED_NAME: &str = "42939";
+    pub const DENIED: &str = "42501";
+    pub const NO_SCHEMA: &str = "3F000";
+    pub const BAD_GRANT: &str = "0LP01";
     pub const NEEDED: &str = "2BP01";
     pub const PROTOCOL: &str = "08P01";
     pub const OUTCOME_UNKNOWN: &str = "08007";
@@ -98,6 +103,61 @@ pub struct SqlError {
     pub code: Cow<'static, str>,
     pub message: String,
     pub hint: Option<Cow<'static, str>>,
+    /// The row that the message names, if there is one. Only this node looks at it.
+    #[serde(skip)]
+    pub(crate) row: Option<Box<NamedRow>>,
+}
+
+/// How messages name a row, or something else that has changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamedRow {
+    /// The table. Only who may read it can know the values.
+    pub table: String,
+    /// Its number, or that of its index that has the values.
+    pub number: Option<TableNumber>,
+    text: String,
+    /// Where the values begin in the text, if there are any.
+    values: Option<usize>,
+}
+
+impl NamedRow {
+    /// `values` are those of its key.
+    pub fn new(table: &Table, columns: &str, values: &str) -> Self {
+        let start = format!("\"{}\" ({columns})=(", table.name);
+        Self {
+            table: table.name.clone(),
+            number: Some(table.number),
+            values: Some(start.len()),
+            text: format!("{start}{values})"),
+        }
+    }
+
+    /// The same if the values come from a row of another table.
+    pub fn with_values_of(&self, table: &Table) -> Self {
+        Self {
+            table: table.name.clone(),
+            number: Some(table.number),
+            ..self.clone()
+        }
+    }
+}
+
+impl From<String> for NamedRow {
+    /// For what isn't a row.
+    fn from(text: String) -> Self {
+        Self {
+            table: String::new(),
+            number: None,
+            text,
+            values: None,
+        }
+    }
+}
+
+impl fmt::Display for NamedRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl SqlError {
@@ -106,6 +166,7 @@ impl SqlError {
             code: code.into(),
             message: message.into(),
             hint: None,
+            row: None,
         }
     }
 
@@ -117,6 +178,23 @@ impl SqlError {
 
     pub(crate) fn unsupported(what: impl fmt::Display) -> Self {
         Self::new(code::UNSUPPORTED, format!("{what} is not supported"))
+    }
+
+    /// Says that the message has the text of this.
+    pub(crate) fn about(mut self, row: &NamedRow) -> Self {
+        self.row = row.values.is_some().then(|| row.clone().into());
+        self
+    }
+
+    /// Takes the values of the row out of the message, for somebody who may not read the table.
+    pub(crate) fn without_values(mut self) -> Self {
+        if let Some(row) = self.row.take()
+            && let Some(start) = row.values
+        {
+            let hidden = format!("{}…)", &row.text[..start]);
+            self.message = self.message.replace(&row.text, &hidden);
+        }
+        self
     }
 
     pub(crate) fn hint(mut self, hint: impl Into<Cow<'static, str>>) -> Self {

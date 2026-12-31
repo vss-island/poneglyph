@@ -20,6 +20,8 @@ use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
+use crate::sql::needs::{self, Need};
+use crate::sql::rights::Rights;
 use crate::sql::value::Type;
 
 /// What becomes of literals and parameters in the output that have no type.
@@ -579,6 +581,11 @@ pub(super) fn plan_for_update(
             return Err(not_found(of));
         }
     }
+    needs::note(Need {
+        columns: (0..table.columns.len()).collect(),
+        is_any: true,
+        ..Need::of(&table.name, Rights::UPDATE)
+    });
     let columns = std::mem::take(&mut rows.columns);
     rows.output
         .extend(table.key.iter().map(|i| Expr::Column(*i)));

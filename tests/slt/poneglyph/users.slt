@@ -17,8 +17,8 @@ query TBBT
 SELECT rolname, rolsuper, rolcanlogin, rolpassword FROM pg_roles ORDER BY rolname
 ----
 Bob t t ********
-ann t t ********
-carl t t ********
+ann f t ********
+carl f t ********
 pg_database_owner f f ********
 poneglyph t t ********
 
@@ -26,7 +26,7 @@ query TTB
 SELECT usename, pg_get_userbyid(usesysid), usesuper FROM pg_user ORDER BY 1 DESC LIMIT 2
 ----
 poneglyph poneglyph t
-carl carl t
+carl carl f
 
 # They are no tables.
 query I
@@ -102,30 +102,11 @@ CREATE USER pg_ann
 statement error (42939)
 CREATE USER public
 
-# A user can do everything, so what sounds like less is refused.
-statement error (0A000)
-CREATE USER eve NOSUPERUSER
-
-statement error (0A000)
-ALTER USER dan NOCREATEDB
-
-statement error (0A000)
-ALTER USER dan NOLOGIN
-
-statement error (0A000)
-CREATE ROLE eve
-
-statement error (0A000)
-CREATE USER eve NOLOGIN
-
 statement error (0A000)
 CREATE USER eve VALID UNTIL '2030-01-01'
 
 statement error (0A000)
 CREATE USER eve CONNECTION LIMIT 5
-
-statement error (0A000)
-CREATE USER eve IN ROLE dan
 
 statement error (0A000)
 ALTER USER dan SET search_path = public
@@ -162,7 +143,7 @@ statement ok
 DROP USER carl
 
 query T
-SELECT rolname FROM pg_roles
+SELECT rolname FROM pg_roles ORDER BY 1 DESC
 ----
 poneglyph
 pg_database_owner

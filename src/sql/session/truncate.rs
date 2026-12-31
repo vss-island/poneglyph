@@ -10,6 +10,7 @@ use crate::sql::Database;
 use crate::sql::catalog::{NewIndex, Pending, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::TruncatePlan;
+use crate::sql::rights::{Kind, Rights};
 use crate::sql::sequence::NewSequence;
 
 impl Open {
@@ -23,6 +24,12 @@ impl Open {
         let catalog = self.own.catalog(db);
         self.own.change_tables(self.own.pending(), catalog);
         let old = self.tables_to_truncate(db, plan)?;
+        let actor = self.actor();
+        for table in &old {
+            for sequence in table.sequences.iter().filter(|_| plan.restarts) {
+                actor.check_owner(&sequence.about.access, "sequence", &sequence.name)?;
+            }
+        }
         let mut change = Pending::default();
         // The new ones come first. Otherwise there would be a moment in which something refers to a table that is gone.
         for table in &old {
@@ -76,6 +83,11 @@ impl Open {
         plan: &TruncatePlan,
     ) -> Result<Vec<Arc<Table>>, SqlError> {
         let catalog = self.own.catalog(db);
+        let actor = self.actor();
+        let check = |table: &Table| {
+            let access = &table.about.access;
+            actor.check(access, Kind::Table, Rights::TRUNCATE, "table", &table.name)
+        };
         let mut tables: Vec<Arc<Table>> = Vec::new();
         for (schema, name) in &plan.names {
             let table = match catalog.find(schema.as_deref(), name) {
@@ -90,6 +102,7 @@ impl Open {
                 }
                 Err(e) => return Err(e),
             };
+            check(&table)?;
             if !tables.iter().any(|other| other.number == table.number) {
                 tables.push(table);
             }
@@ -109,6 +122,7 @@ impl Open {
                         other = other.name,
                     )));
                 }
+                check(other)?;
                 tables.push(other.clone());
                 unseen.push_back(other.clone());
             }
