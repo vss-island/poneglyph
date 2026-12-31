@@ -897,20 +897,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = Arc::new(Database::create(dir.path().join("db"), 4).unwrap());
         let [mut one, mut other] = [(); 2].map(|()| Session::new(database.clone()));
-        let rows = "VALUES (1), (2), (3), (4), (5), (6), (7), (8)";
-        let scripts = [
-            "CREATE TABLE notes (id int PRIMARY KEY)".to_owned(),
-            format!(
+        let (_, error) = one
+            .run_script("CREATE TABLE notes (id int PRIMARY KEY)")
+            .await;
+        assert_eq!(error, None);
+        // Whichever shard coordinates, another one refuses some of these.
+        for taken in 1..=8 {
+            let rows = "VALUES (1), (2), (3), (4), (5), (6), (7), (8)";
+            let begin = format!(
                 "BEGIN; CREATE TABLE lost (id int PRIMARY KEY); INSERT INTO lost {rows};
                  INSERT INTO notes {rows}"
-            ),
-        ];
-        for sql in scripts {
-            assert_eq!(one.run_script(&sql).await.1, None);
+            );
+            assert_eq!(one.run_script(&begin).await.1, None);
+            let insert = format!("INSERT INTO notes VALUES ({taken})");
+            assert_eq!(other.run_script(&insert).await.1, None);
+            assert!(one.run_script("COMMIT").await.1.is_some());
+            assert_eq!(other.run_script("DELETE FROM notes").await.1, None);
         }
-        let (_, error) = other.run_script("INSERT INTO notes VALUES (5)").await;
-        assert_eq!(error, None);
-        assert!(one.run_script("COMMIT").await.1.is_some());
 
         let folder = dir.path().join("backup");
         database.ledger.back_up(&folder).unwrap();
