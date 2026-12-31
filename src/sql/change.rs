@@ -570,6 +570,20 @@ impl OwnRows {
         }
     }
 
+    /// From now on, [`Self::catalog`] is the same until the transaction changes it. Returns `false` if it was already.
+    pub fn hold_catalog(&mut self, db: &Database) -> bool {
+        let is_first = self.changed.is_none();
+        if is_first {
+            self.changed = Some((Pending::default(), self.catalog(db)));
+        }
+        is_first
+    }
+
+    /// Undoes [`Self::hold_catalog`] after a statement that has changed nothing.
+    pub fn let_go_of_catalog(&mut self) {
+        self.changed = None;
+    }
+
     /// Takes over the rights that others have changed since the transaction changed a table. Each statement begins with this.
     pub fn renew_rights(&mut self, db: &Database) {
         if let Some((_, catalog)) = &mut self.changed

@@ -1860,10 +1860,16 @@ impl Session {
                 .transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
             open.own.renew_rights(&self.db);
-            let first = open.writes.is_empty();
+            // A change can take several steps. All must see the same tables and rights, because the commit only notices
+            // what somebody else has changed after those that the last step has seen.
+            let is_held = open.own.hold_catalog(&self.db);
+            let count = open.writes.len();
+            let first = count == 0;
             if !change(open, &self.db)? {
                 if alone {
                     self.transaction = None;
+                } else if is_held && open.writes.len() == count {
+                    open.own.let_go_of_catalog();
                 }
                 return Ok(());
             }
