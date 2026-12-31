@@ -254,7 +254,12 @@ async fn a_connection_can_be_ended() {
             sleep(Duration::from_millis(10)).await;
         }
         // Soon it is gone. The client can notice the end before the server has forgotten the connection.
-        while one(&client, &sql).await == "t" {
+        loop {
+            let was_there = one(&client, &sql).await;
+            if was_there == "f" {
+                break;
+            }
+            assert_eq!(was_there, "t");
             assert!(started.elapsed() < SOON);
             sleep(Duration::from_millis(10)).await;
         }
