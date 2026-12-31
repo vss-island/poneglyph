@@ -31,7 +31,7 @@ use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::old_rows::Pin;
 use crate::pace::Pace;
 use crate::shard::Scope;
-use crate::state::{PastRow, State};
+use crate::state::{NearEntries, NearRows, PastRow, State};
 use crate::store::Direction;
 use crate::types::{Error, RowKey, RowRange, ShardId};
 
@@ -146,9 +146,11 @@ pub(crate) async fn run_on_runtime(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let first = match run_quickly(db, select, params, now, own).await? {
+    let quick = run_quickly(db, select, params, now, own).await?;
+    let has_many_keys = matches!(quick, Quick::HasManyKeys);
+    let first = match quick {
         Quick::Done(rows) => return Ok(rows),
-        Quick::NotTried => Kind::Now,
+        Quick::NotTried | Quick::HasManyKeys => Kind::Now,
         Quick::NeedsPause => Kind::AsOfOneTime,
     };
     // This waits for the shards, and may have many rows to sort.
@@ -159,7 +161,7 @@ pub(crate) async fn run_on_runtime(
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
     let read = || try_readings_of(own.as_of.as_deref(), db, first, read);
-    match waits_by_itself(select, own) {
+    match waits_by_itself(select, own) && !has_many_keys {
         true => read(),
         false => block_in_place(read),
     }
@@ -200,6 +202,8 @@ enum Quick {
     Done(Vec<Vec<Value>>),
     /// It could be much work for this thread, or it reads several shards and one of them is busy.
     NotTried,
+    /// It takes long to work out which rows it needs.
+    HasManyKeys,
     /// The shard has too much to read for [`Reading::Now`].
     NeedsPause,
 }
@@ -284,9 +288,10 @@ async fn look_quickly(
     if as_of.is_some_and(|at| own.catalog(db).is_later(table, at)) {
         return Ok(Quick::NotTried);
     }
-    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS
-        || in_order::is_worth_it(&select, bounds.offset)
-    {
+    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
+        return Ok(Quick::HasManyKeys);
+    }
+    if in_order::is_worth_it(&select, bounds.offset) {
         return Ok(Quick::NotTried);
     }
     let count = db.ledger.shard_count();
