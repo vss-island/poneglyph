@@ -1,0 +1,134 @@
+# MERGE where Postgres 16 has something else
+
+statement ok
+create table w (id int primary key, v int)
+
+statement ok
+insert into w select g, g from generate_series(1, 5) g
+
+statement ok
+merge into w using (values (2), (9)) s (id) on w.id = s.id when matched then update set v = 0 when not matched by target then insert values (s.id, 9) when not matched by source and w.id > 3 then delete when not matched by source then update set v = -v
+
+query ?
+select * from w order by id
+----
+1 -1
+2 0
+3 -3
+9 9
+
+statement error (42601)
+merge into w using (values (2)) s (id) on w.id = s.id when not matched by source then do nothing when not matched by source then delete
+
+statement error (42P01)
+merge into w using (values (2)) s (id) on w.id = s.id when not matched by source and s.id = 1 then delete
+
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id when matched then delete returning w.id
+
+statement error (42601)
+merge into w using (values (2)) s (id) on w.id = s.id when matched then delete when matched and v = 1 then delete
+
+statement error (42601)
+merge into w using (values (2)) s (id) on w.id = s.id when matched then insert values (1, 2)
+
+statement error (42601)
+merge into w using (values (2)) s (id) on w.id = s.id when not matched then insert values (1, 2), (3, 4)
+
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id when not matched then insert values (default, default)
+
+statement error (42601)
+merge into w using (values (2)) s (id) on w.id = s.id
+
+statement error (0A000)
+merge into w using (w as a cross join w as b) on a.id = w.id when matched then delete
+
+statement error (0A000)
+with d as (merge into w using (values (1)) s (id) on w.id = s.id when matched then delete) select 1
+
+statement error (0A000)
+with d as (delete from w where id = 3 returning id) merge into w using d on w.id = d.id when matched then do nothing
+
+statement ok
+with recursive r (n) as (select 1 union all select n + 1 from r where n < 3) merge into w using r on w.id = r.n when matched then update set v = (select max(n) from r)
+
+query ?
+select * from w order by id
+----
+1 3
+2 3
+3 3
+9 9
+
+statement ok
+create role mm
+
+statement ok
+grant select, update on w to mm
+
+statement ok
+set role mm
+
+statement ok
+merge into w using (values (1)) s (v) on w.id = s.v when matched then update set v = 1
+
+statement error (42501)
+merge into w using (values (1)) s (v) on w.id = s.v when matched then delete
+
+statement error (42501)
+merge into w using (values (1)) s (v) on w.id = s.v when not matched then insert values (s.v)
+
+statement ok
+reset role
+
+statement ok
+grant insert (id) on w to mm
+
+statement ok
+set role mm
+
+statement error (42501)
+merge into w using (values (50)) s (id) on w.id = s.id when not matched then insert (id, v) values (s.id, default)
+
+statement ok
+merge into w using (values (2)) s (id) on w.id = s.id when not matched then insert (id) values (s.id)
+
+statement ok
+reset role
+
+statement ok
+revoke all on w from mm
+
+statement ok
+drop role mm
+
+# What several clauses need is evaluated for each of them
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id when matched and random() < 0.5 then delete when matched then update set v = 1
+
+statement error (0A000)
+merge into w using (values (2)) s (id) on w.id = s.id and random() < 0.5 when matched then delete when not matched then insert values (s.id)
+
+statement ok
+merge into w using (select 2 as id, random() as r) s on w.id = s.id when matched and r < 0.5 then update set v = 1 when matched then update set v = 1
+
+# The table and not the query has to be read
+statement error (0A000)
+with w as (select 7 as id) merge into w using (values (2)) s (id) on w.id = s.id when matched then delete
+
+# What a failed try has set doesn't count for the next one
+statement ok
+create table tries (id int primary key)
+
+statement ok
+insert into tries values (1)
+
+statement ok
+set app.n = '0'
+
+statement error (23505)
+merge into tries using (select set_config('app.n', (current_setting('app.n')::int + 1)::text, false)::int as id) s on false when not matched then insert values (s.id)
+
+statement ok
+drop table tries

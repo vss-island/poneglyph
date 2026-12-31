@@ -30,7 +30,7 @@ into the box to search this page.
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |
 | `UPDATE … FROM`, `DELETE … USING` | Yes | |
 | `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |
-| `MERGE` | No | Use `ON CONFLICT` |
+| `MERGE` | Mostly | Without `RETURNING`. See [MERGE](changes.md#merge) |
 | `TRUNCATE` | Yes | Also with `CASCADE` and `RESTART IDENTITY`. See [Empty a table](../guides/change-tables.md#empty-a-table) |
 | `COPY … FROM STDIN`, `TO STDOUT` | Mostly | Text, CSV and binary, but no files on the server. See [Load and save many rows](../guides/load-data.md) |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |

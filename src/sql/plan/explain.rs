@@ -72,7 +72,12 @@ pub(crate) fn plan_explain(
     }
     let is_known = matches!(
         **statement,
-        Sql::Query(_) | Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) | Sql::Execute { .. }
+        Sql::Query(_)
+            | Sql::Insert(_)
+            | Sql::Update(_)
+            | Sql::Delete(_)
+            | Sql::Merge(_)
+            | Sql::Execute { .. }
     );
     if !is_known {
         let text = statement.to_string();

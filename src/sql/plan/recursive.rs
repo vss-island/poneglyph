@@ -132,10 +132,7 @@ pub(super) fn plan_recursive(
     select.columns = first
         .columns
         .iter()
-        .map(|c| OutputColumn {
-            name: c.name.clone(),
-            ty: c.ty,
-        })
+        .map(|c| OutputColumn::new(&c.name, c.ty))
         .collect();
     Ok((
         first,

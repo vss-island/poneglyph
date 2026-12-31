@@ -9,9 +9,10 @@ use super::with::{changes_rows, check_name, count_uses, plan_one, uses};
 use super::{
     Derived, Kept, Named, Plan, Reader, Select, Tables, With, plan_write, unsupported_clause,
 };
+use crate::sql::bind::is_varchar;
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
-use crate::sql::value::Type;
+use crate::sql::value::{Type, Value};
 
 /// Such a statement. All of its parts read the rows as they were before it.
 #[derive(Clone, Debug)]
@@ -20,6 +21,8 @@ pub(crate) struct WithChanges {
     pub parts: Vec<(Arc<Named>, Plan)>,
     /// The statement after the `WITH`.
     pub last: Plan,
+    /// Whether all of this stands for a `MERGE`.
+    pub is_merge: bool,
 }
 
 /// Whether a statement is for [`plan_with_changes`].
@@ -32,6 +35,7 @@ pub(super) fn plan_with_changes(
     query: &ast::Query,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
+    is_merge: bool,
 ) -> Result<Plan, SqlError> {
     let mut rest = query.clone();
     let Some(with) = rest.with.take() else {
@@ -77,7 +81,7 @@ pub(super) fn plan_with_changes(
             parts.push((named, plan));
         }
     }
-    let last = if changes_rows(&rest) {
+    let mut last = if changes_rows(&rest) {
         plan_changing(&rest, &tables, params)?.showing_names()
     } else if rest.locks.is_empty() {
         let mut select = plan_query(&rest, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
@@ -87,7 +91,16 @@ pub(super) fn plan_with_changes(
         let what = "FOR UPDATE after a WITH that changes rows";
         return Err(SqlError::unsupported(what));
     };
-    Ok(Plan::WithChanges(Arc::new(WithChanges { parts, last })))
+    if is_merge {
+        for plan in parts.iter_mut().map(|(_, plan)| plan).chain([&mut last]) {
+            plan.be_part_of_merge()?;
+        }
+    }
+    Ok(Plan::WithChanges(Arc::new(WithChanges {
+        parts,
+        last,
+        is_merge,
+    })))
 }
 
 /// Resolves an INSERT, UPDATE or DELETE that the parser has taken for a query.
@@ -132,14 +145,45 @@ fn columns_of(named: &Named) -> Vec<super::OutputColumn> {
     let column = |c: &Column| super::OutputColumn {
         name: c.name.clone(),
         ty: c.ty,
+        is_varchar: is_varchar(c),
     };
     named.columns.iter().map(column).collect()
 }
 
 impl Plan {
-    /// The same with the rows of the parts before it.
-    pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)]) -> Self {
+    fn be_part_of_merge(&mut self) -> Result<(), SqlError> {
+        match self {
+            Self::Change(change) => {
+                let change = Arc::make_mut(change);
+                change.is_merge = true;
+                // So that it finds a row as often as there are others for it.
+                change.rows.distinct_on = 0;
+            }
+            Self::Insert(insert) => {
+                // Its values are the output of a query, which could have more than they can.
+                let Some(Relation::Query(values)) = insert.query.tables.first() else {
+                    return Ok(());
+                };
+                let (code, what) = match (&values.select.grouping, &values.select.tables[..]) {
+                    (Some(_), _) => (code::GROUPING, "aggregate functions"),
+                    (_, [Relation::Windowed(windowed), ..]) if windowed.calls.is_empty() => {
+                        (code::UNSUPPORTED, "set-returning functions")
+                    }
+                    (_, [Relation::Windowed(_), ..]) => (code::WINDOWING, "window functions"),
+                    _ => return Ok(()),
+                };
+                let message = format!("{what} are not allowed in VALUES");
+                return Err(SqlError::new(code, message));
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    /// The same with the rows of the parts before it, and with the time of the whole statement.
+    pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)], time: &Value) -> Self {
         let fill = |select: &mut Select| {
+            select.fill_statement_time(time);
             for (named, rows) in before {
                 select.fill_with(named, rows);
             }

@@ -61,21 +61,7 @@ pub(super) fn plan_insert(
     };
 
     // The table's column for each value of a row.
-    let mut targets = Vec::new();
-    for column in &insert.columns {
-        let (None, column) = split_name(column)? else {
-            return Err(SqlError::unsupported(format!("the column name {column}")));
-        };
-        let index = table.column(&column).ok_or_else(|| {
-            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
-            SqlError::new(code::NO_COLUMN, message)
-        })?;
-        if targets.contains(&index) {
-            let message = format!("column \"{column}\" specified more than once");
-            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
-        }
-        targets.push(index);
-    }
+    let mut targets = named_columns(&table, &name, &insert.columns)?;
     let all_columns = targets.is_empty();
     if all_columns {
         targets = table.visible_columns().map(|(index, _)| index).collect();
@@ -149,10 +135,7 @@ pub(super) fn plan_insert(
         count = source.columns.len();
         query.output = defaults;
         for (position, (from, index)) in source.columns.iter().zip(&targets).enumerate() {
-            let value = Typed {
-                expr: Expr::Column(position),
-                ty: Some(from.ty),
-            };
+            let value = Typed::new(Expr::Column(position), from.ty);
             check_chosen(*index)?;
             let value = convert_new_value(&mut binder, value, &table.columns[*index])?;
             if !is_ignored(*index) {
@@ -441,6 +424,30 @@ fn refuse_dependent(binder: &Binder, first: usize, clause: &str) -> Result<(), S
     }
 }
 
+/// The positions of the columns that an INSERT names.
+pub(super) fn named_columns(
+    table: &Table,
+    name: &str,
+    columns: &[ast::ObjectName],
+) -> Result<Vec<usize>, SqlError> {
+    let mut targets = Vec::new();
+    for column in columns {
+        let (None, column) = split_name(column)? else {
+            return Err(SqlError::unsupported(format!("the column name {column}")));
+        };
+        let index = table.column(&column).ok_or_else(|| {
+            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if targets.contains(&index) {
+            let message = format!("column \"{column}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        targets.push(index);
+    }
+    Ok(targets)
+}
+
 fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning, SqlError> {
     let mut returning = Returning {
         output: Vec::new(),
@@ -448,9 +455,13 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
     };
     let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
-        let (expr, ty) = binder.bind_output(&e)?;
-        returning.output.push(expr);
-        returning.columns.push(OutputColumn { name, ty });
+        let bound = binder.bind_key(&e)?;
+        returning.output.push(bound.expr);
+        returning.columns.push(OutputColumn {
+            name,
+            ty: bound.ty.unwrap_or(Type::Text),
+            is_varchar: bound.is_varchar,
+        });
     }
     refuse_dependent(binder, before, "RETURNING")?;
     Ok(returning)
@@ -544,6 +555,7 @@ impl Change {
             set: None,
             returning: None,
             looks_up: false,
+            is_merge: false,
         }
     }
 }
@@ -631,10 +643,11 @@ fn plan_change(
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
         looks_up: false,
+        is_merge: false,
     })
 }
 
-fn is_default(e: &Ast) -> bool {
+pub(super) fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 

@@ -127,10 +127,7 @@ fn an_outcome_becomes_the_right_kind_of_response() {
         changed.starts_with("done") && changed.contains('3'),
         "{changed}"
     );
-    let columns = vec![OutputColumn {
-        name: "a".into(),
-        ty: Type::Int4,
-    }];
+    let columns = vec![OutputColumn::new("a", Type::Int4)];
     let rows = |columns| Outcome::Rows {
         tag: "SELECT",
         columns,

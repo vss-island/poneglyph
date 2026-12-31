@@ -322,12 +322,22 @@ impl Session {
             return Ok(());
         }
         if is_repeatable {
-            let db = &self.db;
-            let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes()));
-            let now = now.map_err(read_error)?;
+            self.read_as_of_now()?;
+        }
+        if let Some(open) = &mut self.transaction {
+            open.has_begun = true;
+        }
+        Ok(())
+    }
+
+    /// Lets what follows in the transaction see everything as it is now.
+    pub(super) fn read_as_of_now(&mut self) -> Result<(), SqlError> {
+        let db = &self.db;
+        let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes()));
+        let now = now.map_err(read_error)?;
+        if let Some(open) = &mut self.transaction {
             open.own.as_of = Some(Pin::new(now).into());
         }
-        open.has_begun = true;
         Ok(())
     }
 
