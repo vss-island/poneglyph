@@ -3348,7 +3348,8 @@ impl<'a> Binder<'a> {
                 Type::Interval
             }
             (AggregateKind::Min | AggregateKind::Max, Some(ty))
-                if !matches!(ty, Type::Json | Type::Jsonb) =>
+                if !matches!(ty, Type::Json | Type::Jsonb)
+                    || matches!(name, AggregateName::AnyValue) =>
             {
                 ty
             }

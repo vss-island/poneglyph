@@ -154,6 +154,21 @@ pub(super) fn is_window_function(name: &str) -> bool {
     window_function(name).is_some() || matches!(name, "percent_rank" | "cume_dist")
 }
 
+/// If a function is made of several others, each would have random numbers of its own, and so other rows.
+fn check_fixed(window: &Window<Typed>, name: &str) -> Result<(), SqlError> {
+    let order = window.order.iter().map(|order| &order.by);
+    if window
+        .partition
+        .iter()
+        .chain(order)
+        .any(|e| e.expr.has(Expr::is_random))
+    {
+        let what = format!("{name} with a random number in OVER");
+        return Err(SqlError::unsupported(what));
+    }
+    Ok(())
+}
+
 /// Whether the order is descending, and whether nulls come first in it.
 pub(crate) fn order_options(o: &ast::OrderByExpr) -> Result<(bool, bool), SqlError> {
     let descending = match &o.options.sort {
@@ -315,6 +330,9 @@ impl Binder<'_> {
             }
         }
         let window = self.window_over(over)?;
+        if calls.len() > 1 {
+            check_fixed(&window, &name)?;
+        }
         let calls = calls.into_iter().map(|(function, args, ty)| WindowCall {
             function,
             args,
@@ -348,6 +366,7 @@ impl Binder<'_> {
             return Err(no_function_of(name, &vec![None; call.args.len()]));
         }
         let window = self.window_over(over)?;
+        check_fixed(&window, name)?;
         // The frame doesn't matter to them.
         let up_to = |function, end| {
             let mut window = window.clone();

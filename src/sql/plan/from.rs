@@ -634,19 +634,27 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 /// A function in FROM that returns a single value is a query of one row: `f(a) AS x` means
 /// `LATERAL (SELECT f(a)) AS x (x)`. `None` for everything else.
 fn query_of_call(from: &TableFactor) -> Option<TableFactor> {
-    let TableFactor::Table {
-        name,
-        alias,
-        args: Some(args),
-        with_ordinality: false,
-        ..
-    } = from
-    else {
-        return None;
+    let (name, alias, args) = match from {
+        TableFactor::Table {
+            name,
+            alias,
+            args: Some(args),
+            with_ordinality: false,
+            ..
+        } if args.settings.is_none() => (name, alias, &args.args),
+        // It can use the tables before it anyway.
+        TableFactor::Function {
+            lateral: true,
+            name,
+            args,
+            with_ordinality: false,
+            alias,
+        } => (name, alias, args),
+        _ => return None,
     };
     let function = function_name(name)?;
     let is_known = set_function(&function).is_some() || aggregate_name(name).is_some();
-    if is_known || args.settings.is_some() {
+    if is_known {
         return None;
     }
     let mut query = blank_query("SELECT f()");
@@ -657,7 +665,7 @@ fn query_of_call(from: &TableFactor) -> Option<TableFactor> {
         && let ast::FunctionArguments::List(list) = &mut call.args
     {
         call.name.clone_from(name);
-        list.args.clone_from(&args.args);
+        list.args.clone_from(args);
     }
     let mut alias = alias.clone().unwrap_or_else(|| ast::TableAlias {
         explicit: true,

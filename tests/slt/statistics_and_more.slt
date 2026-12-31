@@ -588,3 +588,63 @@ NULL 29.1416157555517348
 2 29.1519663634744004
 3 30.0735492974630245
 7 NULL
+
+# Results that have no room
+statement error (22003)
+SELECT stddev(x) FROM (VALUES (1e308::float8), (-1e308)) AS v (x)
+
+statement error (22003)
+SELECT covar_pop(x, x) FROM (VALUES (1e200::float8), (-1e200)) AS v (x)
+
+statement error (22004)
+SELECT array_fill(7, NULL)
+
+# An infinite number only matters to the functions that are about it
+query RRRR
+SELECT regr_avgx('Infinity'::float8, 2), regr_avgy('Infinity'::float8, 2), regr_sxx('Infinity'::float8, 2), regr_syy('Infinity'::float8, 2)
+----
+2 Infinity 0 NaN
+
+query RRRRR
+SELECT regr_avgx(y, x), corr(y, x), regr_slope(y, x), regr_r2(y, x), covar_samp(y, x) FROM (VALUES (1::float8, '-Infinity'::float8), (1, 5)) AS v (y, x)
+----
+-Infinity NULL NaN 1 NaN
+
+query RRR
+SELECT covar_pop(y, x), covar_samp(y, x), regr_intercept(y, x) FROM (VALUES ('NaN'::float8, 1::float8)) AS v (y, x)
+----
+NaN NULL NULL
+
+statement error (2201G)
+SELECT width_bucket('Infinity'::float8, 1, 1, 4)
+
+statement error (22003)
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (NULL::float8)) AS v (x)
+
+statement error (22003)
+SELECT percentile_disc(-1) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS v (x) WHERE x > 1
+
+query R
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS v (x) WHERE x > 1
+----
+NULL
+
+query TTTT
+SELECT '_' SIMILAR TO '[[:alpha:]_]', '.' SIMILAR TO '[[:alpha:]_]', 'a%' SIMILAR TO '[^[:digit:]]%', 'ab' SIMILAR TO '[[:alpha:]]_'
+----
+t f t t
+
+query I
+SELECT * FROM LATERAL abs(-1)
+----
+1
+
+query II
+SELECT * FROM (VALUES (-3)) AS v (n), LATERAL abs(v.n) AS a
+----
+-3 3
+
+query TT
+SELECT any_value('{"a": 1}'::jsonb), any_value('[1]'::json)
+----
+"{\"a\": 1}" [1]

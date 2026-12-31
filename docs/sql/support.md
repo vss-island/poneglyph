@@ -70,7 +70,7 @@ into the box to search this page.
 | `CREATE TYPE … AS ENUM`, `ALTER TYPE`, `DROP TYPE` | Yes | See [Enums](types.md#enums) |
 | Ranges, domains and types with several fields | No | Use several columns, and a `CHECK` |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
-| `LIKE`, `ILIKE`, `~`, `~*` | Yes | Also written `~~` and `~~*`. `LIKE ANY (…)` compares with several patterns. `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
+| `LIKE`, `ILIKE`, `~`, `~*` | Yes | Also written `~~` and `~~*`. `LIKE ANY (…)` compares with several patterns. `SIMILAR TO` has no parts in quotes. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |

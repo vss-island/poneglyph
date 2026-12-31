@@ -3,7 +3,7 @@
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{check_text_len, quote_literal};
 use crate::sql::system::quoted;
-use crate::sql::value::Value;
+use crate::sql::value::{Value, check_array_size};
 
 /// `format('%s of %I', …)`, where `%s` stands for a value, `%I` for a name and `%L` for a value in SQL.
 pub(crate) fn format(args: &[Value]) -> Result<Value, SqlError> {
@@ -112,6 +112,7 @@ pub(crate) fn format(args: &[Value]) -> Result<Value, SqlError> {
             result.extend(std::iter::repeat_n(' ', spaces));
         }
     }
+    check_text_len(result.len())?;
     Ok(Value::Text(result))
 }
 
@@ -142,11 +143,17 @@ pub(crate) fn split(args: &[Value]) -> Result<Value, SqlError> {
         [Value::Text(null)] if null == item => Value::Null,
         _ => Value::Text(item.into()),
     };
+    // Each item takes much more memory than its text.
+    let check = |count: usize| check_array_size(count.saturating_mul(size_of::<Value>()));
     let items = match delimiter {
         _ if text.is_empty() => Vec::new(),
         Value::Text(delimiter) if delimiter.is_empty() => vec![item(text)],
-        Value::Text(delimiter) => text.split(delimiter.as_str()).map(item).collect(),
+        Value::Text(delimiter) => {
+            check(text.matches(delimiter.as_str()).count() + 1)?;
+            text.split(delimiter.as_str()).map(item).collect()
+        }
         _ => {
+            check(text.chars().count())?;
             let chars = text.char_indices();
             chars
                 .map(|(start, c)| item(&text[start..start + c.len_utf8()]))
@@ -204,6 +211,19 @@ pub(super) fn similar(pattern: &str, escape: &str) -> Result<Value, SqlError> {
             }
             result.push(c);
             is_in_brackets = c != ']';
+            // The end of a class such as `[:alpha:]` isn't that of the brackets.
+            let kind = chars.next_if(|next| c == '[' && ":.=".contains(*next));
+            if let Some(kind) = kind {
+                result.push(kind);
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    result.push(c);
+                    if c == ']' && last == kind {
+                        break;
+                    }
+                    last = c;
+                }
+            }
         } else {
             match c {
                 '[' => {

@@ -30,7 +30,7 @@ use super::value::{
 };
 
 pub(crate) use floats::Float;
-pub(crate) use statistics::{Ordered, Statistic};
+pub(crate) use statistics::{Ordered, Statistic, check_percentile};
 pub(crate) use texts::{format, split};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1146,7 +1146,7 @@ fn bucket(n: &Value, low: &Value, high: &Value, count: i64) -> Result<Value, Sql
     if low.is_infinite() || high.is_infinite() {
         return refuse("lower and upper bounds must be finite");
     }
-    if n.is_infinite() && count > 0 {
+    if n.is_infinite() && count > 0 && low != high {
         let is_above = (n > 0.0) == (low < high);
         return integer(if is_above { count + 1 } else { 0 }, Type::Int4);
     }

@@ -200,6 +200,11 @@ impl Binder<'_> {
         let mut counts = Expr::And(is_there(&y).into(), is_there(&x).into());
         if let Some(filter) = call.filter {
             let filter = self.bind_condition(filter, "FILTER")?;
+            // Each part would have its own.
+            if filter.has(Expr::is_random) {
+                let what = format!("a random number in the FILTER of {name}");
+                return Err(SqlError::unsupported(what));
+            }
             counts = Expr::And(filter.into(), counts.into());
         }
         let where_both = |e: Expr| {
@@ -215,10 +220,7 @@ impl Binder<'_> {
         if statistic == Statistic::Pairs {
             return Ok((vec![count], Making::Itself));
         }
-        let special = Expr::Or(
-            float(Float::IsSpecial, &y).into(),
-            float(Float::IsSpecial, &x).into(),
-        );
+        let special = [&y, &x].map(|e| float(Float::Special, e));
         let (y, x) = (float(Float::Exact, &y), float(Float::Exact, &x));
         let mut parts = vec![count];
         let sums = [
@@ -229,12 +231,11 @@ impl Binder<'_> {
             product(&y, &x),
         ];
         parts.extend(sums.map(|e| sum(where_both(e))));
-        parts.push(part(
-            AggregateKind::Max,
-            where_both(special),
-            Type::Bool,
-            Type::Bool,
-        ));
+        // Each number has its own, because an infinite `y` doesn't matter to `regr_avgx`.
+        parts.extend(special.map(|e| {
+            let e = where_both(e);
+            part(AggregateKind::Sum, e, Type::Double, Type::Double)
+        }));
         Ok((parts, Making::Call(Pure::OfSums(statistic), Type::Double)))
     }
 

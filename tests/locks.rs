@@ -132,6 +132,14 @@ async fn a_lock_of_a_transaction_ends_with_it() {
     run(&a, sql).await;
     run(&a, "SELECT pg_advisory_lock(3); ROLLBACK TO s").await;
     assert!(!is_free(&b, 1).await && is_free(&b, 2).await && !is_free(&b, 3).await);
+    // Already the error gives them back, not only the ROLLBACK TO.
+    run(
+        &a,
+        "SELECT pg_advisory_xact_lock(1), pg_advisory_xact_lock(2)",
+    )
+    .await;
+    assert_eq!(fails(&a, "SELECT 1 / 0").await, "22012");
+    assert!(!is_free(&b, 1).await && is_free(&b, 2).await);
     run(&a, "ROLLBACK").await;
     assert!(is_free(&b, 1).await && !is_free(&b, 3).await);
 }
@@ -178,4 +186,78 @@ async fn many_clients_take_turns() {
     futures::future::join_all(work).await;
     let (rows, _) = simple(&client, "SELECT max(id) FROM t").await.unwrap();
     assert_eq!(rows[0][0], "160");
+}
+
+/// A statement runs again if somebody else has changed its rows meanwhile. What it does with locks counts only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_runs_again_takes_each_lock_once() {
+    let server = Server::start(2);
+    let (a, b) = tokio::join!(server.connect(), server.connect());
+    run(
+        &a,
+        "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0)",
+    )
+    .await;
+    let calls = "pg_advisory_lock(1), pg_advisory_unlock(5)";
+    for statement in [
+        format!("UPDATE t SET n = n + 1 WHERE id = 1 RETURNING {calls}"),
+        format!(
+            "INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 1 RETURNING {calls}"
+        ),
+        format!(
+            "WITH u AS (UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n) SELECT {calls} FROM u"
+        ),
+        format!(
+            "SET default_transaction_isolation = 'repeatable read'; \
+             UPDATE t SET n = n + 1 WHERE id = 1 RETURNING {calls}"
+        ),
+    ] {
+        run(&b, "SELECT pg_advisory_lock(5), pg_advisory_lock(5)").await;
+        run(&a, "SELECT pg_advisory_lock(1)").await;
+        let other = async {
+            sleep(A_MOMENT).await;
+            run(&a, "UPDATE t SET n = 10 WHERE id = 1").await;
+            run(&a, "SELECT pg_advisory_unlock(1)").await;
+        };
+        // Its own messages, because a script is a transaction, which doesn't run again.
+        let (set, statement) = statement.split_once("; ").unwrap_or(("", &statement));
+        run(&b, set).await;
+        let (result, ()) = tokio::join!(simple(&b, statement), other);
+        let (rows, _) = result.unwrap();
+        assert_eq!(rows[0][1], "t", "{statement}");
+        let (rows, _) = simple(&b, "SELECT n FROM t").await.unwrap();
+        assert_eq!(rows[0][0], "11", "{statement}");
+        for number in [1, 5] {
+            assert!(!is_free(&a, number).await, "{number}: {statement}");
+            run(&b, &format!("SELECT pg_advisory_unlock({number})")).await;
+            assert!(is_free(&a, number).await, "{number}: {statement}");
+        }
+    }
+}
+
+/// Each of them has a thread, and all look at the same list.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_who_wait_do_not_slow_down_the_others() {
+    let server = Server::start(2);
+    let (a, b) = tokio::join!(server.connect(), server.connect());
+    run(&a, "SELECT pg_advisory_lock(1)").await;
+    let clients = futures::future::join_all((0..200).map(|_| server.connect())).await;
+    let turns = clients.iter().map(|client| async {
+        run(client, "SELECT pg_advisory_lock(1)").await;
+        run(client, "SELECT pg_advisory_unlock(1)").await;
+    });
+    let others = async {
+        sleep(A_MOMENT).await;
+        let started = Instant::now();
+        for _ in 0..200 {
+            run(&b, "SELECT pg_advisory_lock(2)").await;
+            run(&b, "SELECT pg_advisory_unlock(2)").await;
+        }
+        run(&a, "SELECT pg_advisory_unlock(1)").await;
+        started.elapsed()
+    };
+    let (_, time) = tokio::join!(futures::future::join_all(turns), others);
+    // It took 40 seconds when each of them looked for deadlocks all the time.
+    assert!(time < SOON / 2, "{time:?}");
+    assert!(is_free(&b, 1).await);
 }

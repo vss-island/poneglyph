@@ -162,7 +162,8 @@ FROM sales GROUP BY 1 ORDER BY 1;
 ## Aggregate functions
 
 Each can have `DISTINCT` and `FILTER`, and can be a window function with `OVER`, except for
-`array_agg`, `string_agg`, those that make JSON, those for bits, and those with `WITHIN GROUP`:
+`array_agg`, `string_agg`, those that make JSON, those for bits, and those with `WITHIN GROUP`. `corr` and the other functions of two
+values can't have `DISTINCT`:
 
 ```sql
 CREATE TABLE entries (id integer PRIMARY KEY, account text NOT NULL, amount bigint NOT NULL);
@@ -273,6 +274,9 @@ the same number. Migration tools use this so that only one of them runs at a tim
 - The locks end with the connection, or with the server. `DISCARD ALL` gives them back too.
 - `ROLLBACK` and errors only give back those of the transaction. `ROLLBACK TO` gives back those that it has taken since the
   savepoint.
+- `SELECT pg_try_advisory_lock(id) FROM t ORDER BY id LIMIT 1` can take the locks of all rows, because Poneglyph sorts them first. Use a
+  subquery with the `LIMIT` for that.
+- All clients together can have at most 100,000 locks, and 256 of them can wait at a time. Otherwise, an error says so.
 - Whoever waits longer than [`lock_timeout`](settings.md#time-limits) gets the error `55P03`. If two wait for each other, one of
   them gets `40P01`.
 - In a [cluster](../run/cluster.md), they fail with `0A000`, because each node would have its own locks.

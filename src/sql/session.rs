@@ -590,7 +590,7 @@ impl Open {
             settings: self.settings.clone(),
             on_commit: self.on_commit.mark(),
             cursors: self.cursors.mark(),
-            locks: self.locks.0.locks.counts().of_transaction,
+            locks: self.locks.0.locks.mark().of_transaction,
             #[cfg(test)]
             state: self.state(),
         };
@@ -767,8 +767,13 @@ impl Session {
                 open.failed = true;
                 if !open.has_savepoints() {
                     open.writes = Writes::default();
-                    self.numbers.locks.keep_of_transaction(0);
                 }
+                // Nothing before that savepoint can be undone alone, but all since then is.
+                let locks = open
+                    .savepoints
+                    .last()
+                    .map_or(0, |savepoint| savepoint.locks);
+                self.numbers.locks.keep_of_transaction(locks);
             }
             None => {}
         }
@@ -1122,6 +1127,7 @@ impl Session {
         // Not in each part, which may need what another one has set.
         let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
         self.numbers.show_settings(now, afterwards);
+        self.numbers.locks.begin_statement();
         let interrupt = self.start_interrupt();
         let result = {
             let statement = pin!(async {
@@ -1183,7 +1189,7 @@ impl Session {
         }
         let alone = self.transaction.is_none();
         let started = Instant::now();
-        let locks = self.numbers.locks.counts();
+        let locks = self.numbers.locks.mark();
         loop {
             self.renew_rights();
             // It can be older than the last change of a table.
@@ -1414,7 +1420,7 @@ impl Session {
                 self.close_cursor(None)?;
                 self.set_role(true, None, false)?;
                 self.set(&SetChange::All, false)?;
-                self.numbers.locks.keep_of_session(0);
+                self.numbers.locks.release_session();
                 self.discard_temporary().await?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
@@ -2348,6 +2354,7 @@ impl Session {
     ) -> Result<Outcome, SqlError> {
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let locks = self.numbers.locks.mark();
         loop {
             let open = self
                 .transaction
@@ -2382,7 +2389,10 @@ impl Session {
                 result => result,
             };
             match result {
-                Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
+                Err(e) if alone && can_try_again(&e, started) => {
+                    self.transaction = None;
+                    self.numbers.locks.go_back(locks);
+                }
                 Err(e) => return Err(e),
                 Ok((count, output)) => {
                     let tag = "INSERT 0";
@@ -2411,6 +2421,7 @@ impl Session {
         let now = self.now();
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let locks = self.numbers.locks.mark();
         if alone || self.can_guess {
             let open = self
                 .transaction
@@ -2422,7 +2433,7 @@ impl Session {
                     false => Ok(()),
                 };
                 match result {
-                    Err(e) if may_be_wrong_guess(&e) => {}
+                    Err(e) if may_be_wrong_guess(&e) => self.numbers.locks.go_back(locks),
                     result => {
                         let tag = change.command();
                         return result.map(|()| Outcome::Changed { tag, count });
@@ -2436,7 +2447,10 @@ impl Session {
         loop {
             // Like Postgres, a statement by itself then changes the rows that are there now.
             match self.try_change(change, params, &now, alone).await {
-                Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
+                Err(e) if alone && can_try_again(&e, started) => {
+                    self.transaction = None;
+                    self.numbers.locks.go_back(locks);
+                }
                 result => return result,
             }
         }

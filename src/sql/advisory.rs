@@ -2,7 +2,7 @@
 //!
 //! They are in the memory of the server. So they end with it, like those of Postgres.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ use super::{Database, interrupt};
 const STEP: Duration = Duration::from_millis(50);
 /// Each client that waits has a thread of its own, and those are limited.
 const MAX_WAITING: usize = 256;
+/// How many locks all clients can have together, and how many of its session a statement can take.
+const MAX_LOCKS: usize = 100_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -31,7 +33,7 @@ pub(crate) enum Key {
 }
 
 /// What a client has or wants. Any number of clients can have the same lock if all of them share it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Lock {
     pub key: Key,
     pub is_shared: bool,
@@ -57,15 +59,29 @@ impl Owner {
 #[derive(Default)]
 pub(crate) struct Advisory {
     state: Mutex<State>,
-    released: Condvar,
 }
 
 #[derive(Default)]
 struct State {
-    /// Every lock as often as its owner has taken it.
-    held: HashMap<Key, Vec<(Owner, Lock)>>,
+    held: HashMap<Key, Vec<Held>>,
+    /// How many there are in `held`.
+    count: usize,
     /// Those who wait, in the order in which they came.
-    waiting: Vec<(Owner, Lock)>,
+    waiting: Vec<Waiting>,
+}
+
+struct Held {
+    owner: Owner,
+    lock: Lock,
+    /// How often its owner has taken it.
+    times: usize,
+}
+
+struct Waiting {
+    owner: Owner,
+    lock: Lock,
+    /// Wakes only this one.
+    free: Arc<Condvar>,
 }
 
 impl State {
@@ -73,40 +89,68 @@ impl State {
     /// others who wait, because they may wait for that.
     fn blockers(&self, owner: Owner, lock: Lock) -> impl Iterator<Item = Owner> {
         let held = self.held.get(&lock.key).map_or(&[][..], |all| all);
-        let has_it = held.iter().any(|(other, _)| *other == owner);
+        let has_it = held.iter().any(|held| held.owner == owner);
         let earlier = self
             .waiting
             .iter()
-            .take_while(move |(other, _)| *other != owner);
-        let earlier = earlier.filter(move |_| !has_it);
-        let is_blocker =
-            move |(other, own): &&(Owner, Lock)| *other != owner && own.conflicts(lock);
+            .take_while(move |other| !has_it && other.owner != owner)
+            .map(|other| (other.owner, other.lock));
         held.iter()
+            .map(|held| (held.owner, held.lock))
             .chain(earlier)
-            .filter(is_blocker)
-            .map(|(other, _)| *other)
+            .filter(move |(other, own)| *other != owner && own.conflicts(lock))
+            .map(|(other, _)| other)
     }
 
-    fn take(&mut self, owner: Owner, lock: Lock) {
-        self.held.entry(lock.key).or_default().push((owner, lock));
+    fn is_free(&self, owner: Owner, lock: Lock) -> bool {
+        self.blockers(owner, lock).next().is_none()
+    }
+
+    fn take(&mut self, owner: Owner, lock: Lock) -> Result<(), SqlError> {
+        let all = self.held.entry(lock.key).or_default();
+        if let Some(held) = all.iter_mut().find(|h| h.owner == owner && h.lock == lock) {
+            held.times += 1;
+            return Ok(());
+        }
+        if self.count >= MAX_LOCKS {
+            if all.is_empty() {
+                self.held.remove(&lock.key);
+            }
+            return Err(too_many());
+        }
+        self.count += 1;
+        all.push(Held {
+            owner,
+            lock,
+            times: 1,
+        });
+        Ok(())
+    }
+
+    /// Wakes those who wait for this and can have it now.
+    fn wake(&self, key: Key) {
+        for waiting in self.waiting.iter().filter(|w| w.lock.key == key) {
+            if self.is_free(waiting.owner, waiting.lock) {
+                waiting.free.notify_one();
+            }
+        }
     }
 
     /// Whether `owner` waits for somebody who waits for `owner`.
     fn is_deadlock(&self, owner: Owner) -> bool {
-        let mut seen = vec![owner];
-        let mut next = 0;
-        while let Some(waiting) = seen.get(next).copied() {
-            next += 1;
-            let wanted = self.waiting.iter().find(|(other, _)| *other == waiting);
-            for blocker in wanted
-                .into_iter()
-                .flat_map(|(_, lock)| self.blockers(waiting, *lock))
-            {
+        let wanted: HashMap<_, _> = self.waiting.iter().map(|w| (w.owner, w.lock)).collect();
+        let mut seen = HashSet::from([owner]);
+        let mut next = vec![owner];
+        while let Some(waiting) = next.pop() {
+            let Some(lock) = wanted.get(&waiting) else {
+                continue;
+            };
+            for blocker in self.blockers(waiting, *lock) {
                 if blocker == owner {
                     return true;
                 }
-                if !seen.contains(&blocker) {
-                    seen.push(blocker);
+                if seen.insert(blocker) {
+                    next.push(blocker);
                 }
             }
         }
@@ -114,15 +158,20 @@ impl State {
     }
 }
 
+fn too_many() -> SqlError {
+    let message = format!("there can't be more than {MAX_LOCKS} advisory locks");
+    SqlError::new(code::OUT_OF_MEMORY, message)
+}
+
 impl Advisory {
     /// Takes the lock if nobody is in the way.
-    fn try_take(&self, owner: Owner, wanted: Lock) -> bool {
+    fn try_take(&self, owner: Owner, wanted: Lock) -> Result<bool, SqlError> {
         let mut state = lock(&self.state);
-        let is_free = state.blockers(owner, wanted).next().is_none();
+        let is_free = state.is_free(owner, wanted);
         if is_free {
-            state.take(owner, wanted);
+            state.take(owner, wanted)?;
         }
-        is_free
+        Ok(is_free)
     }
 
     /// Waits for the lock, but not longer than this. The thread must have nothing else to do.
@@ -133,47 +182,58 @@ impl Advisory {
             let message = "too many clients wait for advisory locks";
             return Err(SqlError::new("53300", message));
         }
-        state.waiting.push((owner, wanted));
-        let result = loop {
-            if state.blockers(owner, wanted).next().is_none() {
-                state.take(owner, wanted);
-                break Ok(());
-            }
-            // Whoever makes the circle complete is the last one to begin to wait.
-            if state.is_deadlock(owner) {
-                break Err(SqlError::new(code::DEADLOCK, "deadlock detected"));
-            }
-            if end.is_some_and(|end| Instant::now() >= end) {
-                let message = "canceling statement due to lock timeout";
-                break Err(SqlError::new(code::LOCK_NOT_AVAILABLE, message));
-            }
-            let left = end.map_or(STEP, |end| end.saturating_duration_since(Instant::now()));
-            let waited = self.released.wait_timeout(state, STEP.min(left));
-            state = waited.unwrap_or_else(PoisonError::into_inner).0;
-            if let Err(e) = interrupt::check() {
-                break Err(e);
+        let free = Arc::new(Condvar::new());
+        state.waiting.push(Waiting {
+            owner,
+            lock: wanted,
+            free: free.clone(),
+        });
+        // Whoever makes the circle complete is the last one to begin to wait. So it is enough to look once.
+        let result = if state.is_deadlock(owner) {
+            Err(SqlError::new(code::DEADLOCK, "deadlock detected"))
+        } else {
+            loop {
+                if state.is_free(owner, wanted) {
+                    break state.take(owner, wanted);
+                }
+                if end.is_some_and(|end| Instant::now() >= end) {
+                    let message = "canceling statement due to lock timeout";
+                    break Err(SqlError::new(code::LOCK_NOT_AVAILABLE, message));
+                }
+                let left = end.map_or(STEP, |end| end.saturating_duration_since(Instant::now()));
+                let waited = free.wait_timeout(state, STEP.min(left));
+                state = waited.unwrap_or_else(PoisonError::into_inner).0;
+                if let Err(e) = interrupt::check() {
+                    break Err(e);
+                }
             }
         };
-        state.waiting.retain(|(other, _)| *other != owner);
+        state.waiting.retain(|other| other.owner != owner);
         // Others may have waited only because this one came first.
-        self.released.notify_all();
+        state.wake(wanted.key);
         result
     }
 
     /// Returns `false` if the owner doesn't have it.
     fn release(&self, owner: Owner, given: Lock) -> bool {
         let mut state = lock(&self.state);
-        let Some(held) = state.held.get_mut(&given.key) else {
+        let Some(all) = state.held.get_mut(&given.key) else {
             return false;
         };
-        let Some(index) = held.iter().rposition(|own| *own == (owner, given)) else {
+        let index = all.iter().position(|h| h.owner == owner && h.lock == given);
+        let Some(index) = index else {
             return false;
         };
-        held.remove(index);
-        if held.is_empty() {
+        all[index].times -= 1;
+        if all[index].times > 0 {
+            return true;
+        }
+        all.swap_remove(index);
+        if all.is_empty() {
             state.held.remove(&given.key);
         }
-        self.released.notify_all();
+        state.count -= 1;
+        state.wake(given.key);
         true
     }
 }
@@ -181,9 +241,44 @@ impl Advisory {
 /// The locks that a connection has.
 #[derive(Default)]
 pub(crate) struct Own {
-    /// Until it gives them back or ends.
-    of_session: Vec<Lock>,
+    /// Until it gives them back or ends, and how often it has taken each before this statement.
+    of_session: HashMap<Lock, usize>,
+    /// Those of the session that this statement has taken. If it runs again, it gives them back first.
+    new: Vec<Lock>,
+    /// What this statement has given back. Somebody else can have it since.
+    given: Vec<Lock>,
+    /// The same of its earlier tries. To give these back again changes nothing.
+    given_before: Vec<Lock>,
+    /// In the order in which they were taken, and each only once, because nothing but the end of the transaction or a
+    /// savepoint gives them back.
     of_transaction: Vec<Lock>,
+    /// The same ones.
+    is_of_transaction: HashSet<Lock>,
+}
+
+impl Own {
+    /// Returns whether it had the lock, and whether that has to be given back now.
+    fn remove(&mut self, lock: Lock) -> (bool, bool) {
+        let is_it = |own: &Lock| *own == lock;
+        if let Some(index) = self.given_before.iter().position(is_it) {
+            self.given_before.swap_remove(index);
+            self.given.push(lock);
+            return (true, false);
+        }
+        if let Some(index) = self.new.iter().rposition(is_it) {
+            self.new.remove(index);
+            return (true, true);
+        }
+        let Some(times) = self.of_session.get_mut(&lock) else {
+            return (false, false);
+        };
+        *times -= 1;
+        if *times == 0 {
+            self.of_session.remove(&lock);
+        }
+        self.given.push(lock);
+        (true, true)
+    }
 }
 
 /// What a connection does with its locks.
@@ -235,10 +330,10 @@ impl LockFunction {
     }
 }
 
-/// How many locks the session and the transaction have.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Counts {
-    pub of_session: usize,
+/// What a statement and its transaction have taken so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mark {
+    new: usize,
     pub of_transaction: usize,
 }
 
@@ -277,14 +372,22 @@ impl Locks {
         let all = &self.db.advisory;
         if function.call == LockCall::Release {
             let mut own = lock(&self.own);
-            let index = own.of_session.iter().rposition(|own| *own == wanted);
-            let Some(index) = index else {
-                return Ok(false);
-            };
-            own.of_session.remove(index);
-            return Ok(all.release(self.owner, wanted));
+            let (had_it, has_it) = own.remove(wanted);
+            if has_it {
+                all.release(self.owner, wanted);
+            }
+            return Ok(had_it);
         }
-        if !all.try_take(self.owner, wanted) {
+        {
+            let own = lock(&self.own);
+            if function.is_of_transaction && own.is_of_transaction.contains(&wanted) {
+                return Ok(true);
+            }
+            if own.new.len() >= MAX_LOCKS {
+                return Err(too_many());
+            }
+        }
+        if !all.try_take(self.owner, wanted)? {
             if function.call == LockCall::Try {
                 return Ok(false);
             }
@@ -292,39 +395,65 @@ impl Locks {
             block_in_place(|| all.take(self.owner, wanted, limit))?;
         }
         let mut own = lock(&self.own);
-        match function.is_of_transaction {
-            true => own.of_transaction.push(wanted),
-            false => own.of_session.push(wanted),
+        if function.is_of_transaction {
+            own.of_transaction.push(wanted);
+            own.is_of_transaction.insert(wanted);
+        } else {
+            own.new.push(wanted);
         }
         Ok(true)
     }
 
-    pub fn counts(&self) -> Counts {
+    /// What was taken until now doesn't belong to the next statement.
+    pub fn begin_statement(&self) {
+        let mut own = lock(&self.own);
+        let own = &mut *own;
+        for lock in own.new.drain(..) {
+            *own.of_session.entry(lock).or_default() += 1;
+        }
+        own.given.clear();
+        own.given_before.clear();
+    }
+
+    pub fn mark(&self) -> Mark {
         let own = lock(&self.own);
-        Counts {
-            of_session: own.of_session.len(),
+        Mark {
+            new: own.new.len(),
             of_transaction: own.of_transaction.len(),
         }
     }
 
-    /// Gives back all but the first ones, for example because a statement runs again.
-    pub fn go_back(&self, to: Counts) {
+    /// The statement runs again. So this gives back what it has taken since then, and remembers what it has given back.
+    pub fn go_back(&self, to: Mark) {
         self.keep_of_transaction(to.of_transaction);
-        self.keep_of_session(to.of_session);
+        let mut own = lock(&self.own);
+        let own = &mut *own;
+        for lock in own.new.drain(to.new.min(own.new.len())..) {
+            self.db.advisory.release(self.owner, lock);
+        }
+        own.given_before.append(&mut own.given);
     }
 
     /// Gives back the locks of the transaction, except for the first ones.
     pub fn keep_of_transaction(&self, count: usize) {
-        self.keep(&mut lock(&self.own).of_transaction, count);
+        let mut own = lock(&self.own);
+        let own = &mut *own;
+        for lock in own
+            .of_transaction
+            .drain(count.min(own.of_transaction.len())..)
+        {
+            own.is_of_transaction.remove(&lock);
+            self.db.advisory.release(self.owner, lock);
+        }
     }
 
-    /// The same for those of the session.
-    pub fn keep_of_session(&self, count: usize) {
-        self.keep(&mut lock(&self.own).of_session, count);
-    }
-
-    fn keep(&self, own: &mut Vec<Lock>, count: usize) {
-        for lock in own.drain(count.min(own.len())..) {
+    /// Gives back all of the session, but not those of the transaction.
+    pub fn release_session(&self) {
+        let mut own = lock(&self.own);
+        let own = &mut *own;
+        let old = own.of_session.drain();
+        let old = old.flat_map(|(lock, times)| std::iter::repeat_n(lock, times));
+        for lock in old.chain(own.new.drain(..)) {
             self.db.advisory.release(self.owner, lock);
         }
     }
@@ -335,7 +464,8 @@ pub(crate) struct OfSession(pub Arc<Numbers>);
 
 impl Drop for OfSession {
     fn drop(&mut self) {
-        self.0.locks.go_back(Counts::default());
+        self.0.locks.keep_of_transaction(0);
+        self.0.locks.release_session();
     }
 }
 
@@ -365,17 +495,17 @@ mod tests {
             is_shared: true,
             ..ONE
         };
-        assert!(all.try_take(a, shared));
-        assert!(all.try_take(b, shared));
-        assert!(!all.try_take(c, ONE));
+        assert!(all.try_take(a, shared).unwrap());
+        assert!(all.try_take(b, shared).unwrap());
+        assert!(!all.try_take(c, ONE).unwrap());
         std::thread::scope(|scope| {
             let waits = scope.spawn(|| all.take(c, ONE, None));
             while lock(&all.state).waiting.is_empty() {
                 std::thread::yield_now();
             }
             // Somebody new must not overtake the one who waits, but who has the lock already can share it again.
-            assert!(!all.try_take(Owner::new(), shared));
-            assert!(all.try_take(a, shared));
+            assert!(!all.try_take(Owner::new(), shared).unwrap());
+            assert!(all.try_take(a, shared).unwrap());
             for owner in [a, a, b] {
                 assert!(!waits.is_finished());
                 assert!(all.release(owner, shared));
@@ -396,7 +526,7 @@ mod tests {
             key: Key::Two(0, 1),
             is_shared: false,
         };
-        assert!(all.try_take(a, ONE) && all.try_take(b, two));
+        assert!(all.try_take(a, ONE).unwrap() && all.try_take(b, two).unwrap());
         std::thread::scope(|scope| {
             let waits = scope.spawn(|| all.take(a, two, None));
             while lock(&all.state).waiting.is_empty() {
@@ -406,5 +536,24 @@ mod tests {
             assert!(all.release(b, two));
             assert!(waits.join().unwrap().is_ok());
         });
+    }
+
+    #[test]
+    fn there_can_only_be_so_many() {
+        let all = Advisory::default();
+        let owner = Owner::new();
+        let with = |n| Lock {
+            key: Key::One(n),
+            is_shared: false,
+        };
+        for n in 0..MAX_LOCKS as i64 {
+            assert!(all.try_take(owner, with(n)).unwrap());
+        }
+        let more = with(-1);
+        let error = all.try_take(owner, more).unwrap_err();
+        assert_eq!(error.code, code::OUT_OF_MEMORY);
+        // The same one again needs no room.
+        assert!(all.try_take(owner, with(0)).unwrap());
+        assert!(all.release(owner, with(1)) && all.try_take(owner, more).unwrap());
     }
 }

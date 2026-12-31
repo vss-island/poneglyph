@@ -30,6 +30,8 @@ pub(crate) enum Float {
     Exact,
     /// Whether it is infinite or not a number.
     IsSpecial,
+    /// The number itself if it is, and otherwise 0.
+    Special,
 }
 
 impl Float {
@@ -38,6 +40,8 @@ impl Float {
         let n = match self {
             Self::Exact => return Ok(Value::Numeric(super::statistics::exact(a))),
             Self::IsSpecial => return Ok(Value::Bool(!a.is_finite())),
+            Self::Special if a.is_finite() => 0.0,
+            Self::Special => a,
             Self::Sin | Self::Cos | Self::Tan | Self::Cot if a.is_infinite() => return refuse(),
             Self::Asin | Self::Acos | Self::Atanh if a.abs() > 1.0 => return refuse(),
             Self::Acosh if a < 1.0 => return refuse(),

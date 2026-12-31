@@ -55,6 +55,11 @@ fn float(n: f64) -> Value {
     Value::Double(Double(n))
 }
 
+/// The same for the result from finite numbers. If it is infinite, it was too large.
+fn finite(n: f64) -> Result<Value, SqlError> {
+    Double::checked(n, false, true).map(Value::Double)
+}
+
 /// A floating point number with all of its digits, or 0 if it has none.
 pub(super) fn exact(n: f64) -> BigDecimal {
     if !n.is_finite() || n == 0.0 {
@@ -109,17 +114,15 @@ impl Statistic {
         !matches!(self, Self::Variance { .. })
     }
 
-    /// Works out the result from the count, the sums and the sums of the products. For floating point numbers, there is one
-    /// more that says whether one of them was infinite or not a number.
+    /// Works out the result from the count, the sums and the sums of the products. For one floating point number, there is
+    /// one more that says whether any was infinite or not a number. For pairs, there are the sums of just those.
     pub(super) fn of_sums(self, sums: &[Value]) -> Result<Value, SqlError> {
         let (sums, is_float) = match sums {
             [sums @ .., Value::Bool(true)] if !sums.is_empty() => {
                 return Ok(match self {
-                    Self::Variance { .. } | Self::Covariance { is_sample: true }
-                        if matches!(sums, [Value::Int(1), ..]) && self.needs_two() =>
-                    {
-                        Value::Null
-                    }
+                    Self::Variance {
+                        is_sample: true, ..
+                    } if matches!(sums, [Value::Int(1), ..]) => Value::Null,
                     _ => float(f64::NAN),
                 });
             }
@@ -131,7 +134,7 @@ impl Statistic {
                 Value::Int(count),
                 Value::Numeric(sum),
                 Value::Numeric(squares),
-            ] => Ok(self.of_one(*count, sum, squares, is_float)),
+            ] => self.of_one(*count, sum, squares, is_float),
             [
                 Value::Int(count),
                 Value::Numeric(y),
@@ -139,19 +142,11 @@ impl Statistic {
                 Value::Numeric(yy),
                 Value::Numeric(xx),
                 Value::Numeric(xy),
-            ] => Ok(self.of_pairs(*count, [y, x], [yy, xx, xy])),
+                Value::Double(special_y),
+                Value::Double(special_x),
+            ] => self.of_pairs(*count, [y, x], [yy, xx, xy], [special_y.0, special_x.0]),
             _ => unreachable!("{self:?} of {sums:?}"),
         }
-    }
-
-    fn needs_two(self) -> bool {
-        matches!(
-            self,
-            Self::Variance {
-                is_sample: true,
-                ..
-            } | Self::Covariance { is_sample: true }
-        )
     }
 
     /// The same for a list of the values. Nulls don't count.
@@ -189,30 +184,36 @@ impl Statistic {
         self.of_sums(&sums)
     }
 
-    fn of_one(self, count: i64, sum: &BigDecimal, squares: &BigDecimal, is_float: bool) -> Value {
+    fn of_one(
+        self,
+        count: i64,
+        sum: &BigDecimal,
+        squares: &BigDecimal,
+        is_float: bool,
+    ) -> Result<Value, SqlError> {
         let Self::Variance { is_sample, is_root } = self else {
             unreachable!("{self:?} is of pairs");
         };
         if is_sample && count < 2 {
-            return Value::Null;
+            return Ok(Value::Null);
         }
         let n = BigDecimal::from(count);
         let above = spread(&n, squares, sum, sum);
         let below = &n * BigDecimal::from(count - i64::from(is_sample));
         if is_float {
             let variance = quotient(&above, &below);
-            return float(if is_root { variance.sqrt() } else { variance });
+            return finite(if is_root { variance.sqrt() } else { variance });
         }
         if !above.is_positive() {
-            return Value::Numeric(BigDecimal::zero());
+            return Ok(Value::Numeric(BigDecimal::zero()));
         }
         // As many decimal places as Postgres shows.
         let above = above.with_scale(2 * sum.fractional_digit_count());
         let variance = divide(&above, &below);
-        Value::Numeric(match is_root {
+        Ok(Value::Numeric(match is_root {
             true => root_with_scale(&variance, variance.fractional_digit_count()),
             false => variance,
-        })
+        }))
     }
 
     fn of_pairs(
@@ -220,33 +221,42 @@ impl Statistic {
         count: i64,
         [y, x]: [&BigDecimal; 2],
         [yy, xx, xy]: [&BigDecimal; 3],
-    ) -> Value {
+        [special_y, special_x]: [f64; 2],
+    ) -> Result<Value, SqlError> {
         let n = BigDecimal::from(count);
         let of_x = spread(&n, xx, x, x);
         let of_y = spread(&n, yy, y, y);
         let of_both = spread(&n, xy, x, y);
+        let (has_y, has_x) = (special_y != 0.0, special_x != 0.0);
+        // Whether all are the same.
+        let (is_flat_y, is_flat_x) = (!has_y && of_y.is_zero(), !has_x && of_x.is_zero());
         // How much of the spread of one number the other one explains.
         let fit = || quotient(&(&of_both * &of_both), &(&of_x * &of_y));
-        float(match self {
-            Self::Covariance { is_sample: true } if count < 2 => return Value::Null,
+        finite(match self {
+            Self::Covariance { is_sample: true } if count < 2 => return Ok(Value::Null),
+            Self::AverageX if has_x => return Ok(float(special_x)),
+            Self::AverageY if has_y => return Ok(float(special_y)),
+            Self::AverageX => quotient(x, &n),
+            Self::AverageY => quotient(y, &n),
+            Self::SquaresX if !has_x => quotient(&of_x, &n),
+            Self::SquaresY if !has_y => quotient(&of_y, &n),
+            Self::Correlation if is_flat_x || is_flat_y => return Ok(Value::Null),
+            Self::Slope | Self::Intercept | Self::Fit if is_flat_x => return Ok(Value::Null),
+            Self::Fit if is_flat_y => 1.0,
+            _ if has_x || has_y => f64::NAN,
             Self::Covariance { is_sample } => quotient(
                 &of_both,
                 &(&n * BigDecimal::from(count - i64::from(is_sample))),
             ),
-            Self::Correlation if of_x.is_zero() || of_y.is_zero() => return Value::Null,
             Self::Correlation if of_both.is_negative() => -fit().sqrt(),
             Self::Correlation => fit().sqrt(),
-            Self::Slope | Self::Intercept | Self::Fit if of_x.is_zero() => return Value::Null,
             Self::Slope => quotient(&of_both, &of_x),
             Self::Intercept => quotient(&(y * &of_x - x * &of_both), &(&n * &of_x)),
-            Self::Fit if of_y.is_zero() => 1.0,
             Self::Fit => fit(),
-            Self::AverageX => quotient(x, &n),
-            Self::AverageY => quotient(y, &n),
-            Self::SquaresX => quotient(&of_x, &n),
-            Self::SquaresY => quotient(&of_y, &n),
             Self::Products => quotient(&of_both, &n),
-            Self::Variance { .. } | Self::Pairs => unreachable!("{self:?} is not of pairs"),
+            Self::Variance { .. } | Self::Pairs | Self::SquaresX | Self::SquaresY => {
+                unreachable!("{self:?} is not of pairs")
+            }
         })
     }
 }
@@ -276,6 +286,15 @@ pub(crate) enum Ordered {
     Mode,
 }
 
+pub(crate) fn check_percentile(place: f64) -> Result<(), SqlError> {
+    if (0.0..=1.0).contains(&place) {
+        return Ok(());
+    }
+    let place = Double(place);
+    let message = format!("percentile value {place} is not between 0 and 1");
+    Err(SqlError::new(code::OUT_OF_RANGE, message))
+}
+
 impl Ordered {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
@@ -295,6 +314,9 @@ impl Ordered {
     }
 
     pub(super) fn call(self, list: &[Value], places: Option<&Value>) -> Result<Value, SqlError> {
+        if let Some(Value::Double(place)) = places {
+            check_percentile(place.0)?;
+        }
         // Nulls are at one of the ends.
         let list: Vec<_> = list.iter().filter(|value| !value.is_null()).collect();
         match places {
@@ -320,11 +342,7 @@ impl Ordered {
     }
 
     fn at(self, list: &[&Value], place: f64) -> Result<Value, SqlError> {
-        if !(0.0..=1.0).contains(&place) {
-            let place = Double(place);
-            let message = format!("percentile value {place} is not between 0 and 1");
-            return Err(SqlError::new(code::OUT_OF_RANGE, message));
-        }
+        check_percentile(place)?;
         let count = list.len() as f64;
         if self == Self::First {
             let index = (place * count).ceil().max(1.0) as usize - 1;

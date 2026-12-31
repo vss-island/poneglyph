@@ -17,7 +17,7 @@ use tokio::task::block_in_place;
 
 use super::about::About;
 use super::actor::Actor;
-use super::advisory::{Counts, Key, LockCall, Locks};
+use super::advisory::{Key, LockCall, Locks, Mark};
 use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
@@ -476,7 +476,7 @@ struct OfSession {
 
 /// See [`Numbers::shown_settings`].
 #[derive(Clone)]
-pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>, Counts);
+pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>, Mark);
 
 /// See [`Numbers::last`].
 #[derive(Clone)]
@@ -542,7 +542,7 @@ impl Numbers {
     pub fn shown_settings(&self) -> ShownSettings {
         let shown = lock(&self.settings);
         let settings = (shown.settings.clone(), shown.afterwards.clone());
-        ShownSettings(settings, shown.changes.clone(), self.locks.counts())
+        ShownSettings(settings, shown.changes.clone(), self.locks.mark())
     }
 
     pub fn show_again(&self, ShownSettings((now, afterwards), changes, locks): ShownSettings) {
@@ -844,7 +844,7 @@ impl Numbers {
                 });
             }
             (CatalogFunction::UnlockAll, _) => {
-                self.locks.keep_of_session(0);
+                self.locks.release_session();
                 return Ok(Value::Text(String::new()));
             }
             (CatalogFunction::Sleep, [Value::Double(seconds)]) => {

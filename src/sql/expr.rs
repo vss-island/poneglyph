@@ -15,7 +15,7 @@ use super::catalog::Limit;
 use super::encoding;
 use super::error::{SqlError, code};
 use super::float::{Double, Real};
-use super::functions::{Pure, format, split};
+use super::functions::{Pure, check_percentile, format, split};
 use super::json;
 use super::memory::size_of_values;
 use super::pattern;
@@ -1456,6 +1456,11 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             return Ok(Value::Text(format!("{} : {value}", json::quoted(name))));
         }
         (Function::ConcatAll, [Value::Null, ..]) => return Ok(Value::Null),
+        // The list is null if there are no rows.
+        (Function::Pure(Pure::Ordered(_)), [Value::Null, Value::Double(place)]) => {
+            check_percentile(place.0)?;
+            return Ok(Value::Null);
+        }
         (Function::FormatText, args) => return format(args),
         (Function::TextToArray, args) => return split(args),
         (Function::CountNulls(of_nulls), args) => {
@@ -1463,6 +1468,10 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             return Ok(Value::Int(count.count() as i64));
         }
         (Function::Overlaps, [a, b, c, d]) => return Ok(overlaps([a, b], [c, d])),
+        (Function::ArrayFill, [_, Value::Null]) => {
+            let message = "dimension array or low bound array cannot be null";
+            return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+        }
         (Function::ArrayFill, [item, Value::Array(sizes)]) => {
             let size = match &sizes[..] {
                 [] => 0,
@@ -1476,7 +1485,7 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 }
                 _ => return Err(SqlError::unsupported("an array of arrays")),
             };
-            let bytes = size_of_values(std::slice::from_ref(item));
+            let bytes = size_of_values(std::slice::from_ref(item)) - size_of_values(&[]);
             super::value::check_array_size(size.saturating_mul(bytes))?;
             return Value::array(vec![item.clone(); size]);
         }
