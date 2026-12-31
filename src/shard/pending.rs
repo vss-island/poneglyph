@@ -31,6 +31,11 @@ pub(super) struct Votes {
 }
 
 impl Votes {
+    /// Whether nobody has voted against it until now.
+    pub(super) fn are_good(&self) -> bool {
+        self.duplicates.is_empty() && self.refused.is_none() && !self.start_again
+    }
+
     pub(super) fn add(&mut self, vote: Vote) {
         match vote {
             Ok(checked) => {

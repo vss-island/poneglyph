@@ -359,14 +359,19 @@ async fn ask_and_look(
     let scans = [(shard, scan.clone())];
     let mut answer = pin!(db.ledger.ask(shard, scan));
     loop {
+        let Some(looker) = db.ledger.wait_to_look(shard) else {
+            return answer.await;
+        };
         tokio::select! {
             biased;
             answer = &mut answer => return answer,
-            () = tokio::time::sleep(LOOK_AGAIN) => match db.ledger.look(&scans) {
-                Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
-                Err(CantLook::Now) => {}
-                Err(CantLook::Ever) => return answer.await,
-            },
+            () = looker.is_free() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+        match db.ledger.look(&scans) {
+            Ok(parts) => return Ok(parts.map(|mut parts| parts.remove(0))),
+            Err(CantLook::Now) => {}
+            Err(CantLook::Ever) => return answer.await,
         }
     }
 }

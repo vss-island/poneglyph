@@ -6,9 +6,9 @@
 use super::*;
 
 /// With more rows than this, others go first.
-const MANY: usize = if cfg!(test) { 3 } else { 1_000 };
-/// The most rows of several large changes that go together, with one sync. A single one can have more.
-const MAX_ROWS: usize = 10 * MANY;
+const MANY: usize = if cfg!(test) { 3 } else { 500 };
+/// The most rows of several large changes that go together, with one sync. One that has more goes alone.
+const MAX_ROWS: usize = 8 * MANY;
 
 /// The messages about large changes, in the order in which they came.
 #[derive(Default)]
@@ -40,6 +40,12 @@ impl Later {
             }
         }
         first
+    }
+
+    /// The next one, if it is so large that it should go alone.
+    pub fn take_large(&mut self) -> Option<Input<ReplyTo>> {
+        let (input, _) = self.0.pop_front_if(|(_, size)| *size > MAX_ROWS)?;
+        Some(input)
     }
 
     /// The next ones, at least one if there is any.

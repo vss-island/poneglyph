@@ -28,6 +28,7 @@ impl Cluster {
     /// Tells the others that a shard has stopped, and forgets the clients that only it could answer.
     pub(super) fn stop(&mut self, stopped: usize) {
         let stopped = ShardId(stopped as u16);
+        self.stopped = Some(stopped);
         for inbox in &mut self.inboxes {
             inbox.push_back(Input::PeerStopped(stopped));
         }
@@ -98,6 +99,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::new(seed, shards);
+        c.has_jobs = has_jobs(seed);
         let failing = c.rng.below(shards as u64) as usize;
         let operations = 1 + c.rng.below(40);
         c.set_shard_fuse(failing, &Countdown::new(Fault::Crash, operations));

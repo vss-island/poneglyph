@@ -220,15 +220,17 @@ Several clients that load at the same time are still faster in Postgres. Rows pe
 
 While they load, one in a hundred `INSERT`s of a fifth client takes longer than 10 ms or 49 ms, in Postgres 5 ms or 8 ms.
 
-Since then, a shard lets small changes go before large ones that wait. A read that finds its shard busy looks at it every millisecond
-instead of only waiting for its turn. Other clients beside four that load 100,000 rows with each `COPY`, middle one / 99%, in milliseconds:
+Since then, a shard lets small changes go before large ones that wait. A read that finds its shard busy tries to look at it again
+after a short while instead of only waiting for its turn. And a shard handles a large change in steps of 500 rows (`src/shard/job.rs`), so others can look at
+it or change it in between. Other clients beside four that load 100,000 rows with each `COPY`, middle one / 99%, in milliseconds:
 
-| | Before | After | Postgres |
-| --- | ---: | ---: | ---: |
-| `SELECT` by key | 30 / 188 | **11 / 79** | 0.1 / 1.9 |
-| `INSERT` of a row | 41 / 200 | **15 / 106** | 0.9 / 10 |
+| | At first | Small ones first | In steps | Postgres |
+| --- | ---: | ---: | ---: | ---: |
+| `SELECT` by key | 30 / 188 | 11 / 62 | **0.4 / 15** | 0.1 / 2 |
+| `INSERT` of a row | 41 / 200 | 15 / 88 | **1.4 / 37** | 0.9 / 8 |
 
-That is still far behind, because a shard makes each part of 25,000 rows in one go, and nobody else can look at it for about 28 ms.
+The loads themselves are as fast as before, about 1.8 million rows per second. What is left are mostly the syncs of large
+changes, which all others wait for, and large transactions that find their shards idle. Those still make their rows in one go.
 
 ### Queries
 

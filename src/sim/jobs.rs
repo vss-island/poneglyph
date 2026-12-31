@@ -1,0 +1,119 @@
+//! What others do between the steps of a large change, see `src/shard/job.rs`.
+
+use super::*;
+use crate::types::Redefined;
+
+impl Cluster {
+    /// Lets a shard begin with the next message in its inbox as a job.
+    fn begin_job(&mut self, shard: usize, now: Time) {
+        let input = self.inboxes[shard].pop_front().unwrap();
+        let ready = Ready::new(input, self.shard_count());
+        self.batch(shard, |shard| shard.begin_unwritten(ready, now))
+            .unwrap();
+        assert!(self.shards[shard].has_job());
+        self.end_step(shard).unwrap();
+    }
+
+    /// Does one step of it.
+    fn go_on(&mut self, shard: usize, now: Time) {
+        self.batch(shard, |shard| shard.go_on_unwritten(now))
+            .unwrap();
+        self.end_step(shard).unwrap();
+    }
+
+    fn take(&mut self, shard: usize, input: Input<Token>, now: Time) {
+        self.shards[shard].handle([input], now).unwrap();
+        self.end_step(shard).unwrap();
+    }
+}
+
+/// The hold of a job can be older than what others have confirmed since. Once the job makes its rows, a read that waited for
+/// something else must still see that.
+#[test]
+fn a_read_that_waits_beside_a_job_sees_what_was_confirmed_before_it() {
+    let mut c = Cluster::new(1, 2);
+    c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
+    c.step(0, 1).unwrap();
+    c.step(1, 1).unwrap();
+    c.step(0, 1).unwrap();
+    // Shard 0 has decided, and shard 1 will only hear of it later.
+    let decision = c.inboxes[1].pop_front().unwrap();
+    assert!(c.shards[1].state().has_holds());
+
+    let now = Time::new(1_000_000);
+    c.submit(all_of([2, 3, 4].map(|n| insert(1, n, 10))));
+    c.begin_job(1, now);
+    c.go_on(1, now);
+    let (_, small) = c.send(all_of([insert(1, 5, 10)]));
+    c.take(1, small, now);
+    assert!(c.acknowledged.contains_key(&row_key(1, 5)));
+
+    let seen = Arc::new(Mutex::new(None));
+    let result = Arc::clone(&seen);
+    let run = Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
+        let state = state.unwrap();
+        let at = state.latest_time(None);
+        let is_there = |n| state.row_at(&row_key(1, n), at).unwrap().is_some();
+        *lock(&result) = Some([1, 2, 3, 4, 5].map(is_there));
+        None
+    });
+    let scope = Scope::All;
+    c.take(1, Input::Read { scope, run }, now);
+    while !c.shards[1].state().is_posting() {
+        c.go_on(1, now);
+    }
+    c.go_on(1, now);
+    assert!(c.shards[1].state().is_posting() && lock(&seen).is_none());
+    c.take(1, decision, now);
+    while c.shards[1].has_job() {
+        c.go_on(1, now);
+    }
+    let [first, large @ .., small] = lock(&seen).take().expect("nothing is left to wait for");
+    assert!(first && small, "{first} {small}");
+    assert!(large == [true; 3] || large == [false; 3], "{large:?}");
+}
+
+/// Whoever adds a constraint to a table looks at its rows once all transactions have ended that knew only the old definition. A
+/// job that has only checked its rows of that table must not make them after that.
+#[test]
+fn a_job_notices_a_table_that_changes_between_its_steps() {
+    let mut c = Cluster::new(1, 1);
+    let now = Time::new(1_000_000);
+    let tables = ["a", "b"].map(|name| Write::CreateTable {
+        number: None,
+        name: name.into(),
+        definition: [1].into(),
+        needs: Vec::new(),
+    });
+    c.submit(all_of(tables));
+    c.settle();
+    let row = |table, n: u8| Write::InsertRow {
+        key: RowKey {
+            table: TableNumber::new(table),
+            place: RowPlace::new(0),
+            key: [n].into(),
+        },
+        value: numbers(&[0, i64::from(n), 1]),
+    };
+    let token = c.sent.len();
+    c.submit(all_of([row(0, 1), row(1, 1), row(1, 2)]));
+    c.begin_job(0, now);
+    c.go_on(0, now);
+    let (_, change) = c.send(all_of([Write::ChangeTables {
+        shard: ShardId(0),
+        dropped: Vec::new(),
+        redefined: vec![Redefined {
+            number: TableNumber::new(0),
+            name: "a".into(),
+            definition: [2].into(),
+        }],
+        changes: crate::state::changes(c.shards[0].state().tables()),
+    }]));
+    c.take(0, change, now);
+    assert!(matches!(c.answers.get(&(token + 1)), Some(Ok(_))));
+    while c.shards[0].has_job() {
+        c.go_on(0, now);
+    }
+    assert_eq!(c.answers.get(&token), Some(&Err(Reject::Outdated(0))));
+    assert!(!c.shards[0].state().has_holds());
+}
