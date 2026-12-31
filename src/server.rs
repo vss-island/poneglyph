@@ -438,9 +438,18 @@ fn transaction_status(session: &Session) -> TransactionStatus {
 }
 
 fn error_info(e: SqlError) -> ErrorInfo {
-    let mut info = ErrorInfo::new("ERROR".into(), e.code.into(), e.message);
-    info.hint = e.hint.map(Into::into);
+    let mut info = ErrorInfo::new("ERROR".into(), e.code.into(), without_zeros(e.message));
+    info.hint = e.hint.map(|hint| without_zeros(hint.into()));
     info
+}
+
+/// Each text in a message to the client ends with a zero byte, so one within it would make the rest another field. A name
+/// that only the planner uses has one, and can get into an error when it shows a part of a statement.
+fn without_zeros(text: String) -> String {
+    match text.contains('\0') {
+        true => text.replace('\0', ""),
+        false => text,
+    }
 }
 
 fn user_error(e: SqlError) -> PgWireError {
@@ -551,7 +560,7 @@ where
 
 fn copy_error(e: CopyError) -> ErrorInfo {
     let mut info = error_info(e.error);
-    info.where_context = e.place;
+    info.where_context = e.place.map(without_zeros);
     info
 }
 
