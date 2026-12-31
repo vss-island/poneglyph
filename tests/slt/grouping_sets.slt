@@ -605,3 +605,11 @@ select (select max(o.a) from gs o where o.a <= gs.a), count(*) from gs group by 
 1 14
 2 13
 NULL 40
+
+query TI
+select (array[a]) || array[8, 9], count(*) from gs group by rollup ((array[a]) || array[8, 9]) order by 1, 2
+----
+{0,8,9} 13
+{1,8,9} 14
+{2,8,9} 13
+NULL 40
