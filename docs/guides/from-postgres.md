@@ -54,11 +54,8 @@ For small tables this doesn't matter. For large ones, or those that many clients
 pg_dump -h 127.0.0.1 --no-owner --no-privileges poneglyph > shop.sql
 ```
 
-It sees everything as of one time while others go on writing, also with `--jobs`. The versions 16, 17 and 18 have been tried. These
-options don't work:
-
-- `--serializable-deferrable`. The dump is consistent without it.
-- `pg_dumpall`. Dump the database, and make the users yourself.
+It sees everything as of one time while others go on writing, also with `--jobs`. The versions 16, 17 and 18 have been tried.
+`pg_dumpall` doesn't work. Dump the database, and make the users yourself.
 
 If others write more during the dump than [fits into memory](../sql/limits.md#long-reads), it fails with `40001`. In a cluster that can happen earlier.
 For copies that you make every day, use [`BACKUP TO`](../run/backups.md) instead. It copies only what is new, and it doesn't matter how much is written meanwhile.

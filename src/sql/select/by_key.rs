@@ -3,6 +3,7 @@
 //! rows in the same way.
 
 use super::*;
+use crate::looks::Look;
 
 /// The most bytes of a result. A larger one is left to the general way, which has limits for that.
 const MAX_BYTES: usize = 64 << 10;
@@ -139,8 +140,7 @@ pub(super) fn look(
     let [Relation::Table(table)] = &select.tables[..] else {
         return None;
     };
-    // This looks at what is there now.
-    if table.is_new || own.as_of.is_some() {
+    if table.is_new {
         return None;
     }
     let wanted = wanted(select, table, params)?;
@@ -150,6 +150,10 @@ pub(super) fn look(
     let is_known = |i: &usize| !wanted.values[*i].is_null();
     if table.key.iter().all(is_known) {
         return look_by_key(db, select, table, &wanted, (params, now), own);
+    }
+    // This looks at what is there now.
+    if own.as_of.is_some() {
+        return None;
     }
     let newest = with_newest_indexes(&db.catalog(), table, || false)?;
     // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
@@ -173,7 +177,11 @@ fn look_by_key(
         return None;
     }
     let shard = db.ledger.shard_count().shard_of(key.place);
-    let scope = Scope::Row(key.clone());
+    let scope = match own.as_of.as_deref() {
+        Some(pin) if own.catalog(db).is_later(table, pin.time()) => return None,
+        Some(pin) => Scope::RowAt(key.clone(), pin.time()),
+        None => Scope::Row(key.clone()),
+    };
     let read = |state: &State, confirmed: Option<Time>| {
         let at = confirmed.unwrap_or_else(|| state.latest_time(Some(&key)));
         if !is_current(state, table, at) {
@@ -182,6 +190,9 @@ fn look_by_key(
         state.row_at(&key, at).ok()
     };
     let found = db.ledger.look_at(shard, &scope, read).ok()??;
+    if let Some(looks) = &own.looks {
+        looks.add(shard, [Look::Row(key.clone())]);
+    }
     let Some(found) = found else {
         return Some(Vec::new());
     };

@@ -467,7 +467,7 @@ impl Ledger {
         for (shard, scan) in scans {
             let scope = scan.scope();
             // Others couldn't pause.
-            if !has_time || !matches!(scope, Scope::Snapshot(_)) {
+            if !has_time || !matches!(scope, Scope::Snapshot(_) | Scope::RowAt(..)) {
                 rest.push((shard, Running::new(scan)));
                 continue;
             }
@@ -582,6 +582,13 @@ impl Ledger {
             self.ask_each(shards.map(|shard| (shard, EndsBefore(at))))?;
         }
         Ok(at)
+    }
+
+    /// The same without waiting for anything, if this node has all shards and they can be looked at.
+    pub(crate) fn quick_snapshot(&self) -> Option<Time> {
+        let at = self.places().look_at_clocks().ok()?;
+        self.saw(at);
+        Some(at)
     }
 
     /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.

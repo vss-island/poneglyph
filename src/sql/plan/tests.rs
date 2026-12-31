@@ -280,7 +280,6 @@ fn what_is_not_understood_is_refused() {
         "TRUNCATE TABLE IF EXISTS items",
         "COMMIT AND CHAIN",
         "ROLLBACK AND CHAIN",
-        "BEGIN ISOLATION LEVEL SERIALIZABLE",
         "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
         "EXPLAIN (FORMAT JSON) SELECT 1",
     ] {
@@ -794,8 +793,8 @@ fn most_settings_only_take_the_value_that_they_have() {
         ("SET datestyle = 'German'", code::UNSUPPORTED),
         ("SET standard_conforming_strings = off", code::UNSUPPORTED),
         (
-            "SET transaction_isolation = 'serializable'",
-            code::UNSUPPORTED,
+            "SET transaction_isolation = 'snapshot'",
+            code::INVALID_PARAMETER,
         ),
         ("SET nope = 1", code::NO_SETTING),
         ("SET poneglyph.nope = 1", code::NO_SETTING),

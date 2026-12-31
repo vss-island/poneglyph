@@ -2544,6 +2544,12 @@ impl Session {
             let new: HashSet<_> = new.collect();
             expects_free.retain(|key, _| new.contains(key));
         }
+        // They come last, so that each of the others still has its place among the sources.
+        let looks = match (&own.looks, &own.as_of) {
+            (Some(looks), Some(pin)) => looks.writes(pin.time()),
+            _ => Vec::new(),
+        };
+        writes.writes.extend(looks.iter().cloned());
         let is_change =
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
         let has_changes = writes.writes.iter().any(is_change);
@@ -2651,6 +2657,7 @@ impl Session {
                     _ => tables_changed(),
                 }
             }
+            Error::Rejected(Reject::ReadChanged(_)) => read_changed(),
             Error::Rejected(Reject::RowChanged(index)) => row_changed(&sources[*index].describe()),
             // An UPDATE such as `n = n + 1` would do its work twice.
             Error::Unavailable { .. } if has_changes => ledger_error(e).hint(
@@ -2667,6 +2674,20 @@ impl Session {
             true => block_in_place(|| unique::find_taken(&self.db, expects_free)).unwrap_or(e),
             false => e,
         });
+        let result = match result {
+            // If the transaction has seen that the value isn't there, it should look again, and decide again.
+            Err(e) if e.code == code::UNIQUE && !looks.is_empty() => {
+                let looks = Transaction {
+                    writes: looks,
+                    ..Transaction::default()
+                };
+                match self.db.ledger.commit(looks, self.is_alone()).await {
+                    Err(Error::Rejected(Reject::ReadChanged(_))) => Err(read_changed()),
+                    _ => Err(e),
+                }
+            }
+            result => result,
+        };
         let is_change = |source: &Source| {
             !matches!(
                 source,
@@ -4063,6 +4084,7 @@ fn new_row(write: &Write) -> Option<&[u8]> {
         Write::Update { otherwise, .. } => otherwise.as_deref(),
         Write::Unchanged { .. }
         | Write::Exists { .. }
+        | Write::Reread { .. }
         | Write::CreateTable { .. }
         | Write::ChangeTables { .. }
         | Write::BuildIndex { .. } => None,
@@ -4074,6 +4096,14 @@ fn article(what: &str) -> String {
         "index" => "an index".into(),
         what => format!("a {what}"),
     }
+}
+
+/// The message is that of Postgres, because applications look for it.
+fn read_changed() -> SqlError {
+    let message = "could not serialize access due to read/write dependencies among transactions";
+    SqlError::new(code::SERIALIZATION, message)
+        .hint("Something that the transaction has read has changed before its commit. Nothing was written. \
+             Run the whole transaction again.")
 }
 
 fn tables_changed() -> SqlError {

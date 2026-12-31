@@ -1,6 +1,7 @@
 //! What others do between the steps of a large change, see `src/shard/job.rs`.
 
 use super::*;
+use crate::looks::Look;
 use crate::types::Redefined;
 
 impl Cluster {
@@ -116,4 +117,45 @@ fn a_job_notices_a_table_that_changes_between_its_steps() {
     }
     assert_eq!(c.answers.get(&token), Some(&Err(Reject::Outdated(0))));
     assert!(!c.shards[0].state().has_holds());
+}
+
+/// A `SERIALIZABLE` transaction asks whether anything has changed where it has looked. It must wait for a job that has only
+/// checked its rows there, because it would come before the job otherwise, and may not have seen it.
+#[test]
+fn a_look_at_many_rows_waits_for_a_job_that_holds_some_of_them() {
+    let mut c = Cluster::new(1, 2);
+    // Each shard first has to go through its log.
+    c.settle();
+    c.step(0, 1).unwrap();
+    c.step(1, 1).unwrap();
+    let now = Time::new(1_000_000);
+    let since = c.shards[1].seen().unwrap();
+    let large = c.sent.len();
+    c.submit(all_of([1, 2, 3].map(|n| insert(1, n, 10))));
+    c.begin_job(1, now);
+    c.go_on(1, now);
+    // Only the first row is held, and the look isn't about the others.
+    let reread = Write::Reread {
+        shard: ShardId(1),
+        since,
+        looks: [Look::Rows {
+            table: ROWS,
+            range: RowRange {
+                start: [].into(),
+                end: Some(row_key(1, 2).key.to_vec()),
+            },
+        }]
+        .into(),
+    };
+    let small = c.sent.len();
+    let (_, input) = c.send(all_of([insert(0, 1, 10), reread]));
+    c.take(0, input, now);
+    let prepare = c.inboxes[1].pop_front().unwrap();
+    c.take(1, prepare, now);
+    while c.shards[1].has_job() {
+        c.go_on(1, now);
+    }
+    c.settle();
+    assert!(matches!(c.answers.get(&large), Some(Ok(_))));
+    assert_eq!(c.answers.get(&small), Some(&Err(Reject::ReadChanged(1))));
 }
