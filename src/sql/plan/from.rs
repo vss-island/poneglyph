@@ -9,7 +9,10 @@ use super::computed::plan_function;
 use super::{
     Computed, Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause,
 };
-use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
+use crate::sql::bind::{
+    Binder, Found, Item, Merged, NamedTable, Scope, aggregate_name, function_name, name_of,
+    set_function, split_name,
+};
 use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
@@ -40,6 +43,8 @@ impl From {
         binder: &mut Binder,
     ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
         let mut lateral = None;
+        let query = query_of_call(relation);
+        let relation = query.as_ref().unwrap_or(relation);
         let named = match relation {
             TableFactor::Derived { .. } => {
                 let (query, name, rows) = plan_derived(relation, (before, by_row), known, binder)?;
@@ -623,6 +628,54 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
+    })
+}
+
+/// A function in FROM that returns a single value is a query of one row: `f(a) AS x` means
+/// `LATERAL (SELECT f(a)) AS x (x)`. `None` for everything else.
+fn query_of_call(from: &TableFactor) -> Option<TableFactor> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args: Some(args),
+        with_ordinality: false,
+        ..
+    } = from
+    else {
+        return None;
+    };
+    let function = function_name(name)?;
+    let is_known = set_function(&function).is_some() || aggregate_name(name).is_some();
+    if is_known || args.settings.is_some() {
+        return None;
+    }
+    let mut query = blank_query("SELECT f()");
+    let SetExpr::Select(select) = &mut *query.body else {
+        unreachable!("it is a SELECT");
+    };
+    if let [ast::SelectItem::UnnamedExpr(Ast::Function(call))] = &mut select.projection[..]
+        && let ast::FunctionArguments::List(list) = &mut call.args
+    {
+        call.name.clone_from(name);
+        list.args.clone_from(&args.args);
+    }
+    let mut alias = alias.clone().unwrap_or_else(|| ast::TableAlias {
+        explicit: true,
+        name: Ident::with_quote('"', function),
+        columns: Vec::new(),
+        at: None,
+    });
+    if alias.columns.is_empty() {
+        alias.columns.push(ast::TableAliasColumnDef {
+            name: alias.name.clone(),
+            data_type: None,
+        });
+    }
+    Some(TableFactor::Derived {
+        lateral: true,
+        subquery: Box::new(query),
+        alias: Some(alias),
+        sample: None,
     })
 }
 

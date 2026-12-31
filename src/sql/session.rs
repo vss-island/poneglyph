@@ -17,6 +17,7 @@ use tokio::task::block_in_place;
 
 use super::about::About;
 use super::addition::load_row;
+use super::advisory;
 use super::catalog::{
     self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Table, encode_row,
 };
@@ -92,6 +93,7 @@ pub(crate) struct Session {
     /// Whether it has done so since.
     has_guessed: bool,
     numbers: Arc<Numbers>,
+    _locks: advisory::OfSession,
     /// Those of `PREPARE`, by their names.
     named: HashMap<String, Arc<Prepared>>,
     /// Those that no transaction ends.
@@ -165,6 +167,7 @@ struct Open {
     /// What it says about its temporary tables, see [`Temporary`]. `None` means that nothing happens to them.
     on_commit: Undo<BTreeMap<Name, Option<OnCommit>>>,
     cursors: Cursors,
+    locks: advisory::OfTransaction,
 }
 
 /// The writes of a transaction so far, see [`Transaction`].
@@ -218,6 +221,8 @@ struct Savepoint {
     settings: Option<SetHere>,
     on_commit: usize,
     cursors: usize,
+    /// How many advisory locks it had.
+    locks: usize,
     /// See [`Open::state`].
     #[cfg(test)]
     state: String,
@@ -532,6 +537,7 @@ impl Open {
             settings: None,
             on_commit: Undo::default(),
             cursors: Cursors::default(),
+            locks: advisory::OfTransaction(numbers.clone()),
         }
     }
 
@@ -584,6 +590,7 @@ impl Open {
             settings: self.settings.clone(),
             on_commit: self.on_commit.mark(),
             cursors: self.cursors.mark(),
+            locks: self.locks.0.locks.counts().of_transaction,
             #[cfg(test)]
             state: self.state(),
         };
@@ -673,6 +680,7 @@ impl Open {
         self.deferred.go_back(&to.deferred);
         self.on_commit.go_back(to.on_commit);
         self.cursors.go_back(to.cursors);
+        self.locks.0.locks.keep_of_transaction(to.locks);
         self.parts = None;
         self.followed.clear();
         #[cfg(test)]
@@ -684,8 +692,10 @@ impl Open {
 
 impl Session {
     pub fn new(db: Arc<Database>) -> Self {
+        let numbers = Arc::new(Numbers::new(db.clone()));
         Self {
-            numbers: Arc::new(Numbers::new(db.clone())),
+            _locks: advisory::OfSession(numbers.clone()),
+            numbers,
             db,
             transaction: None,
             can_guess: false,
@@ -757,6 +767,7 @@ impl Session {
                 open.failed = true;
                 if !open.has_savepoints() {
                     open.writes = Writes::default();
+                    self.numbers.locks.keep_of_transaction(0);
                 }
             }
             None => {}
@@ -1112,17 +1123,23 @@ impl Session {
         let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
         self.numbers.show_settings(now, afterwards);
         let interrupt = self.start_interrupt();
-        let statement = pin!(async {
-            // The client can have said so before it began.
-            interrupt::check()?;
-            let outcome = match self.run_part(prepared, params).await {
-                Err(e) => return Err(self.or_read_changed(e).await),
-                Ok(outcome) => outcome,
-            };
-            self.keep_changed_settings();
-            Ok(outcome)
-        });
-        interrupt::with(interrupt, statement).await
+        let result = {
+            let statement = pin!(async {
+                // The client can have said so before it began.
+                interrupt::check()?;
+                let outcome = match self.run_part(prepared, params).await {
+                    Err(e) => return Err(self.or_read_changed(e).await),
+                    Ok(outcome) => outcome,
+                };
+                self.keep_changed_settings();
+                Ok(outcome)
+            });
+            interrupt::with(interrupt, statement).await
+        };
+        if self.transaction.is_none() {
+            self.numbers.locks.keep_of_transaction(0);
+        }
+        result
     }
 
     /// With a savepoint, a statement itself finds a key that somebody else has taken. See [`Self::unless_read_changed`].
@@ -1166,6 +1183,7 @@ impl Session {
         }
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let locks = self.numbers.locks.counts();
         loop {
             self.renew_rights();
             // It can be older than the last change of a table.
@@ -1255,6 +1273,7 @@ impl Session {
                 return Err(error);
             }
             self.transaction = None;
+            self.numbers.locks.go_back(locks);
         }
     }
 
@@ -1395,6 +1414,7 @@ impl Session {
                 self.close_cursor(None)?;
                 self.set_role(true, None, false)?;
                 self.set(&SetChange::All, false)?;
+                self.numbers.locks.keep_of_session(0);
                 self.discard_temporary().await?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }

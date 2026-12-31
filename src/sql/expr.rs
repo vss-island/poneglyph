@@ -15,8 +15,9 @@ use super::catalog::Limit;
 use super::encoding;
 use super::error::{SqlError, code};
 use super::float::{Double, Real};
-use super::functions::Pure;
+use super::functions::{Pure, format, split};
 use super::json;
+use super::memory::size_of_values;
 use super::pattern;
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::settings::{checked, no_setting, setting};
@@ -251,6 +252,19 @@ pub(crate) enum Function {
     ArrayToText,
     /// An expression without the parentheses around all of it, if the second argument is true.
     Unwrap,
+    /// `format`, whose first argument is the pattern.
+    FormatText,
+    /// `string_to_array`
+    TextToArray,
+    /// `num_nulls`, and `num_nonnulls` with false.
+    CountNulls(bool),
+    /// `(a, b) OVERLAPS (c, d)`: whether two times have a part in common.
+    Overlaps,
+    /// `array_fill` with one dimension.
+    ArrayFill,
+    ArrayDims,
+    /// `width_bucket(x, list)`: how many of the sorted values are not above the first one.
+    BucketOf,
 }
 
 /// Whether the parentheses in a piece of SQL belong together.
@@ -1316,6 +1330,49 @@ pub(super) fn no_distance(what: &str) -> SqlError {
     SqlError::new(code::DATETIME_OUT_OF_RANGE, message)
 }
 
+/// The text as it has to be written in SQL.
+pub(crate) fn quote_literal(text: &str) -> Result<String, SqlError> {
+    let backslashes = text.matches('\\').count();
+    check_text_len(text.len() + text.matches('\'').count() + backslashes + 4)?;
+    let quoted = text.replace('\'', "''");
+    Ok(match backslashes {
+        0 => format!("'{quoted}'"),
+        _ => format!("E'{}'", quoted.replace('\\', "\\\\")),
+    })
+}
+
+/// Whether two times, each with its start and end in any order, have a part in common. Null if a null could change that.
+fn overlaps(a: [&Value; 2], b: [&Value; 2]) -> Value {
+    let sorted = |[start, end]: [&Value; 2]| {
+        let (start, end) = (start.clone(), end.clone());
+        match start.is_null() || !end.is_null() && start.order(&end).is_gt() {
+            true => (end, start),
+            false => (start, end),
+        }
+    };
+    let (first, second) = (sorted(a), sorted(b));
+    if first.0.is_null() || second.0.is_null() {
+        return Value::Null;
+    }
+    let (first, second) = match first.0.order(&second.0) {
+        Ordering::Equal => {
+            return match first.1.is_null() || second.1.is_null() {
+                true => Value::Null,
+                false => Value::Bool(true),
+            };
+        }
+        Ordering::Less => (first, second),
+        Ordering::Greater => (second, first),
+    };
+    // The second one begins later.
+    match (&first.1, &second.1) {
+        (Value::Null, _) => Value::Null,
+        (end, _) if second.0.order(end).is_lt() => Value::Bool(true),
+        (_, Value::Null) => Value::Null,
+        _ => Value::Bool(false),
+    }
+}
+
 fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
     match (function, args.as_mut_slice()) {
         (Function::ArrayConcat, [Value::Null, array] | [array, Value::Null]) => {
@@ -1399,6 +1456,30 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             return Ok(Value::Text(format!("{} : {value}", json::quoted(name))));
         }
         (Function::ConcatAll, [Value::Null, ..]) => return Ok(Value::Null),
+        (Function::FormatText, args) => return format(args),
+        (Function::TextToArray, args) => return split(args),
+        (Function::CountNulls(of_nulls), args) => {
+            let count = args.iter().filter(|value| value.is_null() == of_nulls);
+            return Ok(Value::Int(count.count() as i64));
+        }
+        (Function::Overlaps, [a, b, c, d]) => return Ok(overlaps([a, b], [c, d])),
+        (Function::ArrayFill, [item, Value::Array(sizes)]) => {
+            let size = match &sizes[..] {
+                [] => 0,
+                [Value::Int(size)] => usize::try_from(*size).map_err(|_| {
+                    let message = format!("invalid array length: {size}");
+                    SqlError::new(code::TOO_LARGE, message)
+                })?,
+                [Value::Null] => {
+                    let message = "dimension values cannot be null";
+                    return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+                }
+                _ => return Err(SqlError::unsupported("an array of arrays")),
+            };
+            let bytes = size_of_values(std::slice::from_ref(item));
+            super::value::check_array_size(size.saturating_mul(bytes))?;
+            return Value::array(vec![item.clone(); size]);
+        }
         (Function::ConcatAll, [Value::Text(between), parts @ ..]) => {
             let mut text = String::new();
             let mut is_first = true;
@@ -1482,15 +1563,7 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             check_text_len(text.len() + text.matches('"').count() + 2)?;
             Value::Text(super::system::quoted(text))
         }
-        (Function::QuoteLiteral, [Value::Text(text)]) => {
-            let backslashes = text.matches('\\').count();
-            check_text_len(text.len() + text.matches('\'').count() + backslashes + 4)?;
-            let quoted = text.replace('\'', "''");
-            Value::Text(match backslashes {
-                0 => format!("'{quoted}'"),
-                _ => format!("E'{}'", quoted.replace('\\', "\\\\")),
-            })
-        }
+        (Function::QuoteLiteral, [Value::Text(text)]) => Value::Text(quote_literal(text)?),
         (Function::ByteLength, [Value::Text(text)]) => Value::Int(text.len() as i64),
         (Function::ByteLength, [Value::Bytea(bytes)]) => Value::Int(bytes.len() as i64),
         (Function::Concat, [Value::Bytea(a), Value::Bytea(b)]) => {
@@ -1590,6 +1663,18 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 return Err(SqlError::new(code::BAD_SUBSCRIPT, message));
             };
             Value::Array(items[..kept].into())
+        }
+        (Function::ArrayDims, [Value::Array(items)]) => match items.len() {
+            0 => Value::Null,
+            count => Value::Text(format!("[1:{count}]")),
+        },
+        (Function::BucketOf, [value, Value::Array(limits)]) => {
+            if limits.iter().any(Value::is_null) {
+                let message = "thresholds array must not contain NULLs";
+                return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+            }
+            let count = limits.partition_point(|limit| limit.order(value).is_le());
+            Value::Int(count as i64)
         }
         (Function::ArrayDimensions, [Value::Array(items)]) => match items.is_empty() {
             true => Value::Null,

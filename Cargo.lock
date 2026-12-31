@@ -1425,6 +1425,7 @@ dependencies = [
  "rustix",
  "rustls",
  "serde",
+ "sha2",
  "slog",
  "sqllogictest",
  "sqlparser",

@@ -43,7 +43,7 @@ into the box to search this page.
 | `UNION`, `INTERSECT`, `EXCEPT`, `ALL` | Yes | |
 | `GROUP BY`, `HAVING`, `FILTER` | Yes | With the primary key in `GROUP BY`, the other columns of the table can be used, too |
 | `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUPING` | Yes | Without `GROUP BY DISTINCT`. See [Subtotals](queries.md#subtotals) |
-| Window functions, `WINDOW` | Mostly | No `percent_rank`, `cume_dist`, `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
+| Window functions, `WINDOW` | Mostly | No `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
 | `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
 | `(a, b) > (1, 2)`, `(a, b) IN (…)` | Yes | See [Queries](queries.md#page-through-results). A row can't be a value by itself, as in `SELECT (a, b)` |
 | `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. No `SKIP LOCKED` |
@@ -57,7 +57,8 @@ into the box to search this page.
 | `SERIALIZABLE` | Yes | See [Transactions](../guides/transactions.md#as-if-they-ran-one-after-the-other) |
 | `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` | Yes | |
 | `SET CONSTRAINTS` | Yes | For [foreign keys that are `DEFERRABLE`](constraints.md#deferred-foreign-keys) |
-| `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock. Only `IN ACCESS SHARE MODE` is accepted, for `pg_dump` |
+| `pg_advisory_lock` | Yes | Not in a cluster. See [Advisory locks](functions.md#advisory-locks) |
+| `LOCK TABLE` | No | No statement waits for the lock of a table. Only `IN ACCESS SHARE MODE` is accepted, for `pg_dump` |
 | `BACKUP TO` | Yes | Not in Postgres. See [Backups](../run/backups.md) |
 | `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |
 | `real`, `double precision` | Yes | Only for what needn't be exact. See [Money](types.md#money) |

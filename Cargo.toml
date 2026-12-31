@@ -31,6 +31,7 @@ regex = "1.13"
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "unicode", "hybrid"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive", "rc"] }
+sha2 = "0.11"
 slog = "2"
 sqlparser = { version = "0.64", features = ["visitor"] }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }

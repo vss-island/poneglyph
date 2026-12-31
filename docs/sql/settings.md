@@ -19,7 +19,7 @@ SHOW statement_timeout;
 | `statement_timeout` | Each statement. A `COPY … FROM STDIN` counts until its last row |
 | `idle_in_transaction_session_timeout` | How long a client can do nothing in a transaction. Then its connection ends |
 | `idle_session_timeout` | The same outside of a transaction |
-| `lock_timeout` | Nothing here, because no statement waits for a lock. It is accepted for programs that set it |
+| `lock_timeout` | How long a statement waits for an [advisory lock](functions.md#advisory-locks). Nothing else here waits for a lock |
 
 A number without a unit is in milliseconds. The units are `us`, `ms`, `s`, `min`, `h` and `d`. 0 is no limit, and that is what
 they are at first.

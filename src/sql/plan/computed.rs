@@ -77,6 +77,8 @@ pub(crate) enum PatternRows {
     Matches,
     /// What is between the matches.
     Parts,
+    /// The same for a text instead of a regular expression.
+    Texts,
 }
 
 /// What the functions that take JSON apart return.

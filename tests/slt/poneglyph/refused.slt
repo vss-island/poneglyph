@@ -91,7 +91,7 @@ statement error (0A000)
 SELECT a FROM t FOR UPDATE SKIP LOCKED
 
 statement error (0A000)
-SELECT percent_rank() OVER (ORDER BY a) FROM t
+SELECT rank(1) WITHIN GROUP (ORDER BY a) FROM t
 
 statement error (0A000)
 SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) = 1

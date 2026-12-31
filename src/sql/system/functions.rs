@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Constraint, Listed, OWNER, System, TYPES, quoted, with_schema};
 use crate::sql::USER;
+use crate::sql::advisory::LockFunction;
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Id;
 use crate::sql::error::{SqlError, code};
@@ -83,6 +84,10 @@ pub(crate) enum CatalogFunction {
     SetSetting,
     /// `pg_sleep`
     Sleep,
+    /// `pg_advisory_lock` and the like, with one number or two.
+    Lock(LockFunction),
+    /// `pg_advisory_unlock_all`
+    UnlockAll,
     /// `pg_backend_pid`
     ClientNumber,
     /// `pg_cancel_backend`
@@ -181,12 +186,17 @@ impl CatalogFunction {
                 | Self::ClientNumber
                 | Self::SequenceColumn
                 | Self::ExportSnapshot
-        ) || self.is_about_settings()
+        ) || self.is_about_locks()
+            || self.is_about_settings()
             || self.is_about_clients()
     }
 
     fn is_about_settings(self) -> bool {
         matches!(self, Self::Setting | Self::SetSetting | Self::Schemas)
+    }
+
+    fn is_about_locks(self) -> bool {
+        matches!(self, Self::Lock(_) | Self::UnlockAll)
     }
 
     fn is_about_clients(self) -> bool {
@@ -206,6 +216,7 @@ impl CatalogFunction {
     /// Whether it changes something, so that each call counts.
     pub fn has_effect(self) -> bool {
         matches!(self, Self::NextNumber | Self::SetNumber | Self::SetSetting)
+            || self.is_about_locks()
             || self.is_about_clients()
     }
 

@@ -7,6 +7,7 @@
 mod about;
 mod actor;
 pub(crate) mod addition;
+mod advisory;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;
@@ -94,6 +95,7 @@ pub struct Database {
     templates: templates::Templates,
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
+    advisory: advisory::Advisory,
     /// Those of a server.
     pub(crate) clients: clients::Clients,
 }
@@ -179,6 +181,7 @@ impl Database {
             large_places: select::LargePlaces::default(),
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
+            advisory: advisory::Advisory::default(),
             clients: clients::Clients::default(),
         })
     }

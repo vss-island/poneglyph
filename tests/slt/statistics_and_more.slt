@@ -1,0 +1,590 @@
+# Functions for statistics, mathematics, texts and times.
+
+statement ok
+create table s (id int primary key, g int, i int, b bigint, n numeric(12,3), d double precision, r real, t text, iv interval)
+
+statement ok
+insert into s select x, x % 4, (x * 37) % 101 - 50, (x * 7919::bigint) % 1000003, ((x * 13) % 997) / 7.0, sin(x) * 100, x / 8.0, 't' || x % 5, x * interval '1 hour' from generate_series(1, 200) x
+
+statement ok
+insert into s (id, g) values (1001, 1), (1002, 7)
+
+query ITTTTTTT
+select g, stddev(i), variance(i), stddev_pop(i), var_pop(i), stddev(b), variance(b), var_pop(b) from s group by g order by g
+----
+0 29.1519663634744004 849.8371428571428571 28.8589743407488410 832.8404000000000000 269936.88495926 72865921861.51061224 71408603424.28040000
+1 29.0300969790361689 842.7465306122448980 28.7383298053314156 825.8916000000000000 275615.00235283 75963629521.95265306 74444356931.51360000
+2 29.1519663634744004 849.8371428571428571 28.8589743407488410 832.8404000000000000 275615.00235283 75963629521.95265306 74444356931.51360000
+3 30.0735492974630245 904.4183673469387755 29.7712948996176517 886.3300000000000000 269936.88495926 72865921861.51061224 71408603424.28040000
+7 NULL NULL NULL NULL NULL NULL NULL
+
+query ITTTT
+select g, stddev(n), variance(n), stddev_pop(n), var_pop(n) from s group by g order by g
+----
+0 39.8799189665113312 1590.4079367755102041 39.4791055881462441 1558.5997780400000000
+1 40.4377714785146318 1635.2133621485714286 40.0313513999415213 1602.5090949056000000
+2 39.8799344006174491 1590.4091677975510204 39.4791208671317806 1558.6009844416000000
+3 39.8799187515855055 1590.4079196330612245 39.4791053753805318 1558.5997612404000000
+7 NULL NULL NULL NULL
+
+query ITTTT
+select g, round(stddev(d)::numeric, 9), round(variance(d)::numeric, 9), round(var_pop(d)::numeric, 9), round(stddev(r)::numeric, 9) from s group by g order by g
+----
+0 72.222613282 5216.105869276 5111.783751890 7.288689869
+1 72.236774740 5218.151624875 5113.788592377 7.288689869
+2 71.023593975 5044.350901145 4943.463883122 7.288689869
+3 70.937666024 5032.152460949 4931.509411730 7.288689869
+7 NULL NULL NULL NULL
+
+query ITTTTTTITTTTT
+select g, round(corr(d, i)::numeric, 10), round(covar_pop(d, i)::numeric, 8), round(covar_samp(d, i)::numeric, 8), round(regr_slope(d, i)::numeric, 10), round(regr_intercept(d, i)::numeric, 9), round(regr_r2(d, i)::numeric, 10), regr_count(d, i), round(regr_avgx(d, i)::numeric, 9), round(regr_avgy(d, i)::numeric, 9), round(regr_sxx(d, i)::numeric, 6), round(regr_syy(d, i)::numeric, 5), round(regr_sxy(d, i)::numeric, 5) from s group by g order by g
+----
+0 -0.0113208059 -23.35847427 -23.83517783 -0.0280467593 -1.076016426 0.0001281606 50 1.140000000 -1.107989732 41642.020000 255589.18759 -1167.92371
+1 -0.1320227809 -271.31998595 -276.85712852 -0.3285176722 0.856624226 0.0174300147 50 -0.780000000 1.112868011 41294.580000 255689.42962 -13565.99930
+2 0.0092836905 18.83723816 19.22167159 0.0226180648 0.567131971 0.0000861869 50 -0.140000000 0.563965442 41642.020000 247173.19416 941.86191
+3 -0.0150634935 -31.49295139 -32.13566468 -0.0355318576 -0.485678425 0.0002269088 50 0.500000000 -0.503444353 44316.500000 246575.47059 -1574.64757
+7 NULL NULL NULL NULL NULL NULL 0 NULL NULL NULL NULL NULL
+
+query TTT
+select stddev(distinct i % 5), variance(distinct i % 5), var_pop(distinct n) from s
+----
+2.7386127875258306 7.5000000000000000 1571.4424214743750000
+
+query TTI
+select stddev(i) filter (where i > 0), corr(i, b) filter (where g = 100), regr_count(i, b) filter (where g = 100) from s
+----
+14.5305498517441470 NULL 0
+
+query TTTT
+select stddev(x), variance(x), stddev_pop(x), var_pop(x) from (values (1.5)) v(x)
+----
+NULL NULL 0 0
+
+query TTTT
+select stddev(x), variance(x), stddev_pop(x), var_pop(x) from (values (3), (3)) v(x)
+----
+0 0 0 0
+
+query TTTT
+select stddev(x), variance(x), stddev_pop(x), var_pop(x) from (values (3::float8), (3)) v(x)
+----
+0 0 0 0
+
+query TTTT
+select stddev(x), variance(x), stddev_pop(x), var_pop(x) from (values (3::float8), ('nan')) v(x)
+----
+NaN NaN NaN NaN
+
+query TTTT
+select stddev(x), variance(x), stddev_pop(x), var_pop(x) from (values ('inf'::float8)) v(x)
+----
+NULL NULL NaN NaN
+
+query TTT
+select corr(x, y), regr_r2(x, y), regr_slope(x, y) from (values (1, 2), (1, 3)) v(x, y)
+----
+NULL 1 0
+
+query TTT
+select corr(x, y), regr_r2(x, y), regr_slope(x, y) from (values (2, 1), (3, 1)) v(x, y)
+----
+NULL NULL NULL
+
+statement error (42883)
+select stddev(t) from s
+
+statement error (42883)
+select corr(t, i) from s
+
+statement error (42883)
+select corr(i) from s
+
+statement error (42883)
+select stddev(iv) from s
+
+query ITT
+select id, stddev(i) over w, var_pop(n) over w from s window w as (order by id rows between 3 preceding and current row) order by id limit 20
+----
+1 NULL 0
+2 26.1629509039022584 0.86211225000000000000
+3 32.1299444962691047 2.2989660000000000
+4 26.4449112937316039 4.3119541875000000
+5 33.0895250293301531 4.3124185000000000
+6 33.0895250293301531 4.3119541875000000
+7 26.4449112937316039 4.3105612500000000
+8 33.0895250293301531 4.3105612500000000
+9 33.0895250293301531 4.3105612500000000
+10 26.4449112937316039 4.3105612500000000
+11 40.1040313850532155 4.3119541875000000
+12 26.4449112937316039 4.3124185000000000
+13 33.0895250293301531 4.3119541875000000
+14 33.0895250293301531 4.3105612500000000
+15 26.4449112937316039 4.3105612500000000
+16 33.0895250293301531 4.3105612500000000
+17 33.0895250293301531 4.3105612500000000
+18 26.4449112937316039 4.3119541875000000
+19 33.0895250293301531 4.3124185000000000
+20 33.0895250293301531 4.3119541875000000
+
+query IT
+select id, round(corr(i, b) over (partition by g order by id)::numeric, 9) from s order by id limit 30
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+5 1.000000000
+6 -1.000000000
+7 1.000000000
+8 1.000000000
+9 -0.119187431
+10 -0.119187431
+11 -0.119187431
+12 -0.119187431
+13 0.310575340
+14 -0.558485062
+15 0.310575340
+16 0.310575340
+17 -0.196183903
+18 -0.196183903
+19 0.690507238
+20 -0.196183903
+21 0.058509496
+22 -0.484443845
+23 0.518842900
+24 0.058509496
+25 -0.269719776
+26 -0.269719776
+27 0.658334025
+28 -0.269719776
+29 -0.101316671
+30 0.185844089
+
+query ITT
+select id, percent_rank() over (partition by g order by i), cume_dist() over (partition by g order by i) from s order by id limit 40
+----
+1 0.38 0.39215686274509803
+2 0.7551020408163265 0.76
+3 0.10204081632653061 0.12
+4 0.46938775510204084 0.48
+5 0.84 0.8431372549019608
+6 0.20408163265306123 0.22
+7 0.5714285714285714 0.58
+8 0.9387755102040817 0.94
+9 0.3 0.3137254901960784
+10 0.673469387755102 0.68
+11 0.02040816326530612 0.04
+12 0.3877551020408163 0.4
+13 0.76 0.7647058823529411
+14 0.12244897959183673 0.14
+15 0.4897959183673469 0.5
+16 0.8571428571428571 0.86
+17 0.22 0.23529411764705882
+18 0.5918367346938775 0.6
+19 0.9591836734693877 0.96
+20 0.30612244897959184 0.32
+21 0.68 0.6862745098039216
+22 0.04081632653061224 0.06
+23 0.40816326530612246 0.42
+24 0.7755102040816326 0.78
+25 0.14 0.1568627450980392
+26 0.5102040816326531 0.52
+27 0.8775510204081632 0.88
+28 0.22448979591836735 0.24
+29 0.62 0.6274509803921569
+30 1 1
+31 0.3469387755102041 0.36
+32 0.7142857142857143 0.72
+33 0.08 0.09803921568627451
+34 0.4489795918367347 0.46
+35 0.8163265306122449 0.82
+36 0.16326530612244897 0.18
+37 0.56 0.5686274509803921
+38 0.9387755102040817 0.94
+39 0.2857142857142857 0.3
+40 0.6530612244897959 0.66
+
+query ITT
+select id, percent_rank() over (order by g), cume_dist() over (order by g rows between 1 preceding and current row) from s order by id limit 40
+----
+1 0.24875621890547264 0.5
+2 0.5024875621890548 0.7475247524752475
+3 0.7512437810945274 0.995049504950495
+4 0 0.24752475247524752
+5 0.24875621890547264 0.5
+6 0.5024875621890548 0.7475247524752475
+7 0.7512437810945274 0.995049504950495
+8 0 0.24752475247524752
+9 0.24875621890547264 0.5
+10 0.5024875621890548 0.7475247524752475
+11 0.7512437810945274 0.995049504950495
+12 0 0.24752475247524752
+13 0.24875621890547264 0.5
+14 0.5024875621890548 0.7475247524752475
+15 0.7512437810945274 0.995049504950495
+16 0 0.24752475247524752
+17 0.24875621890547264 0.5
+18 0.5024875621890548 0.7475247524752475
+19 0.7512437810945274 0.995049504950495
+20 0 0.24752475247524752
+21 0.24875621890547264 0.5
+22 0.5024875621890548 0.7475247524752475
+23 0.7512437810945274 0.995049504950495
+24 0 0.24752475247524752
+25 0.24875621890547264 0.5
+26 0.5024875621890548 0.7475247524752475
+27 0.7512437810945274 0.995049504950495
+28 0 0.24752475247524752
+29 0.24875621890547264 0.5
+30 0.5024875621890548 0.7475247524752475
+31 0.7512437810945274 0.995049504950495
+32 0 0.24752475247524752
+33 0.24875621890547264 0.5
+34 0.5024875621890548 0.7475247524752475
+35 0.7512437810945274 0.995049504950495
+36 0 0.24752475247524752
+37 0.24875621890547264 0.5
+38 0.5024875621890548 0.7475247524752475
+39 0.7512437810945274 0.995049504950495
+40 0 0.24752475247524752
+
+query TT
+select percent_rank() over (), cume_dist() over () from s limit 2
+----
+0 1
+0 1
+
+statement error (42809)
+select percent_rank() from s
+
+query ITIITT
+select g, percentile_cont(0.5) within group (order by i), percentile_disc(0.5) within group (order by i), mode() within group (order by i % 7), percentile_cont(0.25) within group (order by n), percentile_disc(0.9) within group (order by t) from s group by g order by g
+----
+0 -1 -2 0 34.8925 t4
+1 -2 -3 -1 30.60725 t4
+2 2 1 1 31.1785 t4
+3 0.5 0 0 33.0355 t4
+7 NULL NULL NULL NULL NULL
+
+query TT
+select percentile_cont(array[0, 0.1, 0.5, 1]) within group (order by i), percentile_disc(array[0.1, 0.5, null]) within group (order by i desc) from s
+----
+{-50,-40,0,50} {41,0,NULL}
+
+query T
+select percentile_cont(0.3) within group (order by iv) from s
+----
+60:42:00
+
+statement error (22003)
+select percentile_cont(1.5) within group (order by i) from s
+
+query T
+select percentile_cont(null) within group (order by i) from s
+----
+NULL
+
+query T
+select percentile_cont(0.5) within group (order by i) filter (where i > 0) from s
+----
+26
+
+statement error (0A000)
+select percentile_cont(0.5) within group (order by i) over () from s
+
+query IT
+select g, percentile_cont(g / 10.0) within group (order by i) from s group by g order by g
+----
+0 -49
+1 -38.3
+2 -30.4
+3 -18.900000000000002
+7 NULL
+
+statement error (42803)
+select percentile_cont(i / 10.0) within group (order by i) from s
+
+query TT
+select mode() within group (order by t desc), mode() within group (order by d is null) from s
+----
+t4 f
+
+query III
+select g, sum(i), percentile_disc(0.5) within group (order by b) from s group by rollup (g) order by g
+----
+0 57 393741
+1 -39 388031
+2 -7 395950
+3 25 385822
+7 NULL NULL
+NULL 36 395950
+
+query IIIT
+select bit_and(i), bit_or(b), bit_xor(i::smallint), pg_typeof(bit_or(i::smallint)) from s
+----
+0 1048575 -64 smallint
+
+query II
+select g, bit_or(i) from s group by g order by g
+----
+0 -1
+1 -1
+2 -1
+3 -1
+7 NULL
+
+statement error (42883)
+select bit_and(n) from s
+
+query II
+select g, any_value(g) from s group by g order by g
+----
+0 0
+1 1
+2 2
+3 3
+7 7
+
+query TT
+select stddev(i) + 1 > 5, (select stddev(i) from s) from s having var_pop(i) > 1
+----
+t 29.1416157555517348
+
+query TTTTTTTT
+select sin(1), cos(1), tan(1), cot(1), asin(0.5), acos(0.5), atan(0.5), atan2(1, 2)
+----
+0.8414709848078965 0.5403023058681398 1.5574077246549023 0.6420926159343306 0.5235987755982989 1.0471975511965979 0.4636476090008061 0.4636476090008061
+
+statement error (22003)
+select asin(2)
+
+statement error (22003)
+select sin('inf')
+
+statement error (22003)
+select acosh(0)
+
+query TTT
+select atanh(1), cot(0), cot(-0.0)
+----
+Infinity Infinity Infinity
+
+statement error (22012)
+select div(7, 3), div(-7, 3), div(7.5, 2), div(1, 0)
+
+query TTT
+select div(7.5, 0.7), div(-7, 3), div(1000000000000000000000.5, 3)
+----
+10 -2 333333333333333333333
+
+query IIITIIIIT
+select gcd(12, 18), gcd(0, 0), gcd(-12, 18), gcd(12.5, 7.5), gcd(12::bigint, 5), lcm(4, 6), lcm(0, 5), lcm(-4, 6), lcm(1.5, 2.25)
+----
+6 0 6 2.5 1 12 0 12 4.50
+
+statement error (22003)
+select gcd((-2147483648)::int, 0)
+
+statement error (22003)
+select lcm(2147483647, 2147483646)
+
+query TTT
+select factorial(0), factorial(20), factorial(30)
+----
+1 2432902008176640000 265252859812191058636308480000000
+
+statement error (22003)
+select factorial(-1)
+
+query IITIITT
+select scale(1.230), min_scale(1.230), trim_scale(1.230), scale(100), min_scale(100), trim_scale(100.00), trim_scale(0.00)
+----
+3 2 1.23 0 0 100 0
+
+query IIIIII
+select width_bucket(5.35, 0.024, 10.06, 5), width_bucket(0, 1, 10, 9), width_bucket(10, 1, 10, 9), width_bucket(3, 10, 1, 9), width_bucket(5.35::float8, 0.024, 10.06, 5), width_bucket('inf'::float8, 1, 3, 4)
+----
+3 0 10 8 3 5
+
+statement error (2201G)
+select width_bucket(1, 1, 1, 5)
+
+statement error (2201G)
+select width_bucket(1, 1, 2, 0)
+
+query III
+select width_bucket(5, array[1, 3, 5, 7]), width_bucket('b', array['a', 'c']), width_bucket(0.5, array[1.0])
+----
+3 1 0
+
+query III
+select num_nulls(1, null, 'a'), num_nonnulls(null, null), num_nulls(i, t) from s where id = 1001
+----
+1 0 2
+
+statement error (42883)
+select num_nulls()
+
+statement error (2201F)
+select |/ (-1)
+
+query TTTTTT
+select overlay('abcdef' placing 'XX' from 2), overlay('abcdef' placing 'XX' from 2 for 3), overlay('abc' placing 'XX' from 9), overlay('abc' placing 'XX' from 2 for 0), overlay('abcdef' placing '' from 2 for 2), overlay('abcdef' placing 'X' from 3 for -1)
+----
+aXXdef aXXef abcXX aXXbc adef abXbcdef
+
+statement error (22011)
+select overlay('abc' placing 'XX' from 0)
+
+query TTTT
+select sha224('abc'), sha256('abc'), sha384('abc'), sha512('abc')
+----
+\x23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7 \xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad \xcb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7 \xddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+
+query IT
+select get_byte('\x1234', 1), set_byte('\x1234', 0, 255)
+----
+52 \xff34
+
+statement error (2202E)
+select get_byte('\x1234', 2)
+
+query II
+select bit_length('é'), bit_length('\x12'::bytea)
+----
+16 8
+
+query TTTTTTT
+select string_to_array('a,b,,c', ','), string_to_array('a,b,,c', ',', ''), string_to_array('abc', null), string_to_array('abc', ''), string_to_array('', ','), string_to_array(null, ','), string_to_array('a, b', ', ')
+----
+{a,b,"",c} {a,b,NULL,c} {a,b,c} {abc} {} NULL {a,b}
+
+query T
+select * from string_to_table('a,b,c', ',', 'b')
+----
+a
+NULL
+c
+
+query T
+select string_to_table('a,b', ',')
+----
+a
+b
+
+query TTTTTT
+select array_dims(array[1, 2, 3]), array_dims('{}'::int[]), array_fill(7, array[3]), array_fill('x'::text, array[2]), array_fill(null::int, array[2]), array_fill(1, array[0])
+----
+[1:3] NULL {7,7,7} {x,x} {NULL,NULL} {}
+
+query T
+select array_fill(1, '{}')
+----
+{}
+
+query TTTTTTTTTTTT
+select format('%s and %I and %L %%', 'a', 'B c', 'it''s'), format('%2$s %1$s %s', 'a', 'b'), format('|%10s|%-10s|', 'a', 'b'), format('|%*s|%-*s|', 5, 'a', -4, 'b'), format('%s', null), format('%L', null), format('%s %s', true, 1.50), format('no'), format(null, 1), format('%s', array[1,2]), format('|%1$10s|%1$-3s|', 'x'), format('%s %s', now()::date - now()::date, interval '1 day')
+----
+"a and \"B c\" and 'it''s' %" "b a b" "|         a|b         |" "|    a|b   |" "" NULL "t 1.50" no NULL {1,2} "|         x|x  |" "0 1 day"
+
+statement error (22023)
+select format('%s')
+
+statement error (22004)
+select format('%I', null)
+
+statement error (22023)
+select format('%x', 1)
+
+statement error (22023)
+select format('%', 1)
+
+statement error (22023)
+select format('%0$s', 1)
+
+query T
+select format('%s', 1, 2)
+----
+1
+
+statement error (22023)
+select format('|%*2$s|', 'a', 5)
+
+query TTTTTT
+select make_interval(), make_interval(1), make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(days => 3, hours => 2), make_interval(secs => 1.5), make_interval(1, days => 2)
+----
+00:00:00 "1 year" "1 year 2 mons 25 days 05:06:07.5" "3 days 02:00:00" 00:00:01.5 "1 year 2 days"
+
+statement error (42883)
+select make_interval(day => 3)
+
+statement error (42883)
+select make_interval(1, years => 2)
+
+query TTT
+select make_time(1, 2, 3.5), make_time(24, 0, 0), make_time(23, 59, 60)
+----
+01:02:03.5 24:00:00 24:00:00
+
+statement error (22008)
+select make_time(25, 0, 0)
+
+query TTT
+select make_timestamp(2024, 1, 2, 3, 4, 5.5), make_timestamptz(2024, 1, 2, 3, 4, 5.5), make_timestamptz(2024, 1, 2, 3, 4, 5.5, 'Asia/Tokyo')
+----
+"2024-01-02 03:04:05.5" 2024-01-02 03:04:05.5+00 2024-01-01 18:04:05.5+00
+
+statement error (22008)
+select make_timestamp(2024, 13, 2, 3, 4, 5.5)
+
+query TTT
+select (date '2024-01-01', date '2024-02-01') overlaps (date '2024-01-15', date '2024-03-01'), (date '2024-01-01', date '2024-01-10') overlaps (date '2024-01-10', date '2024-03-01'), (date '2024-01-01', interval '10 days') overlaps (timestamp '2024-01-05', timestamp '2024-01-05')
+----
+t f t
+
+query TTT
+select (time '10:00', time '12:00') overlaps (time '11:00', interval '30 minutes'), (timestamptz '2024-01-02', timestamptz '2024-01-01') overlaps (timestamptz '2024-01-01 12:00', null), (null::date, date '2024-01-05') overlaps (date '2024-01-01', date '2024-01-10')
+----
+t t t
+
+query T
+select (date '2024-01-01', date '2024-01-01') overlaps (date '2024-01-01', date '2024-01-01')
+----
+t
+
+statement error (42883)
+select (1, 2) overlaps (3, 4)
+
+query TTTTTTTTTTTTT
+select 'abc' similar to 'a%', 'abc' similar to 'a', 'abc' similar to '(a|b)_c', 'abc' similar to '%(b|d)%', 'abc' not similar to 'x%', 'a%c' similar to 'a\%c', 'a%c' similar to 'a#%c' escape '#', 'a.c' similar to 'a.c', 'abc' similar to 'a.c', 'aaa' similar to 'a{3}', 'b' similar to '[a-c]', 'x' similar to '[^a-c]', 'a' similar to null
+----
+t f t t t t t t f t t t NULL
+
+statement error (22025)
+select 'abc' similar to 'a%' escape 'ab'
+
+query T
+select t from s where t similar to 't(1|3)' order by id limit 5
+----
+t1
+t3
+t1
+t3
+t1
+
+query TI
+select t, count(*) from s group by t having stddev(i) > 28.5 order by t
+----
+t1 40
+t3 40
+t4 40
+
+query IT
+select g, stddev(i) from s group by cube (g) order by stddev(i), g
+----
+1 29.0300969790361689
+NULL 29.1416157555517348
+0 29.1519663634744004
+2 29.1519663634744004
+3 30.0735492974630245
+7 NULL
