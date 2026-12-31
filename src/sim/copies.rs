@@ -1274,6 +1274,64 @@ fn a_copy_that_starts_again_waits_before_it_elects_another() {
     assert!(were_sure > 30, "{were_sure}");
 }
 
+/// A copy forgets who leads when it hears of a later term, also if nobody leads in that one. It must not elect anybody then either,
+/// because the leader still counts on what the copy has confirmed.
+#[test]
+fn a_copy_that_hears_of_a_later_term_waits_before_it_elects_another() {
+    let mut were_sure = 0;
+    for seed in 0..100 {
+        let mut m = Machines::new(seed, 1, 1 << 20);
+        let old = m.elect(0, &[0, 1, 2], None);
+        let [voter, new] = [1, 2].map(|n| (old + n) % COPIES);
+        m.cut_pair = Some([old, new]);
+        for _ in 0..5 {
+            m.go_on(0, &[old, voter, new]);
+        }
+        // With this, a candidate that lost an election refuses its vote. It can have asked for votes while nobody heard the
+        // leader, and its answer can take long.
+        let term = m.vote(0, old).unwrap().0.get() + 1;
+        let refusal = |from: usize, to: usize| {
+            let mut message = Message {
+                from: from as u64 + 1,
+                to: to as u64 + 1,
+                term,
+                reject: true,
+                ..Message::default()
+            };
+            message.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+            message
+        };
+        m.groups[0].copies[new].messages.push(refusal(voter, new));
+        let asks = |m: &Message| m.get_msg_type() == MessageType::MsgRequestPreVote;
+        while !m.groups[0].copies[voter]
+            .messages
+            .iter()
+            .any(|m| asks(m) && m.term > term)
+        {
+            m.go_on(0, &[old, voter]);
+            m.start(0, new); // It may crash when it hears of the later term.
+            m.tick(0, new);
+            m.step(0, new);
+        }
+        assert!(m.groups[0].copies[old].leads);
+        let leader = m.groups[0].copies[old].replica.as_mut().unwrap();
+        leader.time_is(m.moment);
+        were_sure += u32::from(leader.is_sure_to_lead());
+        let late = refusal(new, voter);
+        let voting = m.groups[0].copies[voter].replica.as_mut().unwrap();
+        voting.receive(late).unwrap();
+        m.cut_off = Some(old);
+        // All of this takes no time.
+        for _ in 0..100 {
+            m.step(0, voter);
+            m.step(0, new);
+        }
+        m.elect(0, &[voter, new], Some(old));
+        m.settle();
+    }
+    assert!(were_sure > 30, "{were_sure}");
+}
+
 /// Whoever is asked to take over is elected at once, although the others have just heard of the leader.
 #[test]
 fn a_leader_that_has_handed_over_is_never_sure_again() {

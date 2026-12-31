@@ -39,6 +39,8 @@
 //!   depends on clocks, and if it is wrong, a read may be too old. So this is only for reads: whatever clients or other
 //!   shards hear about a transaction still waits for a majority.
 //! - a copy that has just started elects nobody for as long, because it may have confirmed something right before.
+//! - a copy that has heard a leader elects nobody else for as long either if it hears of a later term meanwhile. Raft alone
+//!   would. See [`Replica::must_not_elect`].
 //! - a leader that has asked another copy to take over does this no more, because then the others elect that one at once,
 //!   even if the request arrives late.
 //!
@@ -184,6 +186,8 @@ pub(crate) struct Replica<S: Storage, T> {
     /// Messages about lost frames that have to be sent.
     lost: Vec<Message>,
     ticks: usize,
+    /// The number of ticks when a leader was last heard.
+    heard_leader_at: Option<usize>,
     /// Whether there was a tick since the last [`Self::run`].
     has_ticked: bool,
     /// The time by the clock of this machine, from [`Self::time_is`].
@@ -346,6 +350,7 @@ impl<S: Storage, T> Replica<S, T> {
             questions: Vec::new(),
             lost: Vec::new(),
             ticks: 0,
+            heard_leader_at: None,
             has_ticked: false,
             now: Duration::ZERO,
             leads_until: Duration::ZERO,
@@ -473,8 +478,7 @@ impl<S: Storage, T> Replica<S, T> {
         {
             return Ok(());
         }
-        // Before it was started again, it may have confirmed that somebody leads who still counts on that.
-        if asks_for_votes(&message) && self.ticks < PATIENCE {
+        if asks_for_votes(&message) && self.must_not_elect(&message) {
             return Ok(());
         }
         if message.get_msg_type() == MessageType::MsgTimeoutNow && self.is_behind() {
@@ -482,12 +486,33 @@ impl<S: Storage, T> Replica<S, T> {
         }
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
         let leader = message.from;
+        let hears_leader = [MessageType::MsgHeartbeat, MessageType::MsgAppend]
+            .contains(&message.get_msg_type())
+            && message.term >= self.raft.raft.term;
+        if hears_leader {
+            self.heard_leader_at = Some(self.ticks);
+        }
         let _ = self.raft.step(message);
         if is_from_leader && !is_early && self.raft.store().lost().is_some() {
             let message = self.lost_message(leader);
             self.lost.push(message);
         }
         Ok(())
+    }
+
+    /// Whether a leader may still count on this copy not to elect anybody else.
+    ///
+    /// Raft looks at that too, but it forgets the leader as soon as it hears of a later term, also if nobody leads in that
+    /// one. A candidate that has lost can still say so much later.
+    fn must_not_elect(&self, request: &Message) -> bool {
+        // Before this copy was started again, it may have confirmed something, and it doesn't remember.
+        if self.ticks < PATIENCE {
+            return true;
+        }
+        // The leader itself has asked this one to take over, and counts on nothing since.
+        let is_handed_over = request.context == raft::CAMPAIGN_TRANSFER;
+        let has_just_heard = |at| self.ticks - at < PATIENCE;
+        !is_handed_over && self.heard_leader_at.is_some_and(has_just_heard)
     }
 
     /// Takes frames that aren't confirmed out of a message to a node that is still joining.

@@ -47,6 +47,10 @@ poneglyph --cluster cluster.txt --show-shards
   change anything there, but they can keep nodes from connecting again.
 - **Use NTP.** The clocks of the machines must not differ by more than ten seconds, or the nodes won't talk to
   each other.
+- **The clocks must also go at about the same speed,** if a shard has several copies. If the clock of one machine goes at less than about
+  half the speed of the others, for example on a broken virtual machine, a query there can miss what was confirmed within the last moments, while another
+  copy takes over. A clock that shows a wrong time, or is put right, does no harm, and neither does a machine that stops for a while.
+  No confirmed transaction gets lost, whatever the clocks do. See [How copies agree](#how-copies-agree).
 - **Give a user a password,** or each node accepts clients only from its own machine. See [Passwords and encryption](passwords.md). All nodes
   have the same users. While the node with shard 0 is away, the others go by the users that they have heard of.
   So if the first password of all was made just then or shortly before, a node that hasn't heard of it still lets in everybody on its own machine.
@@ -105,6 +109,10 @@ If one of them fails, for example because a machine is restarted at that moment,
 
 Copies agree through [Raft](https://raft.github.io). One of them leads and does the work, and a transaction is confirmed once more than half
 of them have it on disk.
+
+**The one that leads answers queries alone.** The others have promised not to elect another one for about a second after they last heard from
+it, and it counts on that for half a second. This is what needs clocks that go at about the same speed.
+A copy keeps that promise after a restart too, so a shard can be without a leader for a second or two longer if several nodes were just restarted.
 
 **Damaged files of a copy repair themselves.** The node keeps what is intact and gets the rest from the leader, and
 meanwhile the copy elects nobody who may lack what it has lost. That needs a leader, or a copy that can
