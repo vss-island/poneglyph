@@ -3195,3 +3195,109 @@ async fn a_client_finds_its_own_changes_on_a_node_that_follows() {
     let [first, second] = others;
     tokio::join!(own, first, second);
 }
+
+/// Clients of different nodes take turns, so nobody ever changes a row beside somebody else. The copy on the node of the next one
+/// can still be behind, but nobody may notice that: no transaction fails, and none sees what was there before.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_of_different_nodes_can_take_turns() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL CHECK (n >= 0));
+        INSERT INTO stock SELECT i, 0 FROM generate_series(0, 5) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    let mut expected = [0; 6];
+    for i in 0..720 {
+        let id = i / 2 % 6;
+        let client = &clients[i % 2];
+        let number = async |sql: String| {
+            let row = client.query_one(&sql, &[]).await;
+            row.map(|row| row.get::<_, i32>(0))
+        };
+        let read = format!("SELECT n FROM stock WHERE id = {id}");
+        let add = async |n: i32| {
+            let sql = format!("UPDATE stock SET n = n + {n} WHERE id = {id}");
+            assert_eq!(client.execute(&sql, &[]).await.unwrap(), 1);
+        };
+        let kind = i / 12 % 6;
+        let begin = match kind {
+            4 => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            5 => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            _ => "BEGIN",
+        };
+        client.batch_execute(begin).await.unwrap();
+        match kind {
+            0 => {
+                let n = number(format!("{read} FOR UPDATE")).await;
+                assert_eq!(n.unwrap(), expected[id]);
+                add(1).await;
+            }
+            1 => {
+                add(1).await;
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+            // With the old value, this could be too much.
+            2 => {
+                add(1).await;
+                add(-expected[id] - 1).await;
+                add(expected[id] + 1).await;
+            }
+            3 => {
+                add(1).await;
+                client.batch_execute("SAVEPOINT s").await.unwrap();
+                add(1).await;
+                client.batch_execute("ROLLBACK TO s").await.unwrap();
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+            _ => {
+                add(1).await;
+                assert_eq!(number(read).await.unwrap(), expected[id] + 1);
+            }
+        }
+        let result = client.batch_execute("COMMIT").await;
+        result.unwrap_or_else(|e| panic!("round {i}: {e:?}"));
+        expected[id] += 1;
+    }
+}
+
+/// The copy on the node of a client may not know yet that a client of another node has made or deleted a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_another_node_has_made_or_deleted_is_noticed() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL)";
+    clients[0].batch_execute(sql).await.unwrap();
+    for i in 0..200 {
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        let update = format!("UPDATE stock SET n = n + 1 WHERE id = {i}");
+        let read = format!("SELECT n FROM stock WHERE id = {i}");
+        let sql = format!("INSERT INTO stock VALUES ({i}, 0)");
+        one.batch_execute(&sql).await.unwrap();
+        two.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(two.execute(&update, &[]).await.unwrap(), 1);
+        two.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(text(one, &read).await.unwrap(), "1");
+
+        let sql = format!("DELETE FROM stock WHERE id = {i}");
+        one.batch_execute(&sql).await.unwrap();
+        // It may hear of the row, but only once, and not in a transaction that is committed.
+        let mut tries = 0;
+        loop {
+            two.batch_execute("BEGIN").await.unwrap();
+            let count = two.execute(&update, &[]).await.unwrap();
+            let rest = match i % 4 < 2 {
+                true => format!("{read}; COMMIT"),
+                false => "COMMIT".into(),
+            };
+            let result = two.batch_execute(&rest).await;
+            if count == 0 {
+                result.unwrap();
+                break;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE));
+            two.batch_execute("ROLLBACK").await.unwrap();
+            tries += 1;
+            assert_eq!(tries, 1, "the copy was asked again");
+        }
+    }
+}

@@ -10,7 +10,7 @@ use raft::prelude::Message;
 
 use super::*;
 use crate::cluster::wire::Changed;
-use crate::ledger::CopyFailure;
+use crate::ledger::{CopyFailure, TRUST_AGAIN};
 use crate::replica::{Event, Front, HEARTBEAT, Replica, Seen, TICK, is_urgent, to_repeat};
 use crate::types::RowKey;
 
@@ -20,6 +20,9 @@ pub(super) const SIGN_OF_LIFE: Duration = TICK.saturating_mul(HEARTBEAT as u32);
 /// The copy of a shard on this node, for those who want to look at it while it leads.
 pub(super) struct CopyWindow {
     front: Arc<Front<ReplyTo>>,
+    /// Clients of this node may know of everything until then, although nobody has noted it: from before the node was started
+    /// again, or from when it had no copy.
+    not_before: Time,
     lookers: Lookers,
 }
 
@@ -82,10 +85,9 @@ impl Places {
         Ok(())
     }
 
-    /// Whether some shard that another node leads has a copy here.
-    pub fn has_followers(&self) -> bool {
-        let follows = |place: &Place| place.front.is_some() && !matches!(place.at, At::Here(_));
-        self.read().iter().any(follows)
+    /// Whether some shard has a copy here that follows, or that can do so at any moment.
+    pub fn has_copies(&self) -> bool {
+        self.read().iter().any(|place| place.front.is_some())
     }
 
     /// Looks at the copy of a shard that another node leads. It can be behind, see [`Front::look_behind`].
@@ -101,8 +103,9 @@ impl Places {
         if !matches!(place.at, At::Node(_)) {
             return None;
         }
-        let front = &place.front.as_ref()?.front;
-        front.look_behind(key, latest, read)
+        let window = place.front.as_ref()?;
+        let latest = latest.max(window.not_before);
+        window.front.look_behind(key, latest, read)
     }
 
     /// Which nodes have the copies of which shards, as far as this node knows.
@@ -234,6 +237,7 @@ impl ActorSystem {
         let (mailbox, inbox) = channel();
         let front = CopyWindow {
             front: replica.front().clone(),
+            not_before: Time::new(now().get() + TRUST_AGAIN.as_nanos() as u64),
             lookers: Lookers::default(),
         };
         {

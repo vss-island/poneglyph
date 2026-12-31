@@ -95,6 +95,11 @@ impl Scan {
 }
 
 impl Scan {
+    /// Whether it ends with an error once its time is over. Otherwise it goes on until it has read everything.
+    pub fn can_stop(&self) -> bool {
+        !self.is_whole
+    }
+
     /// The same for a table that was altered so many times.
     #[cfg(test)]
     pub fn for_version(mut self, version: crate::types::Version) -> Self {

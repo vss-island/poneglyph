@@ -556,7 +556,8 @@ impl Places {
                 let tables = |state: &State, _| state.tables().clone();
                 self.look_at(shard, &scope, tables).ok().map(Answer::Tables)
             }
-            Question::Scan(scan) => {
+            // One that must not pause could keep this thread for long.
+            Question::Scan(scan) if scan.can_stop() => {
                 let look = |state: &State, at| {
                     let scans = [(scan, state, at)];
                     // The connection must outlive a bug in this. The shard finds it again.
@@ -569,8 +570,8 @@ impl Places {
                     Err(_) => None,
                 }
             }
-            // These also ask about what the shard is just doing.
-            Question::HoldsHaveEnded | Question::EndsBefore(_) => None,
+            // The others also ask about what the shard is just doing.
+            Question::Scan(_) | Question::HoldsHaveEnded | Question::EndsBefore(_) => None,
         }
     }
 

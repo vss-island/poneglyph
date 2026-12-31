@@ -30,6 +30,8 @@ transaction only has to know whether its row is there, because the shard works o
 there then. So it asks the copy on its own node, if that has all changes of the row that clients of this node have made
 (`src/recent.rs`). If the row is missing there or a value doesn't meet a `CHECK`, or if the statement has other conditions or returns
 something, it asks the leader. And if somebody else has just deleted the row, the commit is refused with `40001`.
+Before a later statement of the transaction could look at the row, the leader is asked after all, and the change is made again with what
+it says (`src/sql/session/guesses.rs`). So clients of different nodes that take turns don't disturb each other.
 
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards

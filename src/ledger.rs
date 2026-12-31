@@ -15,7 +15,7 @@ use tokio::task::block_in_place;
 
 use crate::actor::{ActorSystem, CantLook, Looker, Places, ReplyTo, now};
 use crate::cluster::Cluster;
-use crate::cluster::link::{self, Link, Network};
+use crate::cluster::link::{self, Link, MAX_CLOCK_DIFFERENCE, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::journal::Journal;
@@ -362,8 +362,8 @@ impl Ledger {
         oneshot::Receiver<Result<CommitReceipt, Reject>>,
     ) {
         let shard = transaction.coordinator(self.shard_count());
-        let has_followers = self.places().has_followers();
-        let changed = has_followers.then(|| Changed::by(&transaction, &self.recent));
+        let has_copies = self.places().has_copies();
+        let changed = has_copies.then(|| Changed::by(&transaction, &self.recent));
         let (channel, reply) = oneshot::channel();
         self.send(shard, transaction, ReplyTo::Client(channel), can_wait);
         (shard, changed, reply)
@@ -380,7 +380,7 @@ impl Ledger {
                 Some(Ok(receipt)) => receipt.posted_at,
                 // It may have been made anyway, or was refused because of something that a copy here doesn't know yet. If the
                 // client tries again soon, it should hear of that.
-                _ => Time::new(now().get() + TRUST_AGAIN.as_nanos() as u64),
+                _ => trust_again(),
             };
             self.recent.note(&changed, at);
         }
@@ -474,6 +474,11 @@ impl Ledger {
     ) -> Option<R> {
         let latest = self.recent.latest(key);
         self.places().look_behind(shard, key, latest, read)
+    }
+
+    /// For a while, [`Self::look_behind`] doesn't use a copy for this row, because it has just been found to be behind.
+    pub(crate) fn doubt(&self, key: &RowKey) {
+        self.recent.note(&self.recent.only(key), trust_again());
     }
 
     /// Looks at some shards at the same moment, see [`Places::look`].
@@ -833,8 +838,15 @@ pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
 
-/// How long nobody looks at a copy that may be behind for a row whose change has failed.
-const TRUST_AGAIN: Duration = Duration::from_secs(1);
+/// For so long after a copy was opened, or after a change of a row has failed, nobody trusts what a copy says that may be behind.
+pub(crate) const TRUST_AGAIN: Duration = Duration::from_secs(1);
+
+/// A copy must know of everything until then before anybody looks at it for such a row again. That is in the future for the clock of
+/// every node, or a copy could know of it at once.
+fn trust_again() -> Time {
+    let wait = MAX_CLOCK_DIFFERENCE + TRUST_AGAIN;
+    Time::new(now().get() + wait.as_nanos() as u64)
+}
 
 /// How long a thread looks at shards itself before it leaves the rest to them.
 const STARTING_TIME: Duration = Duration::from_micros(200);

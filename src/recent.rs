@@ -51,6 +51,11 @@ impl Recent {
         self.hasher.hash_one(key) as u16
     }
 
+    /// As if a transaction had changed only this row.
+    pub fn only(&self, key: &RowKey) -> Changed {
+        Changed::Slots(vec![self.slot(key)])
+    }
+
     /// Must be called before a client hears of the commit.
     pub fn note(&self, changed: &Changed, at: Time) {
         let slots = match changed {
