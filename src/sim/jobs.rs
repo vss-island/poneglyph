@@ -177,10 +177,10 @@ fn a_look_at_many_rows_waits_for_a_job_that_holds_some_of_them() {
     assert_eq!(c.answers.get(&small), Some(&Err(Reject::ReadChanged(1))));
 }
 
-/// The same for a transaction that only its coordinator holds something of, and only that has rows of the table. The other
-/// shard gets its part after the change, and finds nothing wrong with it.
+/// Only the coordinator has rows of the table, and the other shard gets its part after the change and finds nothing wrong with it.
+/// So the transaction is made, but whoever has changed the table can wait for that.
 #[test]
-fn a_coordinator_notices_a_table_that_changes_before_the_votes() {
+fn whoever_changes_a_table_can_wait_for_what_its_coordinator_holds() {
     for is_large in [false, true] {
         let mut c = with_tables(2);
         let now = Time::new(1_000_000);
@@ -201,18 +201,24 @@ fn a_coordinator_notices_a_table_that_changes_before_the_votes() {
         c.take(1, part, now);
         assert!(c.shards[1].state().has_holds(), "it has nothing against it");
         let vote = c.inboxes[0].pop_front().unwrap();
+        // This is what `HoldsHaveEnded` waits for.
+        assert!(c.shards[0].settled(&Scope::All).is_none());
         match is_large {
             false => c.take(0, vote, now),
             true => {
                 let ready = Ready::new(vote, c.shard_count());
                 c.batch(0, |shard| shard.begin_unwritten(ready, now))
                     .unwrap();
-                assert!(!c.shards[0].has_job());
+                assert!(c.shards[0].has_job());
                 c.end_step(0).unwrap();
+                while c.shards[0].has_job() {
+                    c.go_on(0, now);
+                }
             }
         }
         c.settle();
-        assert_eq!(c.answers.get(&token), Some(&Err(Reject::Outdated(0))));
+        assert!(matches!(c.answers.get(&token), Some(Ok(_))));
+        assert!(c.shards[0].settled(&Scope::All).is_some());
         assert!(c.shards.iter().all(|shard| !shard.state().has_holds()));
     }
 }

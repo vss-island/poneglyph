@@ -23,7 +23,8 @@ use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, TableNumber, Time
 use crate::old_rows::OldRows;
 use crate::record::{
     Attempt, Entry, Key, LoggedWrite, Record, TABLES_SHARD, put_attempt, put_bytes, put_index,
-    put_numbers, put_writes, take, take_attempt, take_bytes, take_index, take_numbers, take_writes,
+    put_numbers, put_shards, put_writes, take, take_attempt, take_bytes, take_index, take_numbers,
+    take_shards, take_writes,
 };
 use crate::references::References;
 use crate::shard::MAX_TRANSACTION;
@@ -368,10 +369,7 @@ impl State {
         out.extend((holds.len() as u32).to_le_bytes());
         for (attempt, hold) in holds {
             put_attempt(&mut out, attempt);
-            out.extend((hold.participants.len() as u16).to_le_bytes());
-            for shard in &hold.participants {
-                out.extend(shard.0.to_le_bytes());
-            }
+            put_shards(&mut out, &hold.participants);
             out.extend(hold.prepared_at.to_le_bytes());
             out.extend(hold.held_at.to_le_bytes());
             put_writes(&mut out, &hold.writes);
@@ -393,11 +391,8 @@ impl State {
         }
         for _ in 0..u32::from_le_bytes(take(input)?) {
             let attempt = take_attempt(input)?;
-            let participants = (0..u16::from_le_bytes(take(input)?))
-                .map(|_| Some(ShardId(u16::from_le_bytes(take(input)?))))
-                .collect::<Option<_>>()?;
             let hold = Hold {
-                participants,
+                participants: take_shards(input)?,
                 prepared_at: Time::from_le_bytes(take(input)?),
                 held_at: Time::from_le_bytes(take(input)?),
                 writes: take_writes(input)?,
@@ -625,16 +620,10 @@ impl State {
         self.attempts
     }
 
-    /// Holds this shard's own part of an attempt that it coordinates. The log doesn't have that.
+    /// Holds an attempt that no other shard has a part in. The log doesn't have that.
     pub fn hold_own(&mut self, number: AttemptNumber, hold: Hold) -> Result<(), StorageError> {
         let result = self.add_hold(self.own(number), hold);
         result.map_err(StorageError::Corrupt)
-    }
-
-    /// Ends such a hold without making its changes.
-    pub fn release_own(&mut self, number: AttemptNumber) -> Result<(), StorageError> {
-        let ended = self.end_hold(self.own(number));
-        ended.map(drop).map_err(StorageError::Corrupt)
     }
 
     fn own(&self, number: AttemptNumber) -> Attempt {
@@ -705,8 +694,10 @@ impl State {
 
     /// Whether a client may already know what has become of this undecided transaction, although not all of that can be seen here.
     pub fn is_unsettled(&self, attempt: Attempt) -> bool {
-        // This shard answers clients about its own decisions only after it has made them, but others can be faster.
-        attempt.coordinator != self.shard || self.posting == Some(attempt)
+        // Nobody can know anything about an own one that isn't logged yet, or that needs no other shard.
+        attempt.coordinator != self.shard
+            || self.posting == Some(attempt)
+            || self.holds.get(&attempt).is_some_and(|hold| hold.is_logged)
     }
 
     pub fn has_holds(&self) -> bool {
@@ -1051,7 +1042,7 @@ impl State {
         (garbage, others)
     }
 
-    /// Whether this shard has posted its part of an attempt that another one coordinates.
+    /// Whether this shard has posted its part of an attempt that another one coordinates, or has refused it for good.
     pub fn has_posted(&self, attempt: Attempt, prepared_at: Time) -> HasPosted {
         self.posted.has(attempt, prepared_at)
     }
@@ -1775,6 +1766,25 @@ impl State {
                 };
                 Ok(self.add_hold(*attempt, hold)?)
             }
+            Record::Staged {
+                attempt,
+                prepared_at,
+                participants,
+                writes,
+            } => {
+                if attempt.coordinator != self.shard {
+                    return Err(format!("{attempt:?} has the wrong coordinator").into());
+                }
+                let hold = Hold {
+                    participants: participants.clone(),
+                    prepared_at: *prepared_at,
+                    held_at: entry.at,
+                    writes: writes.clone(),
+                    is_logged: true,
+                    posting: None,
+                };
+                Ok(self.add_hold(*attempt, hold)?)
+            }
             Record::Committed { hold } => {
                 let ended = self.end_hold(self.own(*hold))?;
                 let key = entry::decision_key(*hold);
@@ -1787,11 +1797,15 @@ impl State {
             }
             Record::Posted { attempt, posted_at } => {
                 let ended = self.end_hold(*attempt)?;
-                self.posted.add(*attempt, entry.at);
+                self.note_posted(*attempt, *posted_at, entry.at)?;
                 self.write_all(&ended.writes, *posted_at, entry.at)
             }
             Record::Released { attempt } => {
                 self.end_hold(*attempt)?;
+                Ok(())
+            }
+            Record::Refused { attempt } => {
+                self.posted.add(*attempt, entry.at);
                 Ok(())
             }
             Record::Ceiling { until } => {
@@ -1814,6 +1828,15 @@ impl State {
         }
     }
 
+    /// Remembers that this shard has made its part, as long as somebody can ask.
+    fn note_posted(&mut self, attempt: Attempt, posted_at: Time, now: Time) -> Result<(), String> {
+        if attempt.coordinator == self.shard {
+            return self.note_decision(attempt.number, posted_at);
+        }
+        self.posted.add(attempt, now);
+        Ok(())
+    }
+
     fn note_decision(&mut self, attempt: AttemptNumber, at: Time) -> Result<(), String> {
         let key = entry::decision_key(attempt);
         match self.store.put(&key, &at.to_le_bytes()) {
@@ -1828,7 +1851,8 @@ impl State {
         self.unchanged_since = None;
         let (attempt, at) = match entry.record {
             Record::Posted { attempt, posted_at } => {
-                self.posted.add(attempt, entry.at);
+                let noted = self.note_posted(attempt, posted_at, entry.at);
+                noted.map_err(StorageError::Corrupt)?;
                 (attempt, posted_at)
             }
             Record::Decided { attempt, .. } => {
@@ -1838,7 +1862,7 @@ impl State {
             _ => unreachable!("no other record posts a hold"),
         };
         let hold = self.holds.get_mut(&attempt).expect("it is open");
-        if attempt.coordinator == self.shard {
+        if !hold.is_logged {
             // Nobody had to wait for it until now. Others can have been confirmed since it was held, but nothing that is there
             // has a later time than this, and none of its writes is there as of this time.
             hold.held_at = Time::new(at.get() - 1);
@@ -2089,7 +2113,7 @@ impl State {
             }
         }
         let is_add = |write: &LoggedWrite| matches!(write, LoggedWrite::Add { .. });
-        if attempt.coordinator != self.shard && hold.writes.iter().any(is_add) {
+        if hold.is_logged && hold.writes.iter().any(is_add) {
             self.adding.insert((hold.held_at, attempt));
         }
         match self.holds.insert(attempt, hold) {
@@ -2195,7 +2219,7 @@ impl State {
     }
 }
 
-/// The attempts that ended with a [`Record::Posted`] not long ago.
+/// The attempts of other shards that ended with a [`Record::Posted`] or a [`Record::Refused`] not long ago.
 ///
 /// A message that asks this shard to hold its part can arrive once more after that. Then the part must
 /// not be made a second time, and its rows don't always show that it was made already. None of this
@@ -2289,6 +2313,7 @@ impl Replay for State {
             Record::Applied { writes }
             | Record::Prepared { writes, .. }
             | Record::Held { writes, .. }
+            | Record::Staged { writes, .. }
             | Record::Decided { writes, .. } => &writes[..],
             _ => &[],
         };

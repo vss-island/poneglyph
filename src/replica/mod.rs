@@ -11,13 +11,13 @@
 //!
 //! - **Nothing leaves a leader before its batch is confirmed.** If the batch wrote nothing, the others
 //!   must still confirm that this copy leads. A leader that was replaced and doesn't know it yet would
-//!   otherwise tell other shards that a payment was called off, although its successor made it. Only questions may go out
-//!   at once, see [`Shard::take_questions`].
+//!   otherwise tell other shards that a payment was called off, although its successor made it. Only questions
+//!   and what stays true in any case may go out at once, see [`Shard::take_early`].
 //! - **One batch at a time.** So what the shard has in memory is at most that much ahead of what is
 //!   confirmed.
 //! - **Only what is confirmed goes into the state of a follower and into any store.** Neither can take
 //!   something back. If a leader is replaced, its state may have a batch that nobody will ever
-//!   confirm, and holds that were never logged. So it is thrown away and made again from the store and
+//!   confirm, and checks that have only begun. So it is thrown away and made again from the store and
 //!   the log.
 //! - **Votes and frames are on disk before the others hear of them.**
 //! - **Copies come and go one at a time,** see [`Replica::change`]. A frame says who has them, and each copy
@@ -878,7 +878,7 @@ impl<S: Storage, T> Replica<S, T> {
         self.batches += 1;
         let (questions, frames) = self.front.change(|shard| {
             let frames = mem::take(&mut shard.storage_mut().0);
-            Ok((shard.take_questions(), frames))
+            Ok((shard.take_early(), frames))
         })?;
         self.questions.extend(questions);
         let is_empty = frames.is_empty();

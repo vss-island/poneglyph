@@ -1,5 +1,6 @@
 //! The records a shard writes to its log, and their byte encoding (see `docs/log-format.md`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -320,12 +321,12 @@ pub(crate) enum Record {
     /// Held on the coordinating shard, whose part can be empty. This record's position is the number
     /// of the attempt. The participants are the other shards.
     ///
-    /// Only older versions wrote this and the next two about such a hold. It is in memory now.
+    /// Only older versions wrote this and the next two about such a hold. Now it is [`Record::Staged`].
     Prepared {
         participants: Vec<ShardId>,
         writes: Vec<LoggedWrite>,
     },
-    /// Held on a participant. `prepared_at` is when the coordinator started the attempt.
+    /// Held on another shard than the coordinator. `prepared_at` is when the coordinator started the attempt.
     Held {
         attempt: Attempt,
         prepared_at: Time,
@@ -336,18 +337,17 @@ pub(crate) enum Record {
     Committed { hold: AttemptNumber },
     /// The final decision against the changes, which also releases the coordinator's part.
     Aborted { hold: AttemptNumber },
-    /// A participant makes its part of the changes. `posted_at` is the coordinator's posting time.
+    /// A shard makes its part of the changes, which it held. `posted_at` is the same on all shards of the transaction.
     /// It is earlier than this record's timestamp, so the order of a log is not the order in which
     /// transactions became final.
     Posted { attempt: Attempt, posted_at: Time },
-    /// A participant releases its part.
+    /// A shard releases its part.
     Released { attempt: Attempt },
     /// After a restart, the shard makes no record with a timestamp up to `until`. A read may have
     /// looked at a time up to there, and nothing can be posted before that any more.
     Ceiling { until: Time },
-    /// The final decision to make the changes, with the coordinator's part, which can be empty. This
-    /// record's timestamp is the posting time of the whole transaction. There is no record of a
-    /// decision against the changes.
+    /// The changes of an attempt that nobody else has a part in, or, in older versions, the final decision to make those of any
+    /// attempt, with the coordinator's part. This record's timestamp is the posting time of the whole transaction.
     Decided {
         attempt: AttemptNumber,
         writes: Vec<LoggedWrite>,
@@ -362,6 +362,16 @@ pub(crate) enum Record {
     /// From here on, these nodes have the copies of the shard. This is always alone in its frame. It
     /// changes nothing about what the shard has.
     Copies(Copies),
+    /// Held on the coordinator, whose part can be empty. The participants are the other shards. The transaction is final as soon
+    /// as all of them have a [`Record::Held`], unless the coordinator has given up and logged [`Record::Released`].
+    Staged {
+        attempt: Attempt,
+        prepared_at: Time,
+        participants: Vec<ShardId>,
+        writes: Vec<LoggedWrite>,
+    },
+    /// The coordinator has asked for an attempt that this shard doesn't hold. From now on it never will.
+    Refused { attempt: Attempt },
 }
 
 /// The numbers of the nodes with a copy of a shard.
@@ -412,6 +422,44 @@ impl Copies {
     }
 }
 
+/// Finds the records of a log that say what the shard had at some time.
+pub(crate) struct Cut {
+    until: Time,
+    /// Undecided transactions that the shard coordinates.
+    staged: HashSet<Attempt>,
+    has_later: bool,
+}
+
+impl Cut {
+    pub fn new(until: Time) -> Self {
+        Self {
+            until,
+            staged: HashSet::new(),
+            has_later: false,
+        }
+    }
+
+    /// Whether the next record of the log is one of these.
+    pub fn keeps(&mut self, entry: &Entry) -> bool {
+        self.has_later |= entry.at > self.until;
+        match entry.record {
+            // The transaction is posted just after its last hold, so one at this very time is too late.
+            Record::Held { .. } | Record::Staged { .. } if entry.at == self.until => return false,
+            Record::Staged { attempt, .. } if !self.has_later => _ = self.staged.insert(attempt),
+            Record::Posted { attempt, .. } => _ = self.staged.remove(&attempt),
+            // If all other shards hold their parts too, it would be made. But here it was called off, even if that was later.
+            Record::Released { attempt } if self.staged.remove(&attempt) => return true,
+            _ => {}
+        }
+        !self.has_later
+    }
+
+    /// Whether all others are later and don't matter.
+    pub fn is_done(&self) -> bool {
+        self.has_later && self.staged.is_empty()
+    }
+}
+
 impl Record {
     /// The changes that are written down in this record, whether or not they are made.
     pub fn writes(&self) -> &[LoggedWrite] {
@@ -419,11 +467,13 @@ impl Record {
             Self::Applied { writes }
             | Self::Prepared { writes, .. }
             | Self::Held { writes, .. }
+            | Self::Staged { writes, .. }
             | Self::Decided { writes, .. } => writes,
             Self::Committed { .. }
             | Self::Aborted { .. }
             | Self::Posted { .. }
             | Self::Released { .. }
+            | Self::Refused { .. }
             | Self::Ceiling { .. }
             | Self::Attempts { .. }
             | Self::Leader
@@ -442,10 +492,7 @@ impl Record {
                 writes,
             } => {
                 out.push(2);
-                out.extend((participants.len() as u16).to_le_bytes());
-                for shard in participants {
-                    out.extend(shard.0.to_le_bytes());
-                }
+                put_shards(out, participants);
                 put_writes(out, writes);
             }
             Self::Held {
@@ -493,6 +540,22 @@ impl Record {
                 out.push(12);
                 copies.encode(out);
             }
+            Self::Staged {
+                attempt,
+                prepared_at,
+                participants,
+                writes,
+            } => {
+                out.push(13);
+                put_attempt(out, *attempt);
+                out.extend(prepared_at.to_le_bytes());
+                put_shards(out, participants);
+                put_writes(out, writes);
+            }
+            Self::Refused { attempt } => {
+                out.push(14);
+                put_attempt(out, *attempt);
+            }
         }
     }
 
@@ -502,16 +565,10 @@ impl Record {
             1 => Self::Applied {
                 writes: take_writes(input)?,
             },
-            2 => {
-                let count = u16::from_le_bytes(take(input)?);
-                let participants = (0..count)
-                    .map(|_| Some(ShardId(u16::from_le_bytes(take(input)?))))
-                    .collect::<Option<_>>()?;
-                Self::Prepared {
-                    participants,
-                    writes: take_writes(input)?,
-                }
-            }
+            2 => Self::Prepared {
+                participants: take_shards(input)?,
+                writes: take_writes(input)?,
+            },
             3 => Self::Held {
                 attempt: take_attempt(input)?,
                 prepared_at: Time::from_le_bytes(take(input)?),
@@ -542,9 +599,31 @@ impl Record {
             },
             11 => Self::Leader,
             12 => Self::Copies(Copies::decode(input)?),
+            13 => Self::Staged {
+                attempt: take_attempt(input)?,
+                prepared_at: Time::from_le_bytes(take(input)?),
+                participants: take_shards(input)?,
+                writes: take_writes(input)?,
+            },
+            14 => Self::Refused {
+                attempt: take_attempt(input)?,
+            },
             _ => return None,
         })
     }
+}
+
+pub(crate) fn put_shards(out: &mut Vec<u8>, shards: &[ShardId]) {
+    out.extend((shards.len() as u16).to_le_bytes());
+    for shard in shards {
+        out.extend(shard.0.to_le_bytes());
+    }
+}
+
+pub(crate) fn take_shards(input: &mut &[u8]) -> Option<Vec<ShardId>> {
+    let count = u16::from_le_bytes(take(input)?);
+    let shards = (0..count).map(|_| Some(ShardId(u16::from_le_bytes(take(input)?))));
+    shards.collect()
 }
 
 pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
@@ -963,6 +1042,13 @@ mod tests {
                 prepared_at: Time::new(8),
                 writes: writes.clone(),
             },
+            Record::Staged {
+                attempt,
+                prepared_at: Time::new(8),
+                participants: vec![ShardId(4), ShardId(65_534)],
+                writes: writes.clone(),
+            },
+            Record::Refused { attempt },
             Record::Decided {
                 attempt: AttemptNumber::new(9),
                 writes,

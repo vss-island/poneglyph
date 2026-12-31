@@ -681,6 +681,14 @@ impl Ledger {
         }
     }
 
+    /// Waits until everything has ended that a shard has held since before this time. Fails if a shard doesn't answer by
+    /// `deadline`.
+    pub(crate) fn wait_for_holds_before(&self, at: Time, deadline: Instant) -> Result<(), Error> {
+        let shards = self.shard_count().shards();
+        self.ask_each_until(shards.map(|shard| (shard, EndsBefore(at))), Some(deadline))?;
+        Ok(())
+    }
+
     /// Where the logs of these shards end once they have every record up to a time. See
     /// [`crate::shard::Input::End`]. Fails if a shard doesn't answer by `deadline`.
     pub(crate) fn ends(

@@ -174,10 +174,11 @@ impl<S: Storage, T> Shard<S, T> {
                 });
                 Ok(())
             }
-            PeerMessage::Vote { hold, ref vote }
-                if self.is_last_yes(from, hold, vote) && self.has_rows(self.own(hold)) =>
-            {
-                self.begin_own(hold)
+            PeerMessage::Vote {
+                hold,
+                vote: Ok(held_at),
+            } if self.is_last_yes(from, hold) && self.has_rows(self.own(hold)) => {
+                self.begin_own(hold, held_at)
             }
             message => self.on_message(from, message),
         }
@@ -199,16 +200,12 @@ impl<S: Storage, T> Shard<S, T> {
         })
     }
 
-    /// Whether a transaction is decided with this vote, and will be made.
-    fn is_last_yes(&self, from: ShardId, hold: AttemptNumber, vote: &Vote) -> bool {
-        let is_yes = matches!(vote, Ok(checked) if checked.duplicates.is_empty());
-        is_yes
-            && self.pending.get(&hold).is_some_and(|pending| {
-                let votes = &pending.votes;
-                votes.are_good()
-                    && votes.missing.iter().eq([&from])
-                    && self.outdated(pending).is_none()
-            })
+    /// Whether a transaction is final once this shard has voted yes.
+    fn is_last_yes(&self, from: ShardId, hold: AttemptNumber) -> bool {
+        self.pending.get(&hold).is_some_and(|pending| {
+            let votes = &pending.votes;
+            votes.are_good() && votes.missing.iter().eq([&from])
+        })
     }
 
     fn begin_check(&mut self, attempt: Attempt, prepared_at: Time, of: Of<T>) {
@@ -227,22 +224,44 @@ impl<S: Storage, T> Shard<S, T> {
         })));
     }
 
-    /// Decides that a transaction is made, whose own part is large.
-    fn begin_own(&mut self, hold: AttemptNumber) -> Result<(), StorageError> {
+    /// Makes the own part of a transaction, which is large, with the last vote.
+    fn begin_own(&mut self, hold: AttemptNumber, held_at: Time) -> Result<(), StorageError> {
         let mut pending = self.pending.remove(&hold).expect("it was not decided yet");
-        pending.votes = Votes::default();
-        let attempt = self.own(hold);
-        let own = self.own_hold(hold);
-        let (participants, writes) = (own.participants.clone(), own.writes.clone());
-        let (_, at) = self.write_only(Record::Decided {
-            attempt: hold,
-            writes,
-        })?;
-        self.resolve(hold, participants, Some(at));
+        pending.votes.add(Ok(held_at));
+        let posted_at = pending.votes.held_at.next();
+        self.clock.raise(posted_at);
+        let (attempt, participants) = (self.own(hold), self.participants(hold));
+        self.write_only(Record::Posted { attempt, posted_at })?;
+        self.resolve(hold, participants, Some(posted_at));
         self.job = Some(Job::Post {
             attempt,
-            at,
+            at: posted_at,
             pending: Some(Box::new(pending)),
+        });
+        Ok(())
+    }
+
+    /// The same if no other shard has a part.
+    fn begin_alone(
+        &mut self,
+        pending: Box<Pending<T>>,
+        writes: Vec<LoggedWrite>,
+        (attempt, prepared_at): (AttemptNumber, Time),
+    ) -> Result<(), StorageError> {
+        let own = Hold {
+            participants: Vec::new(),
+            prepared_at,
+            held_at: prepared_at,
+            writes: writes.clone(),
+            is_logged: false,
+            posting: None,
+        };
+        self.state.hold_own(attempt, own)?;
+        let (_, at) = self.write_only(Record::Decided { attempt, writes })?;
+        self.job = Some(Job::Post {
+            attempt: self.own(attempt),
+            at,
+            pending: Some(pending),
         });
         Ok(())
     }
@@ -345,12 +364,11 @@ impl<S: Storage, T> Shard<S, T> {
             Of::Own {
                 pending, others, ..
             } => match result {
-                Ok((checked, writes)) if is_good => {
-                    let is_alone = others.is_empty();
+                Ok((_, writes)) if is_good => {
                     let hold = (attempt.number, prepared_at);
-                    self.hold_and_ask(*pending, others, checked, writes, hold)?;
-                    if is_alone {
-                        self.begin_own(attempt.number)?;
+                    match others.is_empty() {
+                        true => self.begin_alone(pending, writes, hold)?,
+                        false => self.hold_and_ask(*pending, others, writes, hold)?,
                     }
                 }
                 result => self.own_checked(*pending, others, result)?,
@@ -368,8 +386,13 @@ impl<S: Storage, T> Shard<S, T> {
         let is_in_the_way = match input {
             Input::Peer { from, message, .. } => {
                 let coordinator = match message {
-                    PeerMessage::Prepare { .. } | PeerMessage::Resolve { .. } => *from,
-                    PeerMessage::Vote { .. } | PeerMessage::Query { .. } => self.id,
+                    PeerMessage::Prepare { .. }
+                    | PeerMessage::Resolve { .. }
+                    | PeerMessage::Blocked { .. }
+                    | PeerMessage::Ask { .. } => *from,
+                    PeerMessage::Vote { .. }
+                    | PeerMessage::Query { .. }
+                    | PeerMessage::Answer { .. } => self.id,
                 };
                 attempt
                     == Attempt {

@@ -305,11 +305,8 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     fn wait_for(&mut self, holds: Vec<Attempt>, run: ReadFn, first: Option<(Scope, Time)>) {
-        if let Some(stopped) = holds
-            .iter()
-            .find(|a| self.stopped_peers.contains(&a.coordinator))
-        {
-            self.failed.push((run, stopped.coordinator));
+        if let Some(stopped) = holds.iter().find_map(|a| self.stopped_for(*a)) {
+            self.failed.push((run, stopped));
             return;
         }
         if holds.is_empty() {
