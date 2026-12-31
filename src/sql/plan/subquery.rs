@@ -45,6 +45,10 @@ pub(crate) enum SubqueryKind {
     Rows,
     /// The same in their order, for `ARRAY`.
     Array,
+    /// All rows in their order, as arrays with items of different types. [`SetFunction::Field`] makes a table of them.
+    ///
+    /// [`SetFunction::Field`]: super::SetFunction::Field
+    Table,
 }
 
 /// A query in FROM.
@@ -301,6 +305,18 @@ impl Select {
     pub fn fill_outer(&mut self, values: &[Value]) {
         self.visit(|e| e.fill_outer(values));
         self.visit_sources(|select| select.fill_outer(values));
+    }
+
+    /// Gives new numbers to what this needs from the row around it.
+    pub fn renumber_outer(&mut self, numbers: &[usize]) {
+        self.visit(|e| {
+            e.visit(&mut |e| {
+                if let Expr::Outer(index) = e {
+                    *index = numbers[*index];
+                }
+            });
+        });
+        self.visit_sources(|select| select.renumber_outer(numbers));
     }
 
     /// Whether this needs something from the row around it.

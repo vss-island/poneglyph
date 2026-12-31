@@ -20,8 +20,8 @@ use super::float::{Double, Real};
 use super::functions::{OPERATORS, Pure, SIGNATURES, Signature};
 use super::interval::{Fields, Interval};
 use super::plan::{
-    JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind, Tables,
-    plan_subquery,
+    Computed, JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind,
+    Tables, plan_subquery,
 };
 use super::settings::is_fixed;
 use super::system::{CatalogFunction, Known, Privilege, type_named};
@@ -1323,6 +1323,80 @@ impl<'a> Binder<'a> {
         Ok((select?, args.collect()))
     }
 
+    /// Resolves a query after `LATERAL`. `before` has the tables that it can use. Also returns an expression with its rows, see
+    /// [`SubqueryKind::Table`], if it does that or if `by_row` is set.
+    pub fn bind_lateral(
+        &mut self,
+        query: &ast::Query,
+        before: Scope,
+        by_row: bool,
+    ) -> Result<(Select, Option<Expr>), SqlError> {
+        self.scope = before;
+        let (mut select, args) = self.plan_subquery(query)?;
+        // What it needs can also all be from queries further out.
+        let further = args.iter().map(|arg| match arg {
+            Expr::Outer(index) => Some(*index),
+            _ => None,
+        });
+        let further = further.collect::<Option<Vec<_>>>();
+        if let Some(further) = further.filter(|_| !by_row) {
+            select.renumber_outer(&further);
+            return Ok((select, None));
+        }
+        if select.columns.is_empty() {
+            return Err(SqlError::unsupported(
+                "a query without columns after LATERAL",
+            ));
+        }
+        let index = self.add_subquery(select.clone(), SubqueryKind::Table, args);
+        Ok((select, Some(Expr::Subquery(index))))
+    }
+
+    /// Lets a query after `LATERAL` leave out the rows for which `on` isn't true, a condition on the tables before it and on its
+    /// own columns, the first of which is `first`. Returns the condition if that isn't such a query.
+    pub fn filter_lateral(
+        &mut self,
+        lateral: &Computed,
+        mut on: Expr,
+        first: usize,
+    ) -> Result<Option<Expr>, SqlError> {
+        let Some(index) = lateral.query() else {
+            return Ok(Some(on));
+        };
+        if on == Expr::Const(Value::Bool(true)) {
+            return Ok(None);
+        }
+        let mut args = std::mem::take(&mut self.subqueries[index].args);
+        let mut select = self.subqueries[index].select.clone().within("query")?;
+        // For the query, all but its own columns is around it.
+        let mut enter = |e: &mut Expr| match e {
+            Expr::Column(column) if *column >= first => *column -= first,
+            Expr::Column(_) | Expr::Outer(_) => {
+                let known = args.iter().position(|arg| arg == e);
+                let place = known.unwrap_or_else(|| {
+                    args.push(e.clone());
+                    args.len() - 1
+                });
+                *e = Expr::Outer(place);
+            }
+            _ => {}
+        };
+        on.visit(&mut enter);
+        select.filter = Some(on);
+        select.take_subqueries(&self.subqueries);
+        for subquery in &mut select.subqueries {
+            // Within the query, it would run for each row.
+            if !subquery.is_dependent() && subquery.select.is_random() {
+                let what = "a subquery with random() or nextval() in the ON of LEFT JOIN LATERAL";
+                return Err(SqlError::unsupported(what));
+            }
+            subquery.args.iter_mut().for_each(|e| e.visit(&mut enter));
+        }
+        self.subqueries[index].select = select;
+        self.subqueries[index].args = args;
+        Ok(None)
+    }
+
     /// Binds a query whose only row has the new values of so many columns.
     ///
     /// It runs once for all of them. So its result is one array with the texts of the values, which give back
@@ -1379,6 +1453,18 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// The table with this name, which can also be one of a query around this one.
+    pub fn table_around(&self, schema: Option<&str>, name: &str) -> Result<&NamedTable, SqlError> {
+        if find_table(&self.scope, schema, name)?.is_none() {
+            for around in self.around.iter().rev() {
+                if let Some(table) = find_table(&around.scope, schema, name)? {
+                    return Ok(table);
+                }
+            }
+        }
+        table_of(&self.scope, schema, name)
     }
 
     /// Resolves a column of the query around this one with that index.
@@ -2822,7 +2908,9 @@ impl<'a> Binder<'a> {
                     vec![Type::Text, Type::Text],
                 ))
             }
-            SetFunction::Position => unreachable!("no name stands for it"),
+            SetFunction::Position | SetFunction::Rows | SetFunction::Field(_) => {
+                unreachable!("no name stands for it")
+            }
             SetFunction::Nothing => {
                 let relation = Type::Named(Named::Relation);
                 let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;

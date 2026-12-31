@@ -326,3 +326,17 @@ Aggregate
         Rows: 1
         ->  Index Scan using e_lower on e
               Shards: 4 of 4
+
+EXPLAIN SELECT a.id, q.no FROM a LEFT JOIN LATERAL (SELECT no FROM p WHERE acc = a.id ORDER BY no DESC LIMIT 2) q ON true
+Subquery Scan on q
+  ->  ProjectSet
+        ->  Seq Scan on a
+              Shards: 4 of 4
+              SubPlan 1
+                ->  Limit
+                      Rows: 2
+                      Runs for each outer row
+                      ->  Sort
+                            Sort Key: no DESC
+                            ->  Index Scan using p_pkey on p
+                                  Index Cond: acc = (each value that is needed)

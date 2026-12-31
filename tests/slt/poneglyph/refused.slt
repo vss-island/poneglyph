@@ -24,13 +24,25 @@ statement error (0A000)
 SELECT x.a FROM t x, unnest(ARRAY[x.b]) FOR UPDATE
 
 statement error (0A000)
-SELECT x.a FROM t x, LATERAL (SELECT x.b) y
+SELECT x.a FROM t x, LATERAL (SELECT FROM t WHERE a = x.b) y
+
+# This would have to run once for all rows.
+statement error (0A000)
+SELECT x.a FROM t x LEFT JOIN LATERAL (SELECT x.b) y ON (SELECT random()) < 0.5
+
+# In parentheses, the names of tables before them count, not those of the query around it all.
+statement error (0A000)
+SELECT (SELECT count(*) FROM t z JOIN (LATERAL (SELECT z.a) y JOIN t x ON true) ON true) FROM t z
+
+# This is the whole row, not its only value.
+statement error (42703)
+SELECT y FROM t x, LATERAL (SELECT x.a) y
 
 statement error (42883)
 SELECT * FROM t(1)
 
 statement error (0A000)
-SELECT x.a FROM t x JOIN LATERAL (SELECT a FROM t) y ON true
+SELECT x.a FROM t z JOIN (t x JOIN LATERAL (SELECT a FROM t WHERE a = x.b) y ON true) ON true
 
 # Subqueries. This sum is one of the rows of the query around it.
 statement error (0A000)

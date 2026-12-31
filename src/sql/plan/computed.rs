@@ -64,6 +64,10 @@ pub(crate) enum SetFunction {
     Nothing,
     /// The number of the row that others return, for `WITH ORDINALITY`.
     Position,
+    /// The rows of a [`SubqueryKind::Table`](super::SubqueryKind::Table). It becomes a [`Field`](Self::Field) for each column.
+    Rows,
+    /// The values of this column in such rows.
+    Field(usize),
 }
 
 /// What the functions with a regular expression return.
@@ -120,8 +124,38 @@ impl Computed {
         }
     }
 
+    /// The rows of a query that uses columns of the tables before it. The value of this expression has them.
+    pub fn of_query(name: String, columns: Vec<Column>, rows: Expr) -> Self {
+        Self {
+            name,
+            sequence: None,
+            columns,
+            source: Source::Function {
+                function: SetFunction::Rows,
+                args: vec![rows],
+                is_numbered: false,
+            },
+        }
+    }
+
+    /// The number of the subquery that has the rows, if this is [`of_query`](Self::of_query).
+    pub fn query(&self) -> Option<usize> {
+        match &self.source {
+            Source::Function {
+                function: SetFunction::Rows,
+                args,
+                ..
+            } => match args[..] {
+                [Expr::Subquery(index)] => Some(index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether its name can also stand for its only column. For a query, that would be its row.
     pub fn is_function(&self) -> bool {
-        matches!(self.source, Source::Function { .. })
+        matches!(self.source, Source::Function { function, .. } if function != SetFunction::Rows)
     }
 
     /// Everything that has to be known before there are rows.

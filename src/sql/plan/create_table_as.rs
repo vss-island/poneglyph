@@ -256,6 +256,9 @@ fn limit_shown(select: &Select, index: usize) -> Limit {
         if let Some(column) = table.columns().get(position) {
             return match table {
                 Relation::Windowed(windowed) => {
+                    if let Some((select, index)) = windowed.shown_by_query(position) {
+                        return limit_shown(select, index);
+                    }
                     let results = windowed.calls.len() + windowed.sets.len();
                     let of_row = position.checked_sub(results);
                     of_row.map_or(Limit::None, |index| limit_shown(&windowed.rows, index))

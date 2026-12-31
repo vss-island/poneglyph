@@ -877,7 +877,10 @@ impl Batch {
             .all(|i| types.get(*i).is_none_or(|ty| !ty.has_equal_forms()));
         rows.output = compared;
         rows.output.extend(columns.output());
-        let counts = matches!(kind, SubqueryKind::Value | SubqueryKind::Array);
+        let counts = matches!(
+            kind,
+            SubqueryKind::Value | SubqueryKind::Array | SubqueryKind::Table
+        );
         if counts || rest.grouping.is_some() || is_cut || !is_exact {
             // Every row counts.
         } else if rows.output.is_empty() {
