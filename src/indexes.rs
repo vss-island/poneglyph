@@ -76,8 +76,14 @@ impl Index {
 
     /// Whether the entries depend on a column, as far as the shard knows.
     pub fn reads(&self, column: u16) -> bool {
-        let is_only = |known: &Parsed| known.only == Some(column);
-        self.columns.contains(&column) || self.known.parsed(&self.columns).is_none_or(is_only)
+        // Values that short rows lack can be worked out from other columns.
+        let is_needed = |known: &Parsed| {
+            let table = known.table.as_ref();
+            let is_marked =
+                |(_, reads): &(_, Vec<bool>)| reads.get(usize::from(column)) == Some(&true);
+            known.only == Some(column) || table.is_some_and(is_marked)
+        };
+        self.columns.contains(&column) || self.known.parsed(&self.columns).is_none_or(is_needed)
     }
 
     fn entry_of(&self, key: &[u8], row: &[Value]) -> IndexEntry {

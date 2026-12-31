@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Constraint, Listed, OWNER, System, TYPES, names_of, quoted, with_schema};
+use super::{Constraint, Listed, OWNER, System, TYPES, quoted, with_schema};
 use crate::sql::USER;
 use crate::sql::catalog::Catalog;
 use crate::sql::enums::Id;
@@ -390,13 +390,15 @@ impl CatalogFunction {
                 if column == 0 {
                     let is_pretty = matches!(rest, [_, Value::Bool(true)]);
                     let table = &index.table.name;
-                    return text(index.definition(&match is_pretty {
+                    let table = match is_pretty {
                         true => system()?.shown(table),
                         false => with_schema(table),
-                    }));
+                    };
+                    return text(index.definition(system()?, &table));
                 }
                 let column = index.columns.get(column - 1);
-                text(column.map_or(String::new(), |c| names_of(&index.table, &[*c])))
+                let system = system()?;
+                text(column.map_or(String::new(), |c| system.names_of(&index.table, &[*c])))
             }
             (Self::ConstraintDefinition, [Value::Int(oid), ..]) => {
                 match system()?.constraints.get(oid) {
@@ -593,7 +595,7 @@ impl System {
                         true => "PRIMARY KEY",
                         false => "UNIQUE",
                     };
-                    format!("{kind} ({})", names_of(&index.table, &index.columns))
+                    format!("{kind} ({})", self.names_of(&index.table, &index.columns))
                 }
                 None => String::new(),
             },
@@ -606,7 +608,8 @@ impl System {
             }
             Constraint::Reference(table, reference) => {
                 let key = self.table(&reference.table);
-                let key = key.map(|(_, table)| names_of(table, reference.referred_columns(table)));
+                let key =
+                    key.map(|(_, table)| self.names_of(table, reference.referred_columns(table)));
                 let actions = [
                     ("UPDATE", reference.on_update),
                     ("DELETE", reference.on_delete),
@@ -617,7 +620,7 @@ impl System {
                 let actions: String = actions.collect();
                 format!(
                     "FOREIGN KEY ({}) REFERENCES {}({}){actions}{}{}",
-                    names_of(table, &reference.columns),
+                    self.names_of(table, &reference.columns),
                     self.shown(&reference.table),
                     key.unwrap_or_default(),
                     reference.deferral.sql(),

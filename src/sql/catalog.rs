@@ -459,7 +459,8 @@ impl Reference {
             return Some(other);
         };
         let mut uniques = other.uniques();
-        let (_, unique) = uniques.find(|(index, u)| u.is_filled && index.columns == *to)?;
+        let is_it = |index: &TableIndex| index.only.is_none() && index.columns == *to;
+        let (_, unique) = uniques.find(|(index, u)| u.is_filled && is_it(index))?;
         Some(&unique.entries)
     }
 

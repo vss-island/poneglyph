@@ -90,9 +90,7 @@ pub(super) fn plan_create_index(
         if let Some(class) = &column.operator_class {
             match split_name(class)? {
                 (None, class) if ["text_pattern_ops", "varchar_pattern_ops"].contains(&&*class) => {
-                    if let IndexKey::Column(name) = &key {
-                        texts.push((name.clone(), class));
-                    }
+                    texts.push((keys.len(), class));
                 }
                 _ => return Err(super::unsupported_clause(create)),
             }
@@ -186,8 +184,8 @@ pub(crate) struct IndexPlan {
     pub keys: Vec<IndexKey>,
     /// The condition of `WHERE`.
     pub only: Option<Box<Ast>>,
-    /// Those that have to be texts, each with the operator class that says so.
-    texts: Vec<(String, String)>,
+    /// The places of the keys that have to be texts, each with the operator class that says so.
+    texts: Vec<(usize, String)>,
     pub if_not_exists: bool,
     pub is_unique: bool,
     /// `CONCURRENTLY`. No index keeps anybody from writing, so this only means that it can't be in a transaction.
@@ -226,14 +224,9 @@ impl IndexPlan {
         table.name.beside(&name)
     }
 
-    /// The place of a column that it can have.
-    pub fn column(&self, table: &Table, name: &str) -> Result<usize, SqlError> {
-        let index = table.column(name).ok_or_else(|| {
-            let message = format!("column \"{name}\" does not exist");
-            SqlError::new(code::NO_COLUMN, message)
-        })?;
-        let ty = table.columns[index].ty;
-        let class = self.texts.iter().find(|(column, _)| column == name);
+    /// Fails if the key at this place can't have this type.
+    pub fn check_type(&self, place: usize, ty: Type) -> Result<(), SqlError> {
+        let class = self.texts.iter().find(|(of, _)| *of == place);
         if let Some((_, class)) = class.filter(|_| ty != Type::Text) {
             let message = format!(
                 "operator class \"{class}\" does not accept data type {}",
@@ -241,7 +234,16 @@ impl IndexPlan {
             );
             return Err(SqlError::new(code::TYPE_MISMATCH, message));
         }
-        super::create_table::check_key_type(ty)?;
+        super::create_table::check_key_type(ty)
+    }
+
+    /// The place in the table of the column that is the key at `place`.
+    pub fn column(&self, table: &Table, place: usize, name: &str) -> Result<usize, SqlError> {
+        let index = table.column(name).ok_or_else(|| {
+            let message = format!("column \"{name}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        self.check_type(place, table.columns[index].ty)?;
         Ok(index)
     }
 
@@ -251,8 +253,8 @@ impl IndexPlan {
         table: &Table,
         is_taken: impl Fn(&Name) -> bool,
     ) -> Result<(Name, NewIndex), SqlError> {
-        let columns = self.keys.iter().map(|key| match key {
-            IndexKey::Column(name) => self.column(table, name),
+        let columns = (0..).zip(&self.keys).map(|(place, key)| match key {
+            IndexKey::Column(name) => self.column(table, place, name),
             IndexKey::Expression(_) => unreachable!("it changes the table"),
         });
         let index = NewIndex {

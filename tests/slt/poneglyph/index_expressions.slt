@@ -44,3 +44,52 @@ create index on t (n) where now() > '2020-01-01'
 statement error (0A000)
 create index on t ((twice + 1))
 
+# None of these has all rows of the other.
+statement ok
+create table two (id int primary key, k int, a bool, b bool)
+
+statement ok
+create unique index on two (k) where a
+
+statement ok
+create unique index on two (k) where b
+
+statement error (0A000)
+insert into two values (1, 1, true, true) on conflict (k) where a and b do nothing
+
+statement ok
+insert into two values (1, 1, true, true) on conflict (k) where a do nothing
+
+# No two columns of an index have the same name.
+statement ok
+create table named (id int primary key, email text, lower text)
+
+statement ok
+create index named_idx on named (lower(email), lower)
+
+query ?
+select attname from pg_attribute where attrelid = 'named_idx'::regclass order by attnum
+----
+lower
+lower1
+
+# Types get their schema if the search path doesn't find them.
+statement ok
+create type color as enum ('red', 'blue')
+
+statement ok
+create table things (id int primary key, c color)
+
+statement ok
+create index things_idx on things ((c = 'red'::color)) where c <> 'blue'::color
+
+statement ok
+set search_path = ''
+
+query ?
+select pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid, 1, true), indexprs, indpred from pg_index where indexrelid = 'public.things_idx'::regclass
+----
+"CREATE INDEX things_idx ON public.things USING btree ((c = 'red'::public.color)) WHERE (c <> 'blue'::public.color)" "(c = 'red'::public.color)" "(c = 'red'::public.color)" "(c <> 'blue'::public.color)"
+
+statement ok
+reset search_path

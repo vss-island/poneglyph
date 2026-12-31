@@ -27,6 +27,7 @@ async fn start() -> (Server, Client) {
         CREATE TABLE e (id bigint PRIMARY KEY, email text, state text, n int);
         CREATE INDEX e_lower ON e (lower(email));
         CREATE INDEX e_open ON e (n) WHERE state = 'open';
+        CREATE INDEX e_next ON e ((n + 1)) WHERE n + 1 > 5;
         INSERT INTO a SELECT i, 'o' || i % 10, i FROM generate_series(1, 100) i;
         PREPARE one_of AS SELECT * FROM a WHERE id = $1";
     client.batch_execute(tables).await.unwrap();

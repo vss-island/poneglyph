@@ -1346,10 +1346,14 @@ impl<'a> Draft<'a> {
             };
         }
         let mut columns = Vec::new();
-        for key in &plan.keys {
+        for (place, key) in plan.keys.iter().enumerate() {
             columns.push(match key {
-                IndexKey::Column(column) => plan.column(&self.table, column)?,
-                IndexKey::Expression(e) => self.computed_column(e, false)?,
+                IndexKey::Column(column) => plan.column(&self.table, place, column)?,
+                IndexKey::Expression(e) => {
+                    let index = self.computed_column(e, false)?;
+                    plan.check_type(place, self.table.columns[index].ty)?;
+                    index
+                }
             });
         }
         let only = plan.only.as_ref();

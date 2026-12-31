@@ -56,7 +56,7 @@ impl Open {
                 if !unique.is_filled {
                     block_in_place(|| self.write_first_entries(db, unique, &mut entries))?;
                 }
-                self.write_entries(unique, entries, &mut work)?;
+                self.write_entries((index, unique), entries, &mut work)?;
             }
         }
         Ok(())
@@ -206,7 +206,7 @@ impl Open {
     /// Makes the changes. `work` is how much of it there is for the shards, see [`MAX_WORK`].
     fn write_entries(
         &mut self,
-        unique: &Unique,
+        (index, unique): (&TableIndex, &Unique),
         entries: Entries,
         work: &mut usize,
     ) -> Result<(), SqlError> {
@@ -223,8 +223,9 @@ impl Open {
             .any(|e| !e.old.is_empty() && e.new.is_none());
         let unreferenced = &mut self.writes.unreferenced;
         unreferenced.entry(table.number).or_insert_with(|| {
+            // No foreign key can refer to values that only some rows keep apart.
             debug_assert!(
-                !frees,
+                !frees || index.only.is_some(),
                 "nobody has looked for rows that refer to {}",
                 unique.name
             );

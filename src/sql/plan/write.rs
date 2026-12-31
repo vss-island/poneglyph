@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
-use super::computed_index::index_with;
+use super::computed_index::conflict_with;
 use super::from::{plan_from_and, plan_table};
 use super::parse::{PUT, conflict_target, parse};
 use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
-    Change, Conflict, Derived, IndexKey, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn,
-    Returning, Select, SortKey, Tables, blank_query, unsupported_clause,
+    Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
+    Select, SortKey, Tables, blank_query, unsupported_clause,
 };
 use crate::numbers::TableNumber;
 use crate::sql::bind::{
@@ -170,28 +170,18 @@ pub(super) fn plan_insert(
                 None => Conflict::Any,
                 Some(ast::ConflictTarget::Columns { columns, predicate }) => {
                     let (keys, condition) = conflict_target(columns, predicate.as_ref());
-                    let named: Option<Vec<usize>> = keys
-                        .iter()
-                        .map(|key| match IndexKey::of(key) {
-                            IndexKey::Column(name) => table.column(&name),
-                            IndexKey::Expression(_) => None,
-                        })
-                        .collect();
-                    let is_key = named.is_some_and(|named| {
-                        table.key.iter().all(|index| named.contains(index))
-                            && named.iter().all(|index| table.key.contains(index))
-                    });
                     let types = binder.types;
-                    if is_key {
-                        Conflict::Key
-                    } else if let Some(index) = index_with(&table, &keys, condition, types)? {
-                        Conflict::Unique(index.number)
-                    } else {
-                        let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
-                        return Err(SqlError::new(code::BAD_REFERENCE, message).hint(
-                            "It must have the columns, the expressions and the condition of the primary key, of a UNIQUE constraint or of a UNIQUE index.",
-                        ));
+                    // The expressions name it as the rest of the statement does.
+                    let mut called = table.clone();
+                    if insert.table_alias.is_some() {
+                        Arc::make_mut(&mut called).name = alias.as_str().into();
                     }
+                    conflict_with(&called, &keys, condition, types)?.ok_or_else(|| {
+                        let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+                        SqlError::new(code::BAD_REFERENCE, message).hint(
+                            "It must have the columns, the expressions and the condition of the primary key, of a UNIQUE constraint or of a UNIQUE index.",
+                        )
+                    })?
                 }
                 Some(_) => return Err(unsupported_clause(insert)),
             };

@@ -45,8 +45,30 @@ create unique index on s1 (e5)
 statement ok
 alter table s1 add unique (e5)
 
+# Different keys with the same value
+statement ok
+create table people (id int primary key, name text)
+
+statement ok
+insert into people values (1, 'Alice')
+
+statement ok
+alter table people add column low text generated always as (lower(name)) stored
+
+statement ok
+create unique index people_low on people (low)
+
 statement error (23505)
-insert into s1 values (5)
+insert into people values (2, 'alice')
+
+statement ok
+drop index people_low
+
+statement ok
+alter table people add unique (low)
+
+statement error (23505)
+insert into people values (2, 'alice')
 
 statement error (0A000)
 alter table s1 alter column e5 type text

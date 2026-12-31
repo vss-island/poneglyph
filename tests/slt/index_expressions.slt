@@ -209,3 +209,135 @@ create index on t (n) where n
 
 statement error (42703)
 create index on t (lower(nothing))
+
+# Constants can be equal and still not mean the same.
+statement ok
+create table months (id int primary key, at timestamp, n numeric, email text)
+
+statement ok
+insert into months values (1, '2026-01-31', 5, 'A'), (2, '2026-03-01', 7, '')
+
+statement ok
+create index on months ((at + interval '1 month'))
+
+statement ok
+create index on months ((n * 1.0))
+
+query ?
+select at + interval '30 days' from months order by id
+----
+"2026-03-02 00:00:00"
+"2026-03-31 00:00:00"
+
+query ?
+select id from months where at + interval '30 days' = '2026-03-02'
+----
+1
+
+query ?
+select id from months where at + interval '1 month' = '2026-02-28'
+----
+1
+
+query ?
+select n * 1.00 from months order by id
+----
+5.00
+7.00
+
+statement error (42P10)
+insert into months values (1) on conflict ((at + interval '1 month')) do nothing
+
+# ON CONFLICT names the table as the rest of the statement does.
+statement ok
+create unique index on months (lower(email)) where lower(email) <> ''
+
+statement ok
+insert into months as m values (3, null, 1, 'a') on conflict (lower(m.email)) where lower(m.email) <> '' do update set n = m.n + 1
+
+statement error (42P01)
+insert into months as m values (3, null, 1, 'a') on conflict (lower(months.email)) where lower(email) <> '' do nothing
+
+query ?
+select id, n from months where lower(email) = 'a'
+----
+1 6
+
+# A filter with the expression that the index has rows for
+query ?
+select id from months where lower(email) = 'a' and lower(email) <> ''
+----
+1
+
+# The same expression, written in another way
+statement ok
+create table same (id int primary key, email text, k int, active bool)
+
+statement ok
+create index on same (lower(email))
+
+statement ok
+create unique index on same (lower((email)))
+
+statement ok
+insert into same values (1, 'A', 7, false)
+
+query ?
+insert into same values (2, 'a', 8, false) on conflict (lower(email)) do update set k = 9 returning id, k
+----
+1 9
+
+# Any of the indexes that fit can have the row.
+statement ok
+create unique index a_partial on same (k) where active
+
+statement ok
+create unique index z_full on same (k)
+
+statement ok
+insert into same values (2, 'b', 9, false) on conflict (k) where active do nothing
+
+query ?
+insert into same values (2, 'b', 9, false) on conflict (k) where active do update set k = 10 returning id, k
+----
+1 10
+
+statement error (42703)
+insert into same values (1) on conflict (id) where nothing do nothing
+
+statement error (42804)
+insert into same values (1) on conflict (id) where 42 do nothing
+
+statement ok
+insert into same values (1) on conflict (id) where k > 5 do nothing
+
+# A foreign key is only about the index with all rows.
+statement ok
+create table refers (id int primary key, k int references same (k))
+
+statement ok
+insert into refers values (1, 10)
+
+statement ok
+update same set active = true
+
+statement ok
+update same set active = false
+
+statement ok
+insert into refers values (2, 10)
+
+statement error (2BP01)
+drop index z_full
+
+statement error (23503)
+update same set k = 11
+
+statement error (42804)
+create index on same ((k + 1) text_pattern_ops)
+
+statement ok
+create index on same (lower(email) text_pattern_ops)
+
+statement error (22012)
+create index on same ((1 / (k - 10)))

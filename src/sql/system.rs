@@ -412,34 +412,29 @@ impl Listed {
 }
 
 impl Index {
-    /// The names of its columns, as in SQL.
-    fn columns(&self) -> String {
-        names_of(&self.table, &self.columns)
-    }
-
     /// `table` is how the table is called there.
-    fn definition(&self, table: &str) -> String {
-        let condition = self.condition().map(|sql| format!(" WHERE {sql}"));
+    fn definition(&self, system: &System, table: &str) -> String {
+        let condition = self.condition(system).map(|sql| format!(" WHERE {sql}"));
         format!(
             "CREATE {}INDEX {} ON {table} USING btree ({}){}",
             if self.is_unique { "UNIQUE " } else { "" },
             quoted(self.name.plain()),
-            self.columns(),
+            system.names_of(&self.table, &self.columns),
             condition.unwrap_or_default()
         )
     }
 
     /// The condition of `WHERE`, in parentheses.
-    fn condition(&self) -> Option<String> {
+    fn condition(&self, system: &System) -> Option<String> {
         let generated = self.table.columns[self.only?].generated()?;
-        Some(format!("({})", generated.sql))
+        Some(format!("({})", system.expression(&generated.sql)))
     }
 
     /// The expressions instead of columns.
-    fn expressions(&self) -> Option<String> {
+    fn expressions(&self, system: &System) -> Option<String> {
         let columns = self.columns.iter().map(|index| &self.table.columns[*index]);
         let hidden = columns.filter(|column| column.is_dropped());
-        let hidden: Vec<_> = hidden.map(shown_column).collect();
+        let hidden: Vec<_> = hidden.map(|column| system.shown_column(column)).collect();
         (!hidden.is_empty()).then(|| hidden.join(", "))
     }
 }
@@ -979,7 +974,7 @@ impl System {
             for (index, column) in columns.into_iter().enumerate() {
                 let is_dropped = column.is_dropped() && !is_index;
                 let name = match column.is_dropped() {
-                    true if is_index => &names[index],
+                    _ if !names.is_empty() => &names[index],
                     true => &format!("........pg.dropped.{}........", index + 1),
                     false => &column.name,
                 };
@@ -1063,8 +1058,8 @@ impl System {
                         false => index as i64 + 1,
                     }),
                 ),
-                ("indexprs", or_null(index.expressions())),
-                ("indpred", or_null(index.condition())),
+                ("indexprs", or_null(index.expressions(self))),
+                ("indpred", or_null(index.condition(self))),
                 (
                     "indclass",
                     list(&|_, c| class_of(&type_of(c)).unwrap_or_default()),
@@ -1193,7 +1188,7 @@ impl System {
                 ("indexname", text(index.name.plain())),
                 (
                     "indexdef",
-                    text(&index.definition(&with_schema(&index.table.name))),
+                    text(&index.definition(self, &with_schema(&index.table.name))),
                 ),
             ])
         });
@@ -1604,22 +1599,25 @@ fn collation(ty: &TypeRow) -> i64 {
     }
 }
 
-/// The names of some columns, as in SQL.
-fn names_of(table: &Table, columns: &[usize]) -> String {
-    let names = columns
-        .iter()
-        .map(|index| shown_column(&table.columns[*index]));
-    names.collect::<Vec<_>>().join(", ")
-}
+impl System {
+    /// The names of some columns, as in SQL.
+    fn names_of(&self, table: &Table, columns: &[usize]) -> String {
+        let names = columns
+            .iter()
+            .map(|index| self.shown_column(&table.columns[*index]));
+        names.collect::<Vec<_>>().join(", ")
+    }
 
-/// The name of a column, or the expression for one that only an index has.
-fn shown_column(column: &Column) -> String {
-    let Some(generated) = column.generated().filter(|_| column.is_dropped()) else {
-        return quoted(&column.name);
-    };
-    match is_call(&generated.sql) {
-        true => generated.sql.clone(),
-        false => format!("({})", generated.sql),
+    /// The name of a column, or the expression for one that only an index has.
+    fn shown_column(&self, column: &Column) -> String {
+        let Some(generated) = column.generated().filter(|_| column.is_dropped()) else {
+            return quoted(&column.name);
+        };
+        let sql = self.expression(&generated.sql);
+        match is_call(&sql) {
+            true => sql,
+            false => format!("({sql})"),
+        }
     }
 }
 

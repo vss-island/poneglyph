@@ -4,6 +4,7 @@
 //! it. So an index only ever has columns. A query uses it because [`Select::use_computed`] replaces the expression with the
 //! column. An index with `WHERE` only has the rows with `true` in the column of the condition, see [`Expr::says`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sqlparser::ast::Expr as Ast;
@@ -13,7 +14,7 @@ use super::alter::Draft;
 use super::check::{bind_fixed, without_table};
 use super::parse::parse_expression;
 use super::schema::with_schemas_of_types;
-use super::{Relation, Select, SortKey};
+use super::{Conflict, Relation, Select, SortKey};
 use crate::sql::catalog::{Column, Default, Table, TableIndex};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
@@ -51,21 +52,22 @@ fn bind_key(
     Ok((without_table(&sql)?, ty, value))
 }
 
-/// The `UNIQUE` index that `ON CONFLICT (…) WHERE …` means. `keys` are columns and expressions.
-pub(super) fn index_with<'t>(
-    table: &'t Arc<Table>,
+/// What `ON CONFLICT (…) WHERE …` means. `keys` are columns and expressions. `None` if there is no such index.
+pub(super) fn conflict_with(
+    table: &Arc<Table>,
     keys: &[Ast],
     condition: Option<&Ast>,
     types: &Types,
-) -> Result<Option<&'t TableIndex>, SqlError> {
+) -> Result<Option<Conflict>, SqlError> {
     let mut wanted = Vec::new();
     for key in keys {
         let column = match IndexKey::of(key) {
             IndexKey::Column(name) => table.column(&name),
             IndexKey::Expression(e) => {
                 let (_, ty, value) = bind_key(table, &e, types, false)?;
-                let is_it =
-                    |(i, g): &(usize, &Generated)| g.value == value && table.columns[*i].ty == ty;
+                let is_it = |(i, g): &(usize, &Generated)| {
+                    table.columns[*i].ty == ty && g.value.is_identical(&value)
+                };
                 table.computed().find(is_it).map(|(index, _)| index)
             }
         };
@@ -76,14 +78,34 @@ pub(super) fn index_with<'t>(
     }
     let condition = condition.map(|e| bind_key(table, e, types, true));
     let condition = condition.transpose()?.map(|(_, _, value)| value);
+    let is_same = |columns: &[usize]| {
+        wanted.iter().all(|column| columns.contains(column))
+            && columns.iter().all(|column| wanted.contains(column))
+    };
+    if is_same(&table.key) {
+        return Ok(Some(Conflict::Key));
+    }
     // Until it is filled, it isn't there yet.
-    let mut uniques = table.uniques().filter(|(_, unique)| unique.is_filled);
-    let found = uniques.find(|(index, _)| {
-        wanted.iter().all(|column| index.columns.contains(column))
-            && index.columns.iter().all(|column| wanted.contains(column))
-            && index.has_all(table, condition.as_ref())
-    });
-    Ok(found.map(|(index, _)| index))
+    let uniques = table.uniques().filter(|(_, unique)| unique.is_filled);
+    let found = uniques
+        .map(|(index, _)| index)
+        .filter(|index| is_same(&index.columns) && index.has_all(table, condition.as_ref()));
+    let found: Vec<_> = found.collect();
+    // A row that is in one of the others then has an entry in this one too, so it is enough to look there.
+    let value_of = |index: &TableIndex| Some(&table.columns[index.only?].generated()?.value);
+    let has_others = |index: &&&TableIndex| {
+        let mut others = found.iter().filter(|other| other.number != index.number);
+        others.all(|other| index.has_all(table, value_of(other)))
+    };
+    match found.iter().find(has_others) {
+        Some(index) => Ok(Some(Conflict::Unique(index.number))),
+        None if found.is_empty() => Ok(None),
+        None => {
+            let what =
+                "ON CONFLICT with several indexes, of which none has all rows of the others,";
+            Err(SqlError::unsupported(what).hint("Give it a condition that fits only one of them."))
+        }
+    }
 }
 
 impl Draft<'_> {
@@ -109,9 +131,11 @@ impl Draft<'_> {
             ));
         }
         let mut known = self.table.computed();
-        if let Some((index, _)) =
-            known.find(|(index, known)| known.sql == new.sql && self.table.columns[*index].ty == ty)
-        {
+        // The text can be another one, such as with more parentheses.
+        let is_it = |(index, known): &(usize, &Generated)| {
+            self.table.columns[*index].ty == ty && known.value.is_identical(&new.value)
+        };
+        if let Some((index, _)) = known.find(is_it) {
             return Ok(index);
         }
         drop(known);
@@ -155,21 +179,9 @@ impl Select {
         let [Relation::Table(table)] = &self.tables[..] else {
             return;
         };
-        let in_index = |index: usize| table.indexes.iter().any(|i| i.columns.contains(&index));
-        let computed = table.computed().filter(|(index, _)| in_index(*index));
-        let mut computed: Vec<_> = computed.map(|(i, g)| (i, g.value.clone())).collect();
-        if computed.is_empty() {
-            return;
-        }
-        // One can be a part of another.
-        computed.sort_by_key(|(_, value)| {
-            let mut size = 0;
-            value.clone().visit(&mut |_| size += 1);
-            std::cmp::Reverse(size)
-        });
-        for (index, value) in computed {
+        for (index, value) in table.values_in_indexes() {
             let mut replace = |e: &mut Expr| {
-                if *e == value {
+                if e.is_identical(&value) {
                     *e = Expr::Column(index);
                 }
             };
@@ -199,38 +211,98 @@ impl TableIndex {
         let Some(only) = self.only else {
             return true;
         };
-        let condition = table.columns[only].generated().map(|g| &g.value);
-        condition.is_some_and(|condition| filter.is_some_and(|filter| filter.says(condition)))
+        let (Some(condition), Some(filter)) = (table.columns[only].generated(), filter) else {
+            return false;
+        };
+        if filter.says(&condition.value) {
+            return true;
+        }
+        // The filter can have hidden columns already, see `Select::use_computed`.
+        let mut condition = condition.value.clone();
+        for (index, value) in table.values_in_indexes() {
+            condition.visit(&mut |e| {
+                if e.is_identical(&value) {
+                    *e = Expr::Column(index);
+                }
+            });
+        }
+        filter.says(&condition)
     }
 }
+
+impl Table {
+    /// The hidden columns that indexes find rows by, and their values. If one is a part of another, it comes after that.
+    fn values_in_indexes(&self) -> Vec<(usize, Expr)> {
+        let in_index = |index: usize| self.indexes.iter().any(|i| i.columns.contains(&index));
+        let computed = self.computed().filter(|(index, _)| in_index(*index));
+        let mut computed: Vec<_> = computed.map(|(i, g)| (i, g.value.clone())).collect();
+        computed.sort_by_cached_key(|(_, value)| {
+            let mut size = 0;
+            value.clone().visit(&mut |_| size += 1);
+            std::cmp::Reverse(size)
+        });
+        computed
+    }
+}
+
+/// The pairs of an `AND` and an `OR` of which the first doesn't say the second. Both can be taken apart, in any order, so
+/// without this the time would grow exponentially with their parts.
+type Failed = HashSet<(*const Expr, *const Expr)>;
 
 impl Expr {
     /// Whether `other` is true for each row that this is true for, as far as one can tell from their form.
     fn says(&self, other: &Self) -> bool {
-        if self == other {
+        self.says_or_failed(other, &mut Failed::new())
+    }
+
+    fn says_or_failed(&self, other: &Self, failed: &mut Failed) -> bool {
+        if let (Self::And(a, b), Self::Or(c, d)) = (self, other) {
+            let pair = (&raw const *self, &raw const *other);
+            if failed.contains(&pair) {
+                return false;
+            }
+            let says = a.says_or_failed(other, failed)
+                || b.says_or_failed(other, failed)
+                || self.says_or_failed(c, failed)
+                || self.says_or_failed(d, failed);
+            if !says {
+                failed.insert(pair);
+            }
+            return says;
+        }
+        if self.is_identical(other) {
             return true;
         }
         let is_true = |e: &Self| *e == Self::Const(Value::Bool(true));
         match (self, other) {
-            (Self::Compare(CompareOp::Equal, a, b), _) if is_true(b) => a.says(other),
-            (_, Self::Compare(CompareOp::Equal, a, b)) if is_true(b) => self.says(a),
-            (_, Self::And(a, b)) => self.says(a) && self.says(b),
-            (Self::Or(a, b), _) => a.says(other) && b.says(other),
-            (Self::And(a, b), _) if a.says(other) || b.says(other) => true,
-            (_, Self::Or(a, b)) => self.says(a) || self.says(b),
-            (Self::And(..), _) => false,
+            (Self::Compare(CompareOp::Equal, a, b), _) if is_true(b) => {
+                a.says_or_failed(other, failed)
+            }
+            (_, Self::Compare(CompareOp::Equal, a, b)) if is_true(b) => {
+                self.says_or_failed(a, failed)
+            }
+            (_, Self::And(a, b)) => {
+                self.says_or_failed(a, failed) && self.says_or_failed(b, failed)
+            }
+            (Self::Or(a, b), _) => {
+                a.says_or_failed(other, failed) && b.says_or_failed(other, failed)
+            }
+            (Self::And(a, b), _) => {
+                a.says_or_failed(other, failed) || b.says_or_failed(other, failed)
+            }
+            (_, Self::Or(a, b)) => self.says_or_failed(a, failed) || self.says_or_failed(b, failed),
             (_, Self::Not(not)) if let Self::IsNull(value) = &**not => self.needs(value),
             (Self::Compare(op, a, b), Self::Compare(other, c, d)) => {
                 says_comparison((a, *op, b), (c, *other, d))
                     || says_comparison((b, op.swapped(), a), (c, *other, d))
             }
-            (Self::Compare(CompareOp::Equal, a, b), Self::In(c, list)) if a == c => {
+            (Self::Compare(CompareOp::Equal, a, b), Self::In(c, list)) if a.is_identical(c) => {
                 b.is_known() && list.contains(b)
             }
-            (Self::In(a, list), Self::In(b, all)) if a == b => {
+            (Self::In(a, list), Self::In(b, all)) if a.is_identical(b) => {
                 list.iter().all(|e| e.is_known() && all.contains(e))
             }
-            (Self::In(a, list), Self::Compare(op, b, c)) if a == b => {
+            (Self::In(a, list), Self::Compare(op, b, c)) if a.is_identical(b) => {
                 let says = |e| says_comparison((a, CompareOp::Equal, e), (b, *op, c));
                 list.iter().all(says)
             }
@@ -245,9 +317,9 @@ impl Expr {
     /// Whether this can't be true if the value is null.
     fn needs(&self, value: &Self) -> bool {
         match self {
-            Self::Compare(_, a, b) => **a == *value || **b == *value,
-            Self::Between(a, ..) | Self::In(a, _) | Self::InSet(a, _) => **a == *value,
-            Self::Like { text, .. } => **text == *value,
+            Self::Compare(_, a, b) => a.is_identical(value) || b.is_identical(value),
+            Self::Between(a, ..) | Self::In(a, _) | Self::InSet(a, _) => a.is_identical(value),
+            Self::Like { text, .. } => text.is_identical(value),
             _ => false,
         }
     }
@@ -262,7 +334,7 @@ fn says_comparison(
     let (Expr::Const(value), Expr::Const(bound)) = (value, bound) else {
         return false;
     };
-    if a != b || value.is_null() || bound.is_null() {
+    if !a.is_identical(b) || value.is_null() || bound.is_null() {
         return false;
     }
     let holds = |op, a: &Value, b: &Value| {
@@ -285,12 +357,13 @@ fn says_comparison(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numbers::TableNumber;
+    use crate::indexes::{Index, Progress};
+    use crate::numbers::{TableNumber, Time};
 
-    /// Whether one condition says another one, for a table with the numbers `a` and `b` and the text `s`.
-    fn says(one: &str, other: &str) -> bool {
+    /// It has the numbers `a` and `b` and the text `s`.
+    fn table() -> Arc<Table> {
         let columns = [("a", Type::Int8), ("b", Type::Int8), ("s", Type::Text)];
-        let table = Arc::new(Table {
+        Arc::new(Table {
             is_new: false,
             newer: None,
             shows_time: false,
@@ -299,18 +372,54 @@ mod tests {
             name: "t".into(),
             columns: columns.map(|(name, ty)| Column::new(name, ty)).into(),
             key: vec![0],
-            placed_by: None,
+            placed_by: Some(vec![0]),
             checks: Vec::new(),
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
             about: Arc::default(),
-        });
+        })
+    }
+
+    /// Whether one condition says another one.
+    fn says(one: &str, other: &str) -> bool {
+        let table = table();
         let bind = |sql| {
             let e = parse_expression(sql).unwrap();
             bind_key(&table, &e, &Types::default(), true).unwrap().2
         };
         bind(one).says(&bind(other))
+    }
+
+    /// A row from before the index doesn't have the value, so additions to `b` that are posted later change its entry.
+    #[test]
+    fn an_index_reads_what_old_rows_need_for_its_expressions() {
+        let mut table = table();
+        let e = parse_expression("b + 1").unwrap();
+        let (sql, ty, value) = bind_key(&table, &e, &Types::default(), false).unwrap();
+        Arc::make_mut(&mut table).columns.push(Column {
+            default: Some(Default::Generated(Generated::new(sql, value))),
+            missing: Some(Value::Null),
+            ..Column::hidden(ty)
+        });
+        let of_table = TableIndex {
+            number: TableNumber::new(9),
+            columns: vec![3],
+            only: None,
+            unique: None,
+        };
+        let index = Index {
+            number: of_table.number,
+            table: table.number,
+            columns: [3].into(),
+            known: table.known_by(&of_table),
+            usable_from: Time::ZERO,
+            progress: Progress::Ready,
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| index.reads(i)),
+            [false, true, false, true]
+        );
     }
 
     #[test]
@@ -334,6 +443,7 @@ mod tests {
             ("a > 5", "a IS NOT NULL"),
             ("s LIKE 'x%'", "s IS NOT NULL"),
             ("a + b = 3", "a + b > 2"),
+            ("a = 5 AND (b = 1 OR b = 2)", "s = 'x' OR (a > 4 AND b < 3)"),
         ] {
             assert!(says(one, other), "{one}: {other}");
         }
@@ -358,8 +468,25 @@ mod tests {
             ("a = NULL", "a > 5"),
             ("a > 5", "a = NULL"),
             ("NOT a > 5", "a > 5"),
+            ("a * 1.0 = 5", "(a * 1.00)::text = '5.00' AND a * 1.0 = 5"),
+            (
+                "'2026-01-31'::timestamp + a * interval '30 days' > '2026-03-01'",
+                "'2026-01-31'::timestamp + a * interval '1 month' > '2026-03-01'",
+            ),
         ] {
             assert!(!says(one, other), "{one}: {other}");
         }
+    }
+
+    /// Going through all ways to take these apart would take years.
+    #[test]
+    fn conditions_with_many_parts_are_compared_quickly() {
+        let filter: Vec<_> = (0..60).map(|i| format!("a <> {i}")).collect();
+        let filter = filter.join(" AND ");
+        let condition: Vec<_> = (0..60).map(|i| format!("(a = {i} AND b = {i})")).collect();
+        let condition = condition.join(" OR ");
+        assert!(!says(&filter, &condition));
+        let condition = format!("{condition} OR a <> 59");
+        assert!(says(&filter, &condition));
     }
 }

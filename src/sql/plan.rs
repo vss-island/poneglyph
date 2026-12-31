@@ -293,7 +293,7 @@ impl Plan {
     pub fn alters_tables(&self) -> bool {
         match self {
             Self::Alter(_) => true,
-            Self::CreateIndex(index) => index.is_unique,
+            Self::CreateIndex(index) => index.changes_table(),
             _ => false,
         }
     }
