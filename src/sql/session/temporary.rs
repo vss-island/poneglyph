@@ -323,7 +323,7 @@ impl Session {
                 restarts: false,
             };
             Box::pin(other.change_tables("TRUNCATE TABLE", |open, db| {
-                open.truncate_tables(db, &truncate)
+                open.truncate_tables(db, &truncate, false)
             }))
             .await?;
         }

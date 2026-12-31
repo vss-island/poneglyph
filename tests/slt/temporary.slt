@@ -673,14 +673,14 @@ select * from refilled order by id
 2 b
 3 c
 
+statement ok
+discard temp
+
 query ?
-select * from public.refilled order by id
+select * from refilled order by id
 ----
 1 a
 2 b
-
-statement ok
-discard temp
 
 # The first temporary table can refer to itself.
 statement ok

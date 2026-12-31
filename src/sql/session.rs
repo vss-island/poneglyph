@@ -1506,8 +1506,10 @@ impl Session {
                 Ok(Outcome::Done(tag))
             }
             Plan::Truncate(plan) => {
-                self.change_tables("TRUNCATE TABLE", |open, db| open.truncate_tables(db, plan))
-                    .await?;
+                self.change_tables("TRUNCATE TABLE", |open, db| {
+                    open.truncate_tables(db, plan, true)
+                })
+                .await?;
                 Ok(Outcome::Done("TRUNCATE TABLE"))
             }
             Plan::Sequence(plan) => {
