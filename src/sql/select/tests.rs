@@ -1150,13 +1150,22 @@ fn a_scan_stops_after_the_first_rows_of_each_value() {
                             db.ledger.look_at(*shard, &Scope::All, look).ok()
                         })
                     };
-                    while look(&mut running).expect("it is only busy").is_none() {}
+                    loop {
+                        if let Some(result) = look(&mut running).expect("it is only busy") {
+                            break result.unwrap();
+                        }
+                    }
                     let rows = merge(select, vec![running.end().unwrap()], None);
                     rows.unwrap()
                 };
                 scans.iter().map(of_shard).collect::<Vec<_>>()
             };
-            for (mut all, mut found) in read(&of_all).into_iter().zip(read(&first)) {
+            let expected = read(&of_all);
+            assert!(
+                expected.iter().any(|rows| !rows.is_empty()),
+                "{order} {step}"
+            );
+            for (mut all, mut found) in expected.into_iter().zip(read(&first)) {
                 // What decides about the order, without those that have to be read because their entries are cut off.
                 let keys = |rows: &mut Vec<Vec<Value>>| {
                     let mut keys = Vec::new();

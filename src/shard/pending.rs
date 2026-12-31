@@ -178,18 +178,20 @@ impl<T> Pending<T> {
         self.writes.sort_by_key(|(index, _)| *index);
     }
 
-    /// Gives the transaction back for the shard of its first write, if that isn't the `current` one. Not if some writes were left
-    /// out, because then the other one couldn't tell the client about them.
-    pub(super) fn for_first(
-        self,
+    /// The shard of the first write, if that isn't the `current` one and could coordinate this as well. Not if some writes were
+    /// left out, because then it couldn't tell the client about them.
+    pub(super) fn better_coordinator(
+        &self,
         current: ShardId,
         shard_count: ShardCount,
-    ) -> Result<(ShardId, T, Transaction), Self> {
+    ) -> Option<ShardId> {
         let first = self.writes.first().map(|(_, w)| w.shard(shard_count));
         let is_whole = self.duplicates.is_empty() && self.repeated.is_empty();
-        let Some(first) = first.filter(|first| is_whole && *first != current) else {
-            return Err(self);
-        };
+        first.filter(|first| is_whole && *first != current)
+    }
+
+    /// Gives the transaction back as it came. Nothing may have been left out.
+    pub(super) fn into_transaction(self) -> (T, Transaction) {
         let transaction = Transaction {
             writes: self.writes.into_iter().map(|(_, write)| write).collect(),
             must_be_new: self.must_be_new,
@@ -198,7 +200,7 @@ impl<T> Pending<T> {
             versions: self.versions,
             after: self.after,
         };
-        Ok((first, self.reply_to, transaction))
+        (self.reply_to, transaction)
     }
 
     /// Leaves out writes that were already made, unless they had to be new.

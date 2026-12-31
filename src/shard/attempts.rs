@@ -142,17 +142,16 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Gives a transaction that has to wait for another one to the shard of its first write. Returns it if it has to stay here.
     fn hand_over(&mut self, pending: Pending<T>) -> Option<Pending<T>> {
-        match pending.for_first(self.id, self.shard_count) {
-            Ok((to, reply_to, transaction)) => {
-                self.outputs.push(Output::Forward {
-                    to,
-                    reply_to,
-                    transaction,
-                });
-                None
-            }
-            Err(pending) => Some(pending),
-        }
+        let Some(to) = pending.better_coordinator(self.id, self.shard_count) else {
+            return Some(pending);
+        };
+        let (reply_to, transaction) = pending.into_transaction();
+        self.outputs.push(Output::Forward {
+            to,
+            reply_to,
+            transaction,
+        });
+        None
     }
 
     /// Answers the client. `Ok` holds the time of the commit, or `None` if nothing was left to do.
