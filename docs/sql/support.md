@@ -10,7 +10,7 @@ into the box to search this page.
 | `CREATE TABLE`, `IF NOT EXISTS` | Yes | Give most tables a primary key. See [Design your tables](../guides/design-tables.md) |
 | `ALTER TABLE` | Mostly | Add, drop, rename and widen columns, and constraints. See [Change tables in use](../guides/change-tables.md) |
 | `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, `CASCADE` | Yes | |
-| `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CONCURRENTLY` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions. See [Indexes](indexes.md) |
+| `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CONCURRENTLY` | Mostly | Also with expressions and `WHERE`, but without `INCLUDE` and `DESC`. See [Indexes](indexes.md) |
 | `CREATE TABLE … AS`, `WITH NO DATA` | Yes | At most 24 MiB of rows, and without changes in `WITH` |
 | `CREATE TEMPORARY TABLE`, `ON COMMIT`, `DISCARD TEMP` | Yes | Also temporary views, sequences and types. See [Temporary tables](temporary-tables.md) |
 | `CREATE TABLE (LIKE …)` | Yes | With all of `INCLUDING` and `EXCLUDING`. `COMMENTS` leaves out those on indexes. Not `LIKE` a view |
@@ -26,7 +26,7 @@ into the box to search this page.
 | Generated columns | Mostly | Stored ones. See [Columns worked out from others](constraints.md#columns-worked-out-from-others) |
 | `CREATE SCHEMA`, `ALTER SCHEMA`, `DROP SCHEMA`, `SET SCHEMA`, `search_path` | Yes | See [Schemas](schemas.md) |
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
-| `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
+| `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, expressions and `WHERE`, not with `ON CONSTRAINT` |
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |
 | `UPDATE … FROM`, `DELETE … USING` | Yes | |
 | `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |

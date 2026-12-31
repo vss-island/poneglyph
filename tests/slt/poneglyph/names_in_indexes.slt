@@ -1,0 +1,93 @@
+# Names in the expressions of indexes
+
+statement ok
+create table g (id int primary key, a int[])
+
+statement error (42P01)
+create index g1 on g ((x.a[1]))
+
+statement ok
+create index g2 on g ((public.g.a[1])) where g.id > 0
+
+statement ok
+alter table g add column d int generated always as (g.a[2] + 1) stored
+
+statement ok
+create index g3 on g (d)
+
+statement ok
+insert into g values (1,'{1,2}')
+
+statement ok
+alter table g rename to gg
+
+statement ok
+insert into gg values (2,'{1,3}')
+
+query ITI
+select * from gg where a[1] = 1 and id > 0 order by id
+----
+1 {1,2} 3
+2 {1,3} 4
+
+query ITI
+select * from gg where d = 4
+----
+2 {1,3} 4
+
+statement ok
+create type mood as enum ('sad','ok')
+
+statement ok
+create table t2 (id int primary key, m mood)
+
+statement ok
+insert into t2 values (1,'sad'),(2,'ok')
+
+statement ok
+create index t2i on t2 ((case when m = 'ok'::mood then 1 else 2 end))
+
+statement ok
+create index t2w on t2 (id) where m = 'ok'::mood
+
+statement error (42P17)
+create index t2l on t2 ((enum_last(m)))
+
+statement ok
+create schema shadow
+
+statement ok
+create type shadow.mood as enum ('bad')
+
+statement ok
+set search_path = shadow, public
+
+statement ok
+create table t3 (like public.t2 including all)
+
+statement ok
+insert into t3 values (1,'ok')
+
+statement ok
+reset search_path
+
+statement ok
+drop schema shadow cascade
+
+statement ok
+drop type mood cascade
+
+statement ok
+insert into t2 values (3)
+
+query I
+select * from t2 order by 1
+----
+1
+2
+3
+
+query T
+select indexname from pg_indexes where tablename = 't2' order by 1
+----
+t2_pkey

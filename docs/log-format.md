@@ -100,7 +100,7 @@ the Unix epoch and strictly increase within a shard.
 | 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 | 8, need a row | table (4), place (2), key length (4), key |
-| 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2). If the highest bit of the number of columns is set: length (4) and the values that short rows have |
+| 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2). If the highest bit of the number of columns is set: length (4) and the values that short rows have. If the second highest bit is set: length (4) and what else the index knows, see below |
 | 10, drop tables and indexes | shard (2), how many (4), and their numbers (4 each) |
 | 11, change tables and indexes | the same as in 10 for those that are dropped. Then how many others get a new definition (4), and for each its number (4), name length (4), name, definition length (4), definition |
 | 12, look again | shard (2), since when (8), number of places (4), and for each what it is (1) and its fields: 0, a row, with table (4), place (2), key length (4), key. 1, rows of a table, with table (4) and a range. 2, rows by an index, with table (4), index (4) and a range |
@@ -139,6 +139,8 @@ the Unix epoch and strictly increase within a shard.
 - The rows that are there don't change with the definition of their table. A row can be shorter than its table has columns now,
   also if it is posted later than the change. So if an index has a column that short rows lack, its record also has their values: for
   each column that isn't null there its position in the row from 0 (2) and the value.
+- An index can know more. If it leaves out rows, 65534 (2) comes first, and then the position of a column (2). Only rows with true there have an
+  entry. If values that short rows lack are worked out from others, 65535 (2) and the definition of the table follow instead of the values.
 - A transaction that a shard held before a drop can be posted after it. Whatever it writes to the dropped tables then
   has no effect and isn't checked, because their rows can already be gone from the store. No later hold can have
   such a write.
@@ -311,7 +313,12 @@ that of views and `CHECK`, names the schema of each type that isn't in `public`.
 
 Version 30 is for a table with columns that are worked out from others. Such a column has 8 where others have the kind of their default, and then the expression
 as SQL.
-Older versions of Poneglyph can't open a database with any of these five.
+An index has no expressions. For each, its table has a column of this kind whose name is a zero byte and `dropped`, as if it had been dropped. The same
+goes for a condition.
+
+Version 31 is for an index that leaves out rows. After the 31 come the name of its table, null or what it is besides an index (0 a primary key, 1 a `UNIQUE` constraint, 2 made with
+`CREATE UNIQUE INDEX`), whether all rows have their entries in that, the position of the column that must be true, and the positions of its columns.
+Older versions of Poneglyph can't open a database with any of these six.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

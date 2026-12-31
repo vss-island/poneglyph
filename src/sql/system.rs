@@ -27,7 +27,7 @@ use super::enums::{Enum, Types};
 use super::float::Real;
 use super::generated::Generated;
 use super::name::{Name, PUBLIC as PUBLIC_NAME, is_temporary};
-use super::plan::parse_expression;
+use super::plan::{is_call, key_names, parse_expression};
 use super::rights::{Access, Common};
 use super::schema::SearchPath;
 use super::sequence::{Owner, Sequence};
@@ -364,6 +364,8 @@ struct Index {
     name: Name,
     table: Arc<Table>,
     columns: Vec<usize>,
+    /// See [`TableIndex::only`](super::catalog::TableIndex::only).
+    only: Option<usize>,
     is_unique: bool,
     is_primary: bool,
 }
@@ -410,19 +412,30 @@ impl Listed {
 }
 
 impl Index {
-    /// The names of its columns, as in SQL.
-    fn columns(&self) -> String {
-        names_of(&self.table, &self.columns)
-    }
-
     /// `table` is how the table is called there.
-    fn definition(&self, table: &str) -> String {
+    fn definition(&self, system: &System, table: &str) -> String {
+        let condition = self.condition(system).map(|sql| format!(" WHERE {sql}"));
         format!(
-            "CREATE {}INDEX {} ON {table} USING btree ({})",
+            "CREATE {}INDEX {} ON {table} USING btree ({}){}",
             if self.is_unique { "UNIQUE " } else { "" },
             quoted(self.name.plain()),
-            self.columns()
+            system.names_of(&self.table, &self.columns),
+            condition.unwrap_or_default()
         )
+    }
+
+    /// The condition of `WHERE`, in parentheses.
+    fn condition(&self, system: &System) -> Option<String> {
+        let generated = self.table.columns[self.only?].generated()?;
+        Some(format!("({})", system.expression(&generated.sql)))
+    }
+
+    /// The expressions instead of columns.
+    fn expressions(&self, system: &System) -> Option<String> {
+        let columns = self.columns.iter().map(|index| &self.table.columns[*index]);
+        let hidden = columns.filter(|column| column.is_dropped());
+        let hidden: Vec<_> = hidden.map(|column| system.shown_column(column)).collect();
+        (!hidden.is_empty()).then(|| hidden.join(", "))
     }
 }
 
@@ -604,6 +617,7 @@ impl System {
                     name,
                     table: table.clone(),
                     columns: table.key.clone(),
+                    only: None,
                     is_unique: true,
                     is_primary: true,
                 };
@@ -623,6 +637,7 @@ impl System {
                     name: (*name).clone(),
                     table: table.clone(),
                     columns: index.columns.clone(),
+                    only: index.only,
                     is_unique: kind.is_some(),
                     is_primary: kind == Some(UniqueKind::PrimaryKey),
                 };
@@ -950,16 +965,25 @@ impl System {
                 // Nobody can read them.
                 Listed::Sequence(_) => continue,
             };
+            let names = match listed {
+                Listed::Index(index) if columns.iter().any(|column| column.is_dropped()) => {
+                    key_names(&index.table, &index.columns)
+                }
+                _ => Vec::new(),
+            };
             for (index, column) in columns.into_iter().enumerate() {
-                let dropped = format!("........pg.dropped.{}........", index + 1);
+                let is_dropped = column.is_dropped() && !is_index;
                 let name = match column.is_dropped() {
-                    true => &dropped,
+                    _ if !names.is_empty() => &names[index],
+                    true => &format!("........pg.dropped.{}........", index + 1),
                     false => &column.name,
                 };
                 let (ty, type_oid) = (type_of(column), oid_of_type(column));
                 let is_array = matches!(column.ty, Type::Array(_));
                 let identity = column.identity().filter(|_| !is_index);
-                let has_default = !is_index && column.default.is_some() && identity.is_none();
+                let can_have_default = !is_index && !is_dropped;
+                let has_default =
+                    can_have_default && column.default.is_some() && identity.is_none();
                 let acl = listed.access().filter(|_| !is_index);
                 let acl = acl.and_then(|access| access.columns.get(&index));
                 rows.push(table.row([
@@ -968,7 +992,7 @@ impl System {
                     ("attname", text(name)),
                     (
                         "atttypid",
-                        Value::Int(if column.is_dropped() { 0 } else { type_oid }),
+                        Value::Int(if is_dropped { 0 } else { type_oid }),
                     ),
                     ("attlen", Value::Int(if is_array { -1 } else { ty.len })),
                     ("attnum", number(index + 1)),
@@ -993,12 +1017,12 @@ impl System {
                     ),
                     (
                         "attgenerated",
-                        text(match column.generated().filter(|_| !is_index) {
+                        text(match column.generated().filter(|_| can_have_default) {
                             None => "",
                             Some(_) => "s",
                         }),
                     ),
-                    ("attisdropped", Value::Bool(column.is_dropped())),
+                    ("attisdropped", Value::Bool(is_dropped)),
                     ("attislocal", Value::Bool(true)),
                     ("attstattarget", Value::Int(-1)),
                     ("attcollation", Value::Int(collation(&ty))),
@@ -1010,11 +1034,12 @@ impl System {
 
     fn index_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.indexes().map(|(oid, index)| {
-            let list = |of: &dyn Fn(&Column) -> i64| {
+            let list = |of: &dyn Fn(usize, &Column) -> i64| {
                 let columns = index.columns.iter();
-                let of = columns.map(|c| Value::Int(of(&index.table.columns[*c])));
+                let of = columns.map(|c| Value::Int(of(*c, &index.table.columns[*c])));
                 Value::Array(of.collect())
             };
+            let or_null = |sql: Option<String>| sql.map_or(Value::Null, Value::Text);
             table.row([
                 ("indexrelid", Value::Int(oid)),
                 ("indrelid", Value::Int(oid_of(index.table.number))),
@@ -1026,14 +1051,22 @@ impl System {
                 ("indisvalid", Value::Bool(true)),
                 ("indisready", Value::Bool(true)),
                 ("indislive", Value::Bool(true)),
-                ("indkey", numbers(&index.columns)),
+                (
+                    "indkey",
+                    list(&|index, column| match column.is_dropped() {
+                        true => 0,
+                        false => index as i64 + 1,
+                    }),
+                ),
+                ("indexprs", or_null(index.expressions(self))),
+                ("indpred", or_null(index.condition(self))),
                 (
                     "indclass",
-                    list(&|c| class_of(&type_of(c)).unwrap_or_default()),
+                    list(&|_, c| class_of(&type_of(c)).unwrap_or_default()),
                 ),
-                ("indcollation", list(&|c| collation(&type_of(c)))),
+                ("indcollation", list(&|_, c| collation(&type_of(c)))),
                 // Everything ascends, with nulls last.
-                ("indoption", list(&|_| 0)),
+                ("indoption", list(&|_, _| 0)),
             ])
         });
         rows.collect()
@@ -1155,7 +1188,7 @@ impl System {
                 ("indexname", text(index.name.plain())),
                 (
                     "indexdef",
-                    text(&index.definition(&with_schema(&index.table.name))),
+                    text(&index.definition(self, &with_schema(&index.table.name))),
                 ),
             ])
         });
@@ -1566,12 +1599,26 @@ fn collation(ty: &TypeRow) -> i64 {
     }
 }
 
-/// The names of some columns, as in SQL.
-fn names_of(table: &Table, columns: &[usize]) -> String {
-    let names = columns
-        .iter()
-        .map(|index| quoted(&table.columns[*index].name));
-    names.collect::<Vec<_>>().join(", ")
+impl System {
+    /// The names of some columns, as in SQL.
+    fn names_of(&self, table: &Table, columns: &[usize]) -> String {
+        let names = columns
+            .iter()
+            .map(|index| self.shown_column(&table.columns[*index]));
+        names.collect::<Vec<_>>().join(", ")
+    }
+
+    /// The name of a column, or the expression for one that only an index has.
+    fn shown_column(&self, column: &Column) -> String {
+        let Some(generated) = column.generated().filter(|_| column.is_dropped()) else {
+            return quoted(&column.name);
+        };
+        let sql = self.expression(&generated.sql);
+        match is_call(&sql) {
+            true => sql,
+            false => format!("({sql})"),
+        }
+    }
 }
 
 /// A name as it has to be written in SQL.

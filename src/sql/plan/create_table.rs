@@ -99,7 +99,9 @@ pub(super) fn plan_create_table(
         if let Some(like) = like {
             let mut places = HashMap::new();
             for (index, column, numbers) in like.columns() {
-                check_new(&columns, &column.name)?;
+                if !column.is_dropped() {
+                    check_new(&columns, &column.name)?;
+                }
                 let place = columns.len();
                 places.insert(index, place);
                 sequences.extend(
@@ -111,6 +113,7 @@ pub(super) fn plan_create_table(
             keys.extend(like.key().map(new));
             uniques.extend(like.indexes().map(|index| NewUnique {
                 columns: new(&index.columns),
+                only: index.only.map(|only| places[&only]),
                 ..index
             }));
             checks.extend(like.checks.iter().map(|(name, check)| (Some(name), check)));
@@ -134,6 +137,7 @@ pub(super) fn plan_create_table(
         uniques.extend(is_unique.into_iter().map(|name| NewUnique {
             name,
             columns: vec![columns.len()],
+            only: None,
             kind: Some(UniqueKind::Constraint),
         }));
         checks.extend(of_column);
@@ -169,6 +173,7 @@ pub(super) fn plan_create_table(
             TableConstraint::Unique(unique) => uniques.push(NewUnique {
                 name: unique.name.as_ref().map(name_of),
                 columns: indexes,
+                only: None,
                 kind: Some(UniqueKind::Constraint),
             }),
             _ => keys.push(indexes),
@@ -320,6 +325,7 @@ pub(super) fn plan_unique(
     Ok(NewUnique {
         name: unique.name.as_ref().map(name_of),
         columns: key_columns(constraint, &unique.columns, &table.columns, "unique")?,
+        only: None,
         kind: Some(UniqueKind::Constraint),
     })
 }
@@ -334,6 +340,7 @@ pub(super) fn plan_key(
     Ok(NewUnique {
         name: key.name.as_ref().map(name_of),
         columns: key_columns(constraint, &key.columns, &table.columns, "primary key")?,
+        only: None,
         kind: Some(UniqueKind::PrimaryKey),
     })
 }

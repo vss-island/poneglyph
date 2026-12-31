@@ -1112,11 +1112,41 @@ impl Session {
         let statement = pin!(async {
             // The client can have said so before it began.
             interrupt::check()?;
-            let outcome = self.run_part(prepared, params).await?;
+            let outcome = match self.run_part(prepared, params).await {
+                Err(e) => return Err(self.or_read_changed(e).await),
+                Ok(outcome) => outcome,
+            };
             self.keep_changed_settings();
             Ok(outcome)
         });
         interrupt::with(interrupt, statement).await
+    }
+
+    /// With a savepoint, a statement itself finds a key that somebody else has taken. See [`Self::unless_read_changed`].
+    async fn or_read_changed(&self, e: SqlError) -> SqlError {
+        match &self.transaction {
+            Some(open) if e.code == code::UNIQUE => {
+                self.unless_read_changed(e, open.own.writes_of_looks())
+                    .await
+            }
+            _ => e,
+        }
+    }
+
+    /// If a transaction has seen that a value isn't there, and now somebody else has it, it should look again and decide
+    /// again. So that is another error than one about a value that was there all the time.
+    async fn unless_read_changed(&self, e: SqlError, looks: Vec<Write>) -> SqlError {
+        if looks.is_empty() {
+            return e;
+        }
+        let looks = Transaction {
+            writes: looks,
+            ..Transaction::default()
+        };
+        match self.db.ledger.commit(looks, self.is_alone()).await {
+            Err(Error::Rejected(Reject::ReadChanged(_))) => read_changed(),
+            _ => e,
+        }
     }
 
     async fn run_part(
@@ -1478,7 +1508,7 @@ impl Session {
                     let message = "CREATE INDEX CONCURRENTLY cannot run inside a transaction block";
                     return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
                 }
-                match index.is_unique {
+                match index.changes_table() {
                     // It has to be compared with the rows that are there, like a constraint.
                     true => self.alter(&index.as_change(), "CREATE INDEX").await?,
                     false => self.create_index(index).await?,
@@ -1757,7 +1787,7 @@ impl Session {
             let new: Vec<_> = match reference.table == *name {
                 true => uniques
                     .iter()
-                    .filter(|unique| unique.kind.is_some())
+                    .filter(|unique| unique.kind.is_some() && unique.only.is_none())
                     .map(|unique| unique.columns.clone())
                     .collect(),
                 false => Vec::new(),
@@ -1799,6 +1829,7 @@ impl Session {
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
+                only: unique.only,
                 unique: unique.kind,
                 is_filled: true,
             };
@@ -2545,10 +2576,7 @@ impl Session {
             expects_free.retain(|key, _| new.contains(key));
         }
         // They come last, so that each of the others still has its place among the sources.
-        let looks = match (&own.looks, &own.as_of) {
-            (Some(looks), Some(pin)) => looks.writes(pin.time()),
-            _ => Vec::new(),
-        };
+        let looks = own.writes_of_looks();
         writes.writes.extend(looks.iter().cloned());
         let is_change =
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
@@ -2675,17 +2703,7 @@ impl Session {
             false => e,
         });
         let result = match result {
-            // If the transaction has seen that the value isn't there, it should look again, and decide again.
-            Err(e) if e.code == code::UNIQUE && !looks.is_empty() => {
-                let looks = Transaction {
-                    writes: looks,
-                    ..Transaction::default()
-                };
-                match self.db.ledger.commit(looks, self.is_alone()).await {
-                    Err(Error::Rejected(Reject::ReadChanged(_))) => Err(read_changed()),
-                    _ => Err(e),
-                }
-            }
+            Err(e) if e.code == code::UNIQUE => Err(self.unless_read_changed(e, looks).await),
             result => result,
         };
         let is_change = |source: &Source| {
@@ -2872,7 +2890,9 @@ impl Open {
                     let view = view.expect("it was found");
                     numbers.insert(view.number);
                 }
-                (_, _, Some((table, index))) if index.unique.is_none() => {
+                (_, _, Some((table, index)))
+                    if index.unique.is_none() && !table.computed().any(|(i, _)| index.needs(i)) =>
+                {
                     numbers.insert(index.number);
                     if table.about.has(name.plain()) {
                         let new = || Table::clone(table);
@@ -2903,6 +2923,13 @@ impl Open {
             for name in drop.names.iter().filter(is_of_it) {
                 Arc::make_mut(&mut table.about).forget(name.plain());
             }
+            let left = table
+                .indexes
+                .iter()
+                .filter(|i| !numbers.contains(&i.number));
+            let used = left.flat_map(|i| i.columns.iter().copied().chain(i.only));
+            let used: Vec<usize> = used.collect();
+            table.keep_computed(|index| used.contains(&index));
             let new = ((&table.name).into(), table.encode());
             change.redefined.insert(table.number, new);
         }
@@ -2977,10 +3004,7 @@ impl Open {
                     (catalog.path).check_own(name, "alter temporary tables")?;
                 }
                 let makes = |c: &TableChange| {
-                    matches!(
-                        c,
-                        TableChange::Rename { .. } | TableChange::AddUniqueIndex(_)
-                    )
+                    matches!(c, TableChange::Rename { .. } | TableChange::AddIndex(_))
                 };
                 if exists && changes.iter().any(makes) {
                     self.check_may_make(&catalog, name.schema())?;
@@ -3058,8 +3082,19 @@ impl Open {
             check_types_last(table)?;
             let of_before = catalog.table_with(unchecked_table);
             let before = of_before.map_or(0, |table| table.columns.len());
-            for index in before..table.columns.len() {
-                self.check_generated(db, table, index)?;
+            // The hidden columns of indexes can be older, and then have nulls for the rows that no other index needs.
+            for index in (before..table.columns.len()).filter(|i| !table.columns[*i].is_dropped()) {
+                self.check_generated(db, table, index, None)?;
+            }
+            for (_, index) in &indexes {
+                if let Some(only) = index.only {
+                    self.check_generated(db, table, only, None)?;
+                }
+                for column in &index.columns {
+                    if table.columns[*column].is_dropped() {
+                        self.check_generated(db, table, *column, index.only)?;
+                    }
+                }
             }
         }
         for (name, index) in indexes {
@@ -3085,22 +3120,27 @@ impl Open {
         Ok((is_changed, unchecked))
     }
 
-    /// Fails if a new column that is worked out has no value for one of the rows that are there.
+    /// Fails if a column that is worked out has no value for one of the rows that are there, or that are in an index with this
+    /// condition.
     fn check_generated(
         &self,
         db: &Database,
         table: &Arc<Table>,
         column: usize,
+        only: Option<usize>,
     ) -> Result<(), SqlError> {
-        let Some(search) = table.without_value(column) else {
+        let Some(search) = table.without_value(column, only) else {
             return Ok(());
         };
         let found = select::run_with_answers(db, &search, &[], &self.started_at, None, &self.own)?;
         if found.rows.is_empty() {
             return Ok(());
         }
-        let name = &table.columns[column].name;
-        let message = format!("a value of the new column \"{name}\" is too large for its type");
+        let name = match table.columns[column].is_dropped() {
+            true => "of the index".into(),
+            false => format!("of the new column \"{}\"", table.columns[column].name),
+        };
+        let message = format!("a value {name} is too large for its type");
         Err(SqlError::new(code::OUT_OF_RANGE, message))
     }
 

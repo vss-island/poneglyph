@@ -56,7 +56,7 @@ impl Open {
                 if !unique.is_filled {
                     block_in_place(|| self.write_first_entries(db, unique, &mut entries))?;
                 }
-                self.write_entries(unique, entries, &mut work)?;
+                self.write_entries((index, unique), entries, &mut work)?;
             }
         }
         Ok(())
@@ -206,7 +206,7 @@ impl Open {
     /// Makes the changes. `work` is how much of it there is for the shards, see [`MAX_WORK`].
     fn write_entries(
         &mut self,
-        unique: &Unique,
+        (index, unique): (&TableIndex, &Unique),
         entries: Entries,
         work: &mut usize,
     ) -> Result<(), SqlError> {
@@ -223,8 +223,9 @@ impl Open {
             .any(|e| !e.old.is_empty() && e.new.is_none());
         let unreferenced = &mut self.writes.unreferenced;
         unreferenced.entry(table.number).or_insert_with(|| {
+            // No foreign key can refer to values that only some rows keep apart.
             debug_assert!(
-                !frees,
+                !frees || index.only.is_some(),
                 "nobody has looked for rows that refer to {}",
                 unique.name
             );
@@ -586,10 +587,10 @@ impl Session {
         let first = index.columns.len();
         let columns = [&index.columns[..], &table.key].concat();
         let is_twice = |values: &[Value]| {
-            block_in_place(|| select::is_there_twice(&self.db, &table, &index.columns, values))
+            block_in_place(|| select::is_there_twice(&self.db, &table, index, values))
         };
         let (rows, there) = block_in_place(|| {
-            let rows = select::next_rows(&self.db, &table, place, (&columns, first), count)?;
+            let rows = select::next_rows(&self.db, &table, place, (&columns, index), count)?;
             let values = rows.iter().map(|row| row[..first].to_vec());
             let there = find_entries(&self.db, unique, values)?;
             Ok::<_, SqlError>((rows, there))
@@ -621,7 +622,7 @@ impl Session {
                 Write::Unchanged { key, version }
             } else {
                 // Others can add to the row all the time, which doesn't matter here.
-                let step = Step::nothing_if(&table, &index.columns, &entry[..first]);
+                let step = Step::nothing_if(&table, index, &entry[..first]);
                 let number = open.next_step();
                 open.writes.steps.insert(number, Arc::new(step));
                 Write::Update {

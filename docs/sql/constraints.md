@@ -59,10 +59,11 @@ SELECT * FROM lines ORDER BY id;
 - The value is stored, so it can be in a primary key, an index, `UNIQUE`, `CHECK` and `REFERENCES`.
 - `INSERT` and `UPDATE` can't give it another value than `DEFAULT`. `COPY` leaves the column out.
 - The expression can't use other columns of this kind, the time, random values or subqueries. It can only name an enum if a column of the table has it, and can't use `enum_first`, `enum_last` or `enum_range`.
-- `ALTER TABLE … ADD COLUMN` works for a table with rows. It reads all of them, because the expression must not fail for any of them, but doesn't write them. Such a column can't have an index, a
-  key or a `CHECK`, and gets `NOT NULL` only afterwards, with `ALTER COLUMN … SET NOT NULL`. If another client writes a row for which
+- `ALTER TABLE … ADD COLUMN` works for a table with rows. It reads all of them, because the expression must not fail for any of them, but doesn't write them. It gets
+  `UNIQUE`, a `CHECK` and `NOT NULL` only afterwards, such as with `ALTER COLUMN … SET NOT NULL`. If another client writes a row for which
   the expression fails after it was looked at and before the `COMMIT`, the column is null there.
-- `ALTER COLUMN` can't change or drop the expression, or the type of a column that it uses.
+- `ALTER COLUMN` can't change or drop the expression, or the type of a column that it uses. The names of an enum's values can't change while it
+  uses a column with that enum.
 - Virtual columns, which Postgres 18 has, aren't supported.
 - Many transactions can't add to a column at the same time if another one is worked out from it. They wait for each other then.
 

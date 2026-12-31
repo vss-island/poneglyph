@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
+use super::catalog::{Catalog, Pending, Reference, Table, TableIndex, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::memory::Reserved;
@@ -170,13 +170,13 @@ impl Step {
         self.set.is_none()
     }
 
-    /// Leaves the row as it is, if it has these values in these columns.
+    /// Leaves the row as it is, if it has these values in an index.
     ///
     /// It isn't about the constraints of the table, which an old row may break as long as they are new.
-    pub fn nothing_if(table: &Table, columns: &[usize], values: &[Value]) -> Self {
+    pub fn nothing_if(table: &Table, index: &TableIndex, values: &[Value]) -> Self {
         let mut table = table.clone();
         table.checks.clear();
-        let filter = select::has_values(columns, values);
+        let filter = select::has_entry(index, values);
         Self::with(&Arc::new(table), filter, Some(Vec::new()), |_| ())
     }
 
@@ -731,6 +731,14 @@ impl OwnRows {
         let looked_at = self.looked_at.get_mut();
         let looked_at = looked_at.unwrap_or_else(PoisonError::into_inner);
         looked_at.drain(..).collect()
+    }
+
+    /// What checks at the commit that nothing has changed where it has looked.
+    pub fn writes_of_looks(&self) -> Vec<crate::types::Write> {
+        match (&self.looks, &self.as_of) {
+            (Some(looks), Some(pin)) => looks.writes(pin.time()),
+            _ => Vec::new(),
+        }
     }
 
     /// Notes the rows that were looked at in others.

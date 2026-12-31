@@ -275,7 +275,7 @@ fn what_is_not_understood_is_refused() {
         "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE NULLS NOT DISTINCT (a))",
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT (SELECT 1))",
-        "CREATE UNIQUE INDEX i ON items (id) WHERE id > 1",
+        "CREATE INDEX i ON items (id DESC)",
         "DROP MATERIALIZED VIEW items",
         "TRUNCATE TABLE IF EXISTS items",
         "COMMIT AND CHAIN",

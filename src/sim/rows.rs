@@ -300,12 +300,12 @@ impl History {
                             number: *index,
                             table: *table,
                             columns: known.unwrap().1.into(),
-                            missing: [].into(),
+                            known: crate::indexes::Known::from_bytes([].into()),
                             usable_from: Time::ZERO,
                             progress: Progress::Ready,
                         };
                         *table == key.table
-                            && range.contains(&index.entry(&key.key, row).unwrap().key)
+                            && range.contains(&index.entry(&key.key, row).unwrap().unwrap().key)
                     }
                 };
                 is_in.then_some((at, row))
