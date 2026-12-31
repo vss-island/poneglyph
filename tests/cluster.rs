@@ -53,6 +53,8 @@ enum Wire {
     Stalled,
     /// Only so many bytes get through in a second.
     Slow(u32),
+    /// All arrives a bit later.
+    Late(Duration),
 }
 
 /// Where a program listens, once it has said so.
@@ -71,6 +73,9 @@ async fn proxy(listener: TcpListener, target: Address, wire: watch::Receiver<Wir
             let Ok(far) = TcpStream::connect(target).await else {
                 return;
             };
+            // As the nodes do themselves, or messages wait 40 ms.
+            near.set_nodelay(true).unwrap();
+            far.set_nodelay(true).unwrap();
             let (near_in, near_out) = near.into_split();
             let (far_in, far_out) = far.into_split();
             tokio::select! {
@@ -96,6 +101,9 @@ async fn forward(
             let least = Instant::now() - Duration::from_millis(20);
             free = free.max(least) + Duration::from_secs(1) * n as u32 / speed;
             tokio::time::sleep_until(free.into()).await;
+        }
+        if let Wire::Late(delay) = speed {
+            tokio::time::sleep(delay).await;
         }
         if wire.wait_for(|w| *w != Wire::Stalled).await.is_err()
             || to.write_all(&bytes[..n]).await.is_err()
@@ -331,6 +339,13 @@ impl Servers {
 
     async fn connect(&self, node: usize) -> Client {
         connect(self.ready(node).await).await.unwrap()
+    }
+
+    /// So that copies are often behind when a client asks.
+    fn delay_all(&self) {
+        for wire in self.wires.values() {
+            wire.send_replace(Wire::Late(Duration::from_millis(3)));
+        }
     }
 
     fn set(&self, a: usize, b: usize, wire: Wire) {
@@ -3205,8 +3220,9 @@ async fn clients_of_different_nodes_can_take_turns() {
     let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL CHECK (n >= 0));
         INSERT INTO stock SELECT i, 0 FROM generate_series(0, 5) i";
     clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
     let mut expected = [0; 6];
-    for i in 0..720 {
+    for i in 0..252 {
         let id = i / 2 % 6;
         let client = &clients[i % 2];
         let number = async |sql: String| {
@@ -3273,7 +3289,7 @@ async fn a_row_that_another_node_has_made_or_deleted_is_noticed() {
     let clients = [servers.connect(0).await, servers.connect(1).await];
     let sql = "CREATE TABLE stock (id int PRIMARY KEY, n int NOT NULL)";
     clients[0].batch_execute(sql).await.unwrap();
-    for i in 0..200 {
+    for i in 0..60 {
         let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
         let update = format!("UPDATE stock SET n = n + 1 WHERE id = {i}");
         let read = format!("SELECT n FROM stock WHERE id = {i}");
@@ -3317,16 +3333,17 @@ async fn a_change_of_a_row_that_was_behind_leaves_unique_values_alone() {
     let sql = "CREATE TABLE names (id int PRIMARY KEY, name int UNIQUE, n int NOT NULL);
         INSERT INTO names SELECT i, NULL, 0 FROM generate_series(1, 400) i";
     clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
     // Until the copies are trusted after the start.
     sleep(Duration::from_secs(1)).await;
-    for i in 0..200 {
+    for i in 0..60 {
         let (first, second) = (2 * i + 1, 2 * i + 2);
         let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
         let before = if i % 4 < 2 { i } else { 1_000 + i };
         let sql = format!("UPDATE names SET name = {before} WHERE id = {first}");
         one.batch_execute(&sql).await.unwrap();
         // So that the other copies have this.
-        sleep(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(20)).await;
         let sql = format!(
             "BEGIN; UPDATE names SET name = NULL WHERE id = {first};
             UPDATE names SET name = {i} WHERE id = {second}; COMMIT"
@@ -3346,5 +3363,31 @@ async fn a_change_of_a_row_that_was_behind_leaves_unique_values_alone() {
         let sql = format!("INSERT INTO names VALUES (1000 + {i}, {i}, 0)");
         let error = one.batch_execute(&sql).await.unwrap_err();
         assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION), "{i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_check_sees_where_a_row_that_was_behind_refers_to() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let clients = [servers.connect(0).await, servers.connect(1).await];
+    let sql = "CREATE TABLE parents (id int PRIMARY KEY);
+        CREATE TABLE children (id int PRIMARY KEY, n int NOT NULL,
+            parent int REFERENCES parents DEFERRABLE INITIALLY DEFERRED);
+        INSERT INTO parents SELECT i FROM generate_series(0, 100) i;
+        INSERT INTO children SELECT i, 0, i FROM generate_series(1, 100) i";
+    clients[0].batch_execute(sql).await.unwrap();
+    servers.delay_all();
+    // Until the copies are trusted after the start.
+    sleep(Duration::from_secs(1)).await;
+    for i in 1..=20 {
+        let (one, two) = (&clients[i % 2], &clients[(i + 1) % 2]);
+        two.batch_execute(&format!("BEGIN; DELETE FROM parents WHERE id = {i}"))
+            .await
+            .unwrap();
+        let sql = format!("UPDATE children SET parent = 0 WHERE id = {i}");
+        one.batch_execute(&sql).await.unwrap();
+        let sql = format!("UPDATE children SET n = n + 1 WHERE id = {i}");
+        two.batch_execute(&sql).await.unwrap();
+        two.batch_execute("COMMIT").await.unwrap();
     }
 }

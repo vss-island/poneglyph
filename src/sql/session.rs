@@ -2572,6 +2572,8 @@ impl Session {
             });
         }
         if open.deferred.has_deleted() {
+            // They look at the rows that refer to the deleted ones.
+            open.settle_guesses(&self.db)?;
             block_in_place(|| open.check_deferred(&self.db))?;
         }
         open.keep_fixed_rows()?;

@@ -99,7 +99,15 @@ impl Scan {
     /// take long.
     pub fn can_stop(&self) -> bool {
         let mut exprs = self.select.of_result().chain(self.select.of_rows());
-        !self.is_whole && !exprs.any(Expr::can_take_long)
+        // Reading a row can work out a column that it doesn't have yet.
+        let mut tables = self.select.tables.iter();
+        let reads_slowly = tables.any(|table| match table {
+            Relation::Table(table) => {
+                (table.generated()).any(|(i, g)| table.is_added_later(i) && g.value.can_take_long())
+            }
+            _ => false,
+        });
+        !self.is_whole && !reads_slowly && !exprs.any(Expr::can_take_long)
     }
 
     /// The same for a table that was altered so many times.
