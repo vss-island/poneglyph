@@ -12,7 +12,7 @@ use super::{
 use crate::sql::bind::is_varchar;
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
-use crate::sql::value::Type;
+use crate::sql::value::{Type, Value};
 
 /// Such a statement. All of its parts read the rows as they were before it.
 #[derive(Clone, Debug)]
@@ -180,9 +180,10 @@ impl Plan {
         Ok(())
     }
 
-    /// The same with the rows of the parts before it.
-    pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)]) -> Self {
+    /// The same with the rows of the parts before it, and with the time of the whole statement.
+    pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)], time: &Value) -> Self {
         let fill = |select: &mut Select| {
+            select.fill_statement_time(time);
             for (named, rows) in before {
                 select.fill_with(named, rows);
             }

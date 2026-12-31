@@ -465,6 +465,7 @@ fn plan_join(
             Some(Type::Char(_)) if types[1] == Some(Type::Text) => Type::Char(0),
             _ => Binder::common_type(types, "JOIN/USING")?,
         };
+        let is_varchar = sides[0].is_varchar && ty == Type::Text;
         // Not always as that type: a `real` and an `integer` are compared as `double precision`.
         let [a, b] = <[_; 2]>::try_from(sides).expect("two went in");
         let (a, b) = binder.pair("=", a, b)?;
@@ -488,6 +489,12 @@ fn plan_join(
                 JoinKind::Inner if types[0] != Some(ty) && types[1] == Some(ty) => right,
                 JoinKind::Inner | JoinKind::Left => left,
                 JoinKind::Right => right,
+                JoinKind::Full if is_varchar => ast::Expr::Cast {
+                    kind: ast::CastKind::Cast,
+                    expr: Box::new(coalesce(left, right)),
+                    data_type: ast::DataType::Varchar(None),
+                    format: None,
+                },
                 JoinKind::Full => coalesce(left, right),
                 JoinKind::Semi | JoinKind::Anti => unreachable!("no statement names them"),
             },

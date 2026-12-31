@@ -283,3 +283,34 @@ ab|
 
 statement ok
 drop table six
+
+query B
+select (select 'ab ')::varchar(5) = 'ab'::char(5) group by (select 'ab ')::varchar(5)
+----
+t
+
+statement ok
+create table va (k varchar(5))
+
+statement ok
+create table ca (k char(5))
+
+statement ok
+insert into va values ('ab ')
+
+statement ok
+insert into ca values ('ab')
+
+query I
+select count(*) from va full join ca using (k) join ca as d using (k)
+----
+1
+
+statement ok
+create table beside as select v.k from va v, unnest(array[v.k]) u
+
+statement error (22001)
+insert into beside values ('abcdef')
+
+statement ok
+drop table va, ca, beside

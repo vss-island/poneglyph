@@ -83,6 +83,21 @@ statement ok
 reset role
 
 statement ok
+grant insert (id) on w to mm
+
+statement ok
+set role mm
+
+statement error (42501)
+merge into w using (values (50)) s (id) on w.id = s.id when not matched then insert (id, v) values (s.id, default)
+
+statement ok
+merge into w using (values (2)) s (id) on w.id = s.id when not matched then insert (id) values (s.id)
+
+statement ok
+reset role
+
+statement ok
 revoke all on w from mm
 
 statement ok

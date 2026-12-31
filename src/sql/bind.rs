@@ -625,9 +625,10 @@ impl<'a> Binder<'a> {
         if let Some(grouping) = &self.grouping {
             let mut keys = grouping.with_subqueries.iter();
             if let Some((_, index)) = keys.find(|(key, _)| key == ast) {
-                let ty = grouping.keys[*index].ty;
-                let expr = Expr::Column(*index);
-                return Ok(Typed::maybe(expr, ty));
+                return Ok(Typed {
+                    expr: Expr::Column(*index),
+                    ..grouping.keys[*index].clone()
+                });
             }
         }
         if let Some(grouping) = self.grouping.take() {

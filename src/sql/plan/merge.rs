@@ -15,6 +15,8 @@ use super::{Plan, Select, Tables, blank_query, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
+use crate::sql::needs::{self, Need};
+use crate::sql::rights::Rights;
 use crate::sql::value::Type;
 
 /// The name of the query in `WITH` that has the rows of the source. No text can have such a character.
@@ -295,8 +297,14 @@ impl Builder<'_> {
         let mut columns = columns.to_vec();
         let (schema, name) = split_name(self.table)?;
         if let Relation::Table(table) = self.catalog.find(schema.as_deref(), &name)? {
-            // Those without a value aren't in the INSERT.
-            named_columns(&table, &name, &columns)?;
+            // Those with `DEFAULT` aren't in the INSERT, but they have to be there and need the right to insert them.
+            let named = named_columns(&table, &name, &columns)?;
+            if !named.is_empty() {
+                needs::note(Need {
+                    columns: named,
+                    ..Need::of(&table.name, Rights::INSERT)
+                });
+            }
             if columns.is_empty() {
                 let quoted = |name: &str| Ident::with_quote('"', name);
                 let all = table.visible_columns();

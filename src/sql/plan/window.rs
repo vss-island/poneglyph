@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
+use super::subquery::columns_of;
 use super::{Computed, Derived, Joined, OutputColumn, Select, SetFunction, Source, Subquery};
-use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall};
+use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall, is_varchar};
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
@@ -205,7 +206,10 @@ impl Derived {
             unreachable!("it is a function");
         };
         let columns = |list: &[Column]| -> Vec<_> {
-            let list = list.iter().map(|c| OutputColumn::new(&c.name, c.ty));
+            let list = list.iter().map(|c| OutputColumn {
+                is_varchar: is_varchar(c),
+                ..OutputColumn::new(&c.name, c.ty)
+            });
             list.collect()
         };
         let mut rows = Select {
@@ -270,11 +274,7 @@ impl Derived {
         Self {
             view: None,
             name: function.name.clone(),
-            columns: select
-                .columns
-                .iter()
-                .map(|c| Column::new(&c.name, c.ty))
-                .collect(),
+            columns: columns_of(&select),
             select,
         }
     }

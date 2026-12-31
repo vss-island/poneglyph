@@ -242,6 +242,7 @@ impl Plan {
             Self::SelectForUpdate(select) => Some(select.columns.clone()),
             Self::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
             Self::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
+            Self::WithChanges(all) if all.is_merge => None,
             Self::WithChanges(all) => all.last.columns(),
             Self::Execute(execute) => execute.prepared.columns(),
             Self::Fetch(fetch) => fetch.columns.clone(),

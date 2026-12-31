@@ -91,11 +91,12 @@ impl Session {
         all: &WithChanges,
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
+        let time = Value::Timestamptz(chrono::Utc::now().timestamp_micros());
         let mut known = Vec::new();
         let mut total = 0;
         for (named, plan) in &all.parts {
             // They never have such parts themselves.
-            let outcome = Box::pin(self.run_plan(&plan.with_rows(&known), params)).await;
+            let outcome = Box::pin(self.run_plan(&plan.with_rows(&known, &time), params)).await;
             let rows = match outcome {
                 Ok(Outcome::Rows { rows, .. }) => Ok(rows),
                 Ok(Outcome::Changed { count, .. }) => {
@@ -115,7 +116,7 @@ impl Session {
             };
             known.push((named.clone(), Arc::new(kept)));
         }
-        let last = Box::pin(self.run_plan(&all.last.with_rows(&known), params)).await?;
+        let last = Box::pin(self.run_plan(&all.last.with_rows(&known, &time), params)).await?;
         if !all.is_merge {
             return Ok(last);
         }
