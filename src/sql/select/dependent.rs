@@ -19,7 +19,7 @@ const MAX_ALONE: usize = 3;
 const MAX_KEYS: usize = if cfg!(test) { 20 } else { 10_000 };
 /// Up to this many lists of values, a subquery also runs for each by itself if that finds its rows faster than
 /// a [`Batch`] could, see [`finds_faster_alone`].
-const MAX_FINDING: usize = if cfg!(test) { 5 } else { 100 };
+pub(in crate::sql) const MAX_FINDING: usize = if cfg!(test) { 5 } else { 100 };
 /// If that is so for more lists, each of them can still have this many rows in a [`Batch`]. To look at more takes
 /// longer than to find the right ones in the table.
 const MAX_LOOKED_AT: usize = if cfg!(test) { 20 } else { 2_000 };
@@ -227,6 +227,57 @@ struct Run<'a> {
     answers: Vec<Answers>,
 }
 
+/// The number of a subquery's result for each row, and its results.
+type OfRows<'a> = (&'a [usize], &'a [Answer]);
+
+/// A row with the results of subqueries as further columns.
+struct AnsweredRow<'a> {
+    row: &'a [Value],
+    answers: &'a [OfRows<'a>],
+    number: usize,
+}
+
+impl crate::sql::expr::Columns for AnsweredRow<'_> {
+    fn value(&self, column: usize) -> Value {
+        self.look(column).cloned().expect("all of them are known")
+    }
+
+    fn look(&self, column: usize) -> Option<&Value> {
+        if let Some(value) = self.row.get(column) {
+            return Some(value);
+        }
+        let (numbers, results) = self.answers[column - self.row.len()];
+        match &results[numbers[self.number]] {
+            Answer::Value(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// The same expression with a column for each subquery, after those of a row with this width. Also returns
+/// the results for these columns. `None` if one of them isn't a value.
+fn with_columns<'r>(
+    subqueries: &'r [Dependent],
+    e: &Expr,
+    width: usize,
+    results: &'r HashMap<usize, Vec<usize>>,
+) -> Option<(Expr, Vec<OfRows<'r>>)> {
+    let mut e = e.clone();
+    let (mut columns, mut is_simple) = (Vec::new(), true);
+    e.visit(&mut |e| match e {
+        Expr::Subquery(index) => {
+            columns.push((&results[index][..], &subqueries[*index].results[..]));
+            *e = Expr::Column(width + columns.len() - 1);
+        }
+        Expr::InSubquery(..) => is_simple = false,
+        _ => {}
+    });
+    let is_value = |of: &usize, all: &[Answer]| matches!(all[*of], Answer::Value(_));
+    let are_values =
+        |(numbers, all): &(&[usize], &[Answer])| numbers.iter().all(|of| is_value(of, all));
+    (is_simple && columns.iter().all(are_values)).then_some((e, columns))
+}
+
 /// A subquery with its results so far.
 struct Dependent {
     query: Subquery,
@@ -235,7 +286,7 @@ struct Dependent {
     /// Has a new result every time, also for the same values.
     is_random: bool,
     /// The number of the result for these values. Their stored form also tells 1 from 1.0.
-    known: HashMap<Arc<[u8]>, usize>,
+    known: hashbrown::HashMap<Arc<[u8]>, usize>,
     results: Vec<Answer>,
 }
 
@@ -250,7 +301,7 @@ impl<'a> Run<'a> {
             is_ready: false,
             is_random: query.select.is_random(),
             query,
-            known: HashMap::new(),
+            known: hashbrown::HashMap::new(),
             results: Vec::new(),
         });
         Ok(Self {
@@ -330,6 +381,23 @@ impl<'a> Run<'a> {
             results.insert(index, self.results(index, rows)?);
         }
         let mut values = Vec::with_capacity(rows.len());
+        if !results.is_empty()
+            && let Some(width) = rows.first().map(Vec::len)
+            && let Some((e, answers)) = with_columns(&self.subqueries, e, width, &results)
+        {
+            for (number, row) in rows.iter().enumerate() {
+                let row = AnsweredRow {
+                    row,
+                    answers: &answers,
+                    number,
+                };
+                let value = e.eval(&row)?;
+                self.memory
+                    .grow(size_of_values(std::slice::from_ref(&value)))?;
+                values.push(value);
+            }
+            return Ok(values);
+        }
         for (number, row) in rows.iter().enumerate() {
             let row = |i: usize| row[i].clone();
             let value = if results.is_empty() {
@@ -356,7 +424,7 @@ impl<'a> Run<'a> {
         let mut new = Vec::new();
         for row in rows {
             let args = dependent.query.args.iter();
-            let args = args.map(|e| e.eval(&|i: usize| row[i].clone()));
+            let args = args.map(|e| e.eval(&&row[..]));
             let args = args.collect::<Result<Values, _>>()?;
             let next = dependent.results.len() + new.len();
             if dependent.is_random {
@@ -366,8 +434,8 @@ impl<'a> Run<'a> {
                 continue;
             }
             let number = match dependent.known.entry(encode_row(&args)) {
-                Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => {
+                hashbrown::hash_map::Entry::Occupied(e) => *e.get(),
+                hashbrown::hash_map::Entry::Vacant(e) => {
                     let entry = 2 * size_of::<(Arc<[u8]>, usize)>() + size_of::<Answer>();
                     let size = entry + e.key().len() + size_of_values(&args);
                     self.memory.grow(size)?;
@@ -497,6 +565,33 @@ pub(super) fn check_time(started: Instant, what: &str) -> Result<(), SqlError> {
         .hint("Add conditions that leave out more rows, or compare the columns with `=`."))
 }
 
+/// Whether there is a row for each of these lists of values, if they are so few that it is best to look for one after another.
+/// Each of these stops at the first row, and can use indexes for all conditions.
+pub(in crate::sql) fn exist_alone(
+    db: &Database,
+    select: &Select,
+    args: &[Values],
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<Option<Vec<bool>>, SqlError> {
+    let is_best = args.len() <= MAX_ALONE
+        || args.len() <= MAX_FINDING && finds_faster_alone(db, select, args)?;
+    if !is_best {
+        return Ok(None);
+    }
+    let mut found = Vec::with_capacity(args.len());
+    for args in args {
+        let mut select = select.clone();
+        let _filled = fill(db, &mut select, args)?;
+        let kind = SubqueryKind::Exists;
+        found.push(match answer_one(db, select, kind, own, reading)?.0 {
+            Answer::Failed(e) => return Err(*e),
+            answer => matches!(answer, Answer::Value(Value::Bool(true))),
+        });
+    }
+    Ok(Some(found))
+}
+
 /// Whether an index or the primary key finds fewer rows of a subquery's table when it runs for one list of
 /// values, because of conditions other than `=` or its order. The last price before a day is an example.
 fn finds_faster_alone(db: &Database, select: &Select, args: &[Values]) -> Result<bool, SqlError> {
@@ -561,6 +656,76 @@ struct Batch {
     /// See [`finds_faster_alone`].
     is_slow_to_find: bool,
     kind: SubqueryKind,
+}
+
+/// What is enough to know the result, if a subquery has nothing left to do with the rows that it has read.
+enum Quick {
+    /// Whether there is a row.
+    Exists,
+    /// The value of this in its only row.
+    Value(Expr),
+}
+
+impl Quick {
+    fn of(rest: &Select, kind: SubqueryKind) -> Option<Self> {
+        let is_done = rest.filter.is_none()
+            && rest.grouping.is_none()
+            && rest.having.is_none()
+            && rest.order.is_empty()
+            && rest.limit.is_none()
+            && rest.offset.is_none()
+            && rest.distinct_on == 0;
+        let depends = |e: &Expr| e.has(|e| matches!(e, Expr::Outer(_)));
+        match (kind, &rest.output[..]) {
+            _ if !is_done => None,
+            // Others can fail for a row.
+            (SubqueryKind::Exists, output) => output
+                .iter()
+                .all(|e| matches!(e, Expr::Const(_) | Expr::Column(_)))
+                .then_some(Self::Exists),
+            (SubqueryKind::Value, [e]) if !depends(e) => Some(Self::Value(e.clone())),
+            _ => None,
+        }
+    }
+
+    fn answer(&self, rows: &[Values]) -> Result<Answer, SqlError> {
+        let e = match self {
+            Self::Exists => return Ok(Answer::Value(Value::Bool(!rows.is_empty()))),
+            Self::Value(e) => e,
+        };
+        let value = |row: &Values| {
+            let row = vec![e.eval(&&row[..])?];
+            check_values(&row)?;
+            Ok(row)
+        };
+        // One row more shows that there are too many.
+        to_answer(
+            rows.iter().take(2).map(value).collect(),
+            SubqueryKind::Value,
+        )
+    }
+}
+
+/// The rows that a [`Batch`] has read for one key. Most often there is only one.
+enum Found {
+    One([Values; 1]),
+    Several(Vec<Values>),
+}
+
+impl Found {
+    fn push(&mut self, row: Values) {
+        match self {
+            Self::One([first]) => *self = Self::Several(vec![std::mem::take(first), row]),
+            Self::Several(rows) => rows.push(row),
+        }
+    }
+
+    fn rows(&self) -> &[Values] {
+        match self {
+            Self::One(row) => row,
+            Self::Several(rows) => rows,
+        }
+    }
 }
 
 /// Runs a subquery for one row around it, with the rows that it has read.
@@ -727,6 +892,9 @@ impl Batch {
         let mut keys = Vec::with_capacity(args.len());
         for args in args {
             let key = self.keys.iter().map(|e| {
+                if let Expr::Outer(index) = e {
+                    return Ok(args[*index].clone());
+                }
                 let mut e = e.clone();
                 e.fill_outer(args);
                 e.eval(&no_columns)
@@ -763,27 +931,43 @@ impl Batch {
         if let Some(of_rows) = output.memory {
             memory.add(of_rows);
         }
-        let mut found = HashMap::<Values, Vec<Values>>::new();
+        // The order of a result says nothing about the hashes.
+        let mut found = hashbrown::HashMap::<Values, Found>::with_capacity(output.rows.len());
         for mut row in output.rows {
             let rest = row.split_off(self.keys.len());
             memory.grow(4 * size_of::<Values>() + size_of_values(&[]))?;
-            found.entry(row).or_default().push(rest);
+            match found.entry(row) {
+                hashbrown::hash_map::Entry::Vacant(e) => {
+                    e.insert(Found::One([rest]));
+                }
+                hashbrown::hash_map::Entry::Occupied(mut e) => e.get_mut().push(rest),
+            }
         }
         if self.is_slow_to_find {
-            let looked_at = keys.iter().filter_map(|key| found.get(key)).map(Vec::len);
+            let looked_at = keys
+                .iter()
+                .filter_map(|key| found.get(key))
+                .map(|rows| rows.rows().len());
             if looked_at.sum::<usize>() / args.len() > MAX_LOOKED_AT {
                 return Ok(None);
             }
         }
+        let quick = Quick::of(&self.rest, self.kind);
+        let mut steps = interrupt::Steps::new();
         let mut answers = Vec::with_capacity(args.len());
         for (args, key) in args.iter().zip(keys) {
-            check_time(started, "a subquery for each row")?;
-            let mut rest = self.rest.clone();
-            let _filled = fill(db, &mut rest, args)?;
             // Null equals nothing.
             let rows = found.get(&key).filter(|_| !key.iter().any(Value::is_null));
-            let rows = rows.unwrap_or(&nothing);
-            let answer = run_on(db, rest, rows, self.kind)?;
+            let rows = rows.map_or(&nothing[..], Found::rows);
+            let answer = if let Some(quick) = &quick {
+                steps.next()?;
+                quick.answer(rows)?
+            } else {
+                check_time(started, "a subquery for each row")?;
+                let mut rest = self.rest.clone();
+                let _filled = fill(db, &mut rest, args)?;
+                run_on(db, rest, rows, self.kind)?
+            };
             memory.grow(answer.size())?;
             answers.push(answer);
         }

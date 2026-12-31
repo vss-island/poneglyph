@@ -168,6 +168,31 @@ impl Ask for Arc<Scan> {
     }
 }
 
+/// The rest of a scan of a [snapshot](Scope::Snapshot) that has paused.
+impl Ask for Running {
+    type Answer = Result<PartResult, SqlError>;
+
+    fn scope(&self) -> Scope {
+        self.scan().scope()
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
+    ) -> ReadFn {
+        go_on(self, on_answer)
+    }
+
+    /// If the shard has moved, the other node begins again.
+    fn into_question(self) -> Question {
+        Question::Scan(self.scan().clone())
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        <Arc<Scan>>::from_answer(answer)
+    }
+}
+
 /// Runs a scan with all its pauses.
 fn go_on(
     mut scan: Running,

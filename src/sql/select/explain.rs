@@ -138,6 +138,11 @@ fn of_select(
         }
         before.push(Explained::named(format!("CTE {}", with.result.name), plan));
     }
+    if db.ledger.places().are_all_here()
+        && let Some(joined) = partners::joined(&select)
+    {
+        select = joined;
+    }
     for (index, query) in std::mem::take(&mut select.subqueries)
         .into_iter()
         .enumerate()
@@ -191,7 +196,14 @@ fn of_select(
         } else {
             "HashAggregate"
         };
-        plan = Explained::new(title, vec![plan]);
+        let inputs = match ends::of(&select) {
+            Some(ends) => {
+                let ends = ends.into_iter().map(|end| of_select(db, end, None));
+                ends.collect::<Result<_, _>>()?
+            }
+            None => vec![plan],
+        };
+        plan = Explained::new(title, inputs);
         let keys = grouping.keys.iter().map(|key| names.show(key));
         let keys = keys.collect::<Vec<_>>().join(", ");
         if !keys.is_empty() {

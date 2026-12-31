@@ -646,7 +646,38 @@ impl Cluster {
             return;
         }
         let account = self.random_account();
+        if self.rng.below(3) == 0 {
+            self.look_at_balances();
+        }
         self.ask_for_balance(account);
+    }
+
+    /// Looks at a balance on each shard as of one time, without a message.
+    fn look_at_balances(&mut self) {
+        let Some(at) = self.shards.iter().map(Shard::seen).max() else {
+            return;
+        };
+        for place in 0..self.shards.len() {
+            let account = (place, self.rng.below(ACCOUNTS_PER_SHARD));
+            let Some((state, None)) = self.shards[place].settled(&Scope::Snapshot(at)) else {
+                continue; // It would have to be asked.
+            };
+            assert!(state.has_rows_at(at), "nothing later can be there");
+            let Some(row) =
+                unless_failed(state.row_at(&balance_key(account), at), self.is_damaging)
+            else {
+                continue;
+            };
+            let row = row.expect("accounts stay");
+            let (known_at, _) = lock(&self.known)[&account];
+            assert!(
+                row.posted_at >= known_at,
+                "a look missed a payment to {account:?}"
+            );
+            let (_, found) = Balance::load(&to_numbers(&row.value, 4));
+            lock(&self.past).push((account, at, found));
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Reads a balance as it is now, or as it was at the last change that a client knows of.

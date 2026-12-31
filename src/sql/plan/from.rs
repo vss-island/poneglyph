@@ -480,6 +480,7 @@ fn plan_join(
                 JoinKind::Inner | JoinKind::Left => left,
                 JoinKind::Right => right,
                 JoinKind::Full => coalesce(left, right),
+                JoinKind::Semi | JoinKind::Anti => unreachable!("no statement names them"),
             },
             size: match kind {
                 JoinKind::Full => size + 1,

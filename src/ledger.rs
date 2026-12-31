@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
+use tokio::task::block_in_place;
 
 use crate::actor::{ActorSystem, CantLook, Places, ReplyTo};
 use crate::cluster::Cluster;
@@ -446,6 +447,40 @@ impl Ledger {
         self.places().look(shards, read)
     }
 
+    /// Runs scans that read as of a time. Looks at those shards itself that have nothing else to do. What takes longer goes
+    /// on in the shards, at the same time.
+    pub(crate) fn scan_each(
+        &self,
+        scans: Vec<(ShardId, Arc<Scan>)>,
+    ) -> Result<Vec<Result<PartResult, SqlError>>, Error> {
+        let pace = Pace::strict_time(STARTING_TIME);
+        let mut parts = Vec::new();
+        let mut rest = Vec::new();
+        let mut has_time = true;
+        for (shard, scan) in scans {
+            let mut running = Running::new(scan);
+            let scope = running.scan().scope();
+            let found = match scope {
+                Scope::Snapshot(_) if has_time => {
+                    let look = self.look_at(shard, &scope, |state, _| running.run(state, &pace));
+                    has_time = !matches!(look, Ok(None));
+                    look.ok().flatten()
+                }
+                // It couldn't pause.
+                _ => None,
+            };
+            match found {
+                Some(part) => parts.push(part),
+                None => rest.push((shard, running)),
+            }
+        }
+        if !rest.is_empty() {
+            // The other clients of this thread shouldn't have to wait too.
+            parts.extend(block_in_place(|| self.ask_each(rest))?);
+        }
+        Ok(parts)
+    }
+
     /// Asks each of these shards at the same time. The answers come in any order. If this is for a statement that has to
     /// end, it stops waiting, and then the error says nothing.
     pub(crate) fn ask_each<Q: Ask>(
@@ -494,6 +529,23 @@ impl Ledger {
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<Time, Error> {
         self.latest_clock(self.shard_count().shards(), None)
+    }
+
+    /// Like [`Self::snapshot`], but if nothing changes, this can be long ago. So it is only for reading.
+    pub(crate) fn time_to_read(&self) -> Result<Time, Error> {
+        let mut latest = Time::ZERO;
+        let mut others = Vec::new();
+        for shard in self.shard_count().shards() {
+            match self.places().seen(shard) {
+                Some(at) => latest = latest.max(at),
+                None => others.push(shard),
+            }
+        }
+        if others.is_empty() {
+            return Ok(latest);
+        }
+        let clock = block_in_place(|| self.latest_clock(others, None))?;
+        Ok(latest.max(clock))
     }
 
     /// Like [`Self::snapshot`], for several reads one after the other. Whatever is sent to any shard after this has a later
@@ -718,7 +770,9 @@ pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
 
-/// How long a thread looks at shards itself at most. If it isn't done then, all of that was for nothing.
+/// How long a thread looks at shards itself before it leaves the rest to them.
+const STARTING_TIME: Duration = Duration::from_micros(200);
+/// The same for what can't pause. If it isn't done then, all of that was for nothing.
 const LOOKING_TIME: Duration = Duration::from_millis(1);
 
 /// A shard with its log in a real file.

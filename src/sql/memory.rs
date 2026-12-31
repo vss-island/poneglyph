@@ -13,7 +13,7 @@ const LIMIT: usize = 1 << 30;
 /// Reserving this much at a time keeps threads from getting in each other's way.
 const CHUNK: usize = 64 << 10;
 /// What the allocator may add to a piece of memory.
-const ALLOCATION: usize = 16;
+pub(super) const ALLOCATION: usize = 16;
 
 /// Counts the bytes that are reserved. Clones share the count.
 #[derive(Clone, Debug, Default)]
@@ -41,6 +41,11 @@ pub(crate) struct Reserved {
 }
 
 impl Reserved {
+    /// Another one of the same meter, for a thread that helps.
+    pub fn beside(&self) -> Result<Self, SqlError> {
+        self.meter.reserve(0)
+    }
+
     #[allow(deprecated)] // The new name of `fetch_update` needs Rust 1.95.
     pub fn grow(&mut self, bytes: usize) -> Result<(), SqlError> {
         let used = self.used.saturating_add(bytes);

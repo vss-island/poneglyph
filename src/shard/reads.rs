@@ -114,8 +114,22 @@ impl<S: Storage, T> Shard<S, T> {
                 .then_some((&self.state, Some(at)));
         }
         assert!(!self.is_unconfirmed, "it may be taken back");
-        let is_settled = !self.state.has_holds() || self.unsettled(scope.clone()).is_empty();
-        is_settled.then_some((&self.state, None))
+        if !self.is_ready_for(scope) {
+            return None;
+        }
+        if let Scope::Snapshot(at) = scope {
+            // Whatever comes next gets a later time. No batch has begun that knows an earlier one.
+            self.clock.raise(*at);
+        }
+        Some((&self.state, None))
+    }
+
+    /// A time that is not before anything that was confirmed until now, as [`Input::Clock`] asks for it.
+    ///
+    /// Without a change it stays the same, however much time passes. So after one read as of it, others need no new
+    /// [`Record::Ceiling`].
+    pub fn seen(&self) -> Time {
+        self.clock.get()
     }
 
     /// Takes in a batch that only wants to know something, if it can have that at once. The caller must do the reads that

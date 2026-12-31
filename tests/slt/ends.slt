@@ -1,0 +1,229 @@
+# min and max of columns that an index or the primary key has in order
+
+statement ok
+CREATE TABLE entries (id bigint PRIMARY KEY, account int, day date, amount numeric, note text, is_open boolean)
+
+query ?
+SELECT max(id), min(id), max(amount) FROM entries
+----
+NULL NULL NULL
+
+query ?
+SELECT max(id) FROM entries HAVING max(id) IS NOT NULL
+----
+
+statement ok
+CREATE INDEX entries_day ON entries (day)
+
+statement ok
+CREATE INDEX entries_account ON entries (account, amount)
+
+statement ok
+CREATE INDEX entries_open ON entries (is_open)
+
+query ?
+SELECT max(day) FROM entries
+----
+NULL
+
+statement ok
+INSERT INTO entries SELECT i, i % 7, date '2026-01-01' + i % 30, i * 1.5 % 101, 'note ' || i, i % 2 = 0 FROM generate_series(1, 300) i
+
+statement ok
+INSERT INTO entries SELECT i, NULL, NULL, NULL, NULL, NULL FROM generate_series(301, 400) i
+
+query ?
+SELECT max(id) FROM entries
+----
+400
+
+query ?
+SELECT min(id) FROM entries
+----
+1
+
+query ?
+SELECT min(id), max(id), max(id) - min(id) + 1 FROM entries
+----
+1 400 400
+
+query ?
+SELECT max(day), min(day) FROM entries
+----
+2026-01-30 2026-01-01
+
+query ?
+SELECT max(day) FROM entries WHERE day < '2026-01-20'
+----
+2026-01-19
+
+query ?
+SELECT min(day) FROM entries WHERE day > '2026-01-20' AND id > 100
+----
+2026-01-21
+
+query ?
+SELECT max(day) FROM entries WHERE note = 'note 7'
+----
+2026-01-08
+
+query ?
+SELECT max(day) FROM entries WHERE day IS NULL
+----
+NULL
+
+query ?
+SELECT max(amount), min(amount) FROM entries WHERE account = 3
+----
+100.5 2.0
+
+query ?
+SELECT max(amount) FROM entries WHERE account IS NULL
+----
+NULL
+
+query ?
+SELECT max(amount) FROM entries WHERE account = 3 AND amount < 50
+----
+48.0
+
+query ?
+SELECT max(amount) FROM entries WHERE account IN (3, 4)
+----
+100.5
+
+query ?
+SELECT max(account) FROM entries
+----
+6
+
+query ?
+SELECT min(account), count(*) FROM entries
+----
+0 400
+
+query ?
+SELECT max(id) FROM entries WHERE id < 0
+----
+NULL
+
+query ?
+SELECT max(id) FILTER (WHERE account = 2) FROM entries
+----
+296
+
+query ?
+SELECT max(DISTINCT id) FROM entries WHERE id < 200
+----
+199
+
+query ?
+SELECT max(id) AS last FROM entries HAVING max(id) > 1000
+----
+
+query ?
+SELECT max(id) FROM entries HAVING count(*) > 10
+----
+400
+
+query ?
+SELECT max(id) FROM entries ORDER BY max(id) LIMIT 1
+----
+400
+
+query ?
+SELECT max(id) FROM entries OFFSET 1
+----
+
+query ?
+SELECT max(id) FROM entries LIMIT 0
+----
+
+query ?
+SELECT coalesce(max(id), 0) + 1 AS next FROM entries
+----
+401
+
+query ?
+SELECT bool_or(is_open), bool_and(is_open) FROM entries
+----
+t f
+
+query ?
+SELECT id FROM entries WHERE id = (SELECT max(id) FROM entries) OR day = (SELECT min(day) FROM entries) ORDER BY id LIMIT 3
+----
+30
+60
+90
+
+query ?
+SELECT a.account, (SELECT max(e.day) FROM entries e WHERE e.account = a.account) FROM (VALUES (1), (2), (99)) a(account) ORDER BY 1
+----
+1 2026-01-30
+2 2026-01-30
+99 NULL
+
+query ?
+SELECT day FROM entries WHERE day IS NOT NULL ORDER BY day DESC, id LIMIT 2
+----
+2026-01-30
+2026-01-30
+
+query ?
+SELECT id, amount FROM entries WHERE account IS NOT NULL ORDER BY account DESC, amount DESC, id LIMIT 2
+----
+132 97.0
+265 94.5
+
+query ?
+SELECT count(*) FROM entries WHERE day IS NOT NULL
+----
+300
+
+query ?
+SELECT max(least) FROM (SELECT min(id) AS least FROM entries UNION SELECT max(id) FROM entries) all_ends
+----
+400
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO entries VALUES (1000, 50, '2030-01-01', 1000, 'mine', true)
+
+statement ok
+DELETE FROM entries WHERE id = 1
+
+statement ok
+UPDATE entries SET day = '2020-01-01' WHERE id = 5
+
+query ?
+SELECT max(id), min(id), max(day), min(day), max(account) FROM entries
+----
+1000 2 2030-01-01 2020-01-01 50
+
+query ?
+SELECT max(day) FROM entries
+----
+2030-01-01
+
+query ?
+SELECT min(day) FROM entries
+----
+2020-01-01
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT max(id), min(id), max(day), min(day) FROM entries
+----
+400 1 2026-01-30 2026-01-01
+
+statement ok
+DELETE FROM entries WHERE id > 295
+
+query ?
+SELECT max(id), max(day), min(is_open::int) FROM entries
+----
+295 2026-01-30 0
