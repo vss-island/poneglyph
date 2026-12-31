@@ -1323,6 +1323,27 @@ impl<'a> Binder<'a> {
         Ok((select?, args.collect()))
     }
 
+    /// Resolves a query after `LATERAL`. `before` has the tables that it can use. Also returns an expression with its rows, see
+    /// [`SubqueryKind::Table`], if it does that.
+    pub fn bind_lateral(
+        &mut self,
+        query: &ast::Query,
+        before: Scope,
+    ) -> Result<(Select, Option<Expr>), SqlError> {
+        self.scope = before;
+        let (select, args) = self.plan_subquery(query)?;
+        if args.is_empty() {
+            return Ok((select, None));
+        }
+        if select.columns.is_empty() {
+            return Err(SqlError::unsupported(
+                "a query without columns after LATERAL",
+            ));
+        }
+        let index = self.add_subquery(select.clone(), SubqueryKind::Table, args);
+        Ok((select, Some(Expr::Subquery(index))))
+    }
+
     /// Binds a query whose only row has the new values of so many columns.
     ///
     /// It runs once for all of them. So its result is one array with the texts of the values, which give back
@@ -1379,6 +1400,18 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// The table with this name, which can also be one of a query around this one.
+    pub fn table_around(&self, schema: Option<&str>, name: &str) -> Result<&NamedTable, SqlError> {
+        if find_table(&self.scope, schema, name)?.is_none() {
+            for around in self.around.iter().rev() {
+                if let Some(table) = find_table(&around.scope, schema, name)? {
+                    return Ok(table);
+                }
+            }
+        }
+        table_of(&self.scope, schema, name)
     }
 
     /// Resolves a column of the query around this one with that index.
@@ -2822,7 +2855,9 @@ impl<'a> Binder<'a> {
                     vec![Type::Text, Type::Text],
                 ))
             }
-            SetFunction::Position => unreachable!("no name stands for it"),
+            SetFunction::Position | SetFunction::Rows | SetFunction::Field(_) => {
+                unreachable!("no name stands for it")
+            }
             SetFunction::Nothing => {
                 let relation = Type::Named(Named::Relation);
                 let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;

@@ -40,18 +40,26 @@ impl From {
     ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
         let mut lateral = None;
         let named = match relation {
+            TableFactor::Derived { .. } => {
+                let (query, name, rows) = plan_derived(relation, before, known, binder)?;
+                // Several can be without a name, and nothing can be qualified with it.
+                let name = name.unwrap_or_else(|| format!("\0{}", self.names.len()));
+                match rows {
+                    None => (Relation::Query(Arc::new(query)), name),
+                    Some(rows) => {
+                        let computed = Computed::of_query(query.name, query.columns, rows);
+                        let computed = Arc::new(computed);
+                        lateral = Some(computed.clone());
+                        (Relation::Computed(computed), name)
+                    }
+                }
+            }
             _ if let Some((computed, name, needs_rows)) =
                 plan_function(relation, before, binder)? =>
             {
                 let computed = Arc::new(computed);
                 lateral = needs_rows.then(|| computed.clone());
                 (Relation::Computed(computed), name)
-            }
-            TableFactor::Derived { .. } => {
-                let (query, name) = plan_derived(relation, known, binder)?;
-                // Several can be without a name, and nothing can be qualified with it.
-                let name = name.unwrap_or_else(|| format!("\0{}", self.names.len()));
-                (Relation::Query(Arc::new(query)), name)
             }
             _ => plan_table(relation, known)?,
         };
@@ -167,6 +175,8 @@ fn plan_items(
         // Whether a condition of a join has a subquery that needs the row.
         let mut has_dependent = false;
         for join in joins {
+            let filtered = with_condition_within(join);
+            let join = filtered.as_ref().unwrap_or(join);
             let first = binder.subqueries.len();
             let (right, tables, lateral) = if let Some(inner) = in_parentheses(&join.relation) {
                 let (right, tables) = plan_inner(inner, from, known, binder)?;
@@ -180,11 +190,11 @@ fn plan_items(
             let is_inner_dependent = binder.has_dependent(first);
             let before = binder.subqueries.len();
             let (kind, on) = plan_join(join, &mut names, tables, binder)?;
-            if is_inner_dependent && kind != JoinKind::Inner {
+            if is_inner_dependent && lateral.is_none() && kind != JoinKind::Inner {
                 return Err(dependent_condition());
             }
             if has_others && matches!(kind, JoinKind::Right | JoinKind::Full) {
-                let what = "RIGHT or FULL JOIN after a function that uses columns of tables before the comma";
+                let what = "RIGHT or FULL JOIN after something that uses columns of tables before the comma";
                 return Err(SqlError::unsupported(what));
             }
             if let Some(function) = lateral {
@@ -223,6 +233,51 @@ fn plan_items(
     Ok(all)
 }
 
+/// The same as a `LEFT JOIN LATERAL (…) ON …`, with the condition in the query and `ON true`.
+fn with_condition_within(join: &ast::Join) -> Option<ast::Join> {
+    use ast::JoinOperator as Op;
+    let mut join = join.clone();
+    let (
+        Op::Left(ast::JoinConstraint::On(on)) | Op::LeftOuter(ast::JoinConstraint::On(on)),
+        TableFactor::Derived {
+            lateral: true,
+            alias,
+            ..
+        },
+    ) = (&mut join.join_operator, &mut join.relation)
+    else {
+        return None;
+    };
+    let always = Ast::Value(ast::Value::Boolean(true).into());
+    if *on == always {
+        return None;
+    }
+    let condition = std::mem::replace(on, always);
+    let name = alias.clone().map(|mut alias| {
+        alias.columns.clear();
+        alias
+    });
+    let mut query = blank_query("SELECT * FROM t WHERE true");
+    let SetExpr::Select(select) = &mut *query.body else {
+        unreachable!("it is a SELECT");
+    };
+    select.selection = Some(condition);
+    let mut relation = TableFactor::Derived {
+        lateral: true,
+        subquery: Box::new(query),
+        alias: name,
+        sample: None,
+    };
+    std::mem::swap(&mut relation, &mut join.relation);
+    let TableFactor::Derived { subquery, .. } = &mut join.relation else {
+        unreachable!("it was made here");
+    };
+    if let SetExpr::Select(select) = &mut *subquery.body {
+        select.from[0].relation = relation;
+    }
+    Some(join)
+}
+
 fn dependent_condition() -> SqlError {
     let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
     SqlError::unsupported(what).hint("Compute it in a query in FROM, and join that.")
@@ -256,27 +311,28 @@ fn plan_inner(
     known: &Tables,
     binder: &mut Binder,
 ) -> Result<(Joined, Vec<NamedTable>), SqlError> {
-    let mut add = |relation: &TableFactor, binder: &mut Binder| {
+    let mut add = |relation: &TableFactor, before: Scope, binder: &mut Binder| {
         if let Some(inner) = in_parentheses(relation) {
             return plan_inner(inner, from, known, binder);
         }
-        let (joined, table, lateral) = from.add(relation, Scope::default(), known, binder)?;
+        let (joined, table, lateral) = from.add(relation, before, known, binder)?;
         match lateral {
             None => Ok((joined, vec![table])),
             Some(_) => Err(SqlError::unsupported(
-                "a function that uses columns of tables, after a join in parentheses",
+                "a function or query that uses columns of tables, in a join in parentheses",
             )),
         }
     };
     let (relation, joins) = without_parentheses(item);
     let first = binder.subqueries.len();
-    let (mut joined, tables) = add(relation, binder)?;
+    let (mut joined, tables) = add(relation, Scope::default(), binder)?;
     let mut names = Item {
         tables,
         merged: Vec::new(),
     };
     for join in joins {
-        let (right, tables) = add(&join.relation, binder)?;
+        let before = Scope::new(vec![names.clone()]);
+        let (right, tables) = add(&join.relation, before, binder)?;
         let (kind, on) = plan_join(join, &mut names, tables, binder)?;
         if !names.merged.is_empty() {
             let what = "USING in a join in parentheses";
@@ -319,7 +375,7 @@ impl Lateral {
     ) -> Result<Self, SqlError> {
         if matches!(kind, JoinKind::Right | JoinKind::Full) {
             let message =
-                "a function after RIGHT or FULL JOIN can't use columns of the tables before it";
+                "what comes after RIGHT or FULL JOIN can't use columns of the tables before it";
             return Err(SqlError::new(code::BAD_REFERENCE, message));
         }
         Ok(Self {
@@ -337,7 +393,8 @@ impl Lateral {
         binder: &mut Binder,
     ) -> Result<Joined, SqlError> {
         let is_left = self.kind == JoinKind::Left;
-        if is_left && !matches!(on, None | Some(Expr::Const(Value::Bool(true)))) {
+        let on = on.filter(|e| *e != Expr::Const(Value::Bool(true)));
+        if is_left && on.is_some() {
             let what =
                 "LEFT JOIN with a condition and a function that uses columns of other tables";
             return Err(SqlError::unsupported(what).hint("Only ON true is possible."));
@@ -583,14 +640,16 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
     })
 }
 
-/// Resolves a query in FROM. Also returns its name, if it has one.
+/// Resolves a query in FROM. Also returns its name, if it has one, and an expression with its rows if it uses columns of the
+/// tables before it. After `LATERAL`, it can.
 fn plan_derived(
     from: &TableFactor,
+    before: Scope,
     known: &Tables,
     binder: &mut Binder,
-) -> Result<(Derived, Option<String>), SqlError> {
+) -> Result<(Derived, Option<String>, Option<Expr>), SqlError> {
     let TableFactor::Derived {
-        lateral: false,
+        lateral,
         subquery,
         alias,
         sample: None,
@@ -606,9 +665,15 @@ fn plan_derived(
         names.extend(alias.columns.iter().map(|c| name_of(&c.name)));
     }
     let alias = alias.as_ref().map(|alias| name_of(&alias.name));
-    let select = plan_subquery(subquery, known, binder.params, binder.around)?;
+    let (select, rows) = match lateral {
+        true if before.tables().next().is_some() => binder.bind_lateral(subquery, before)?,
+        _ => {
+            let select = plan_subquery(subquery, known, binder.params, binder.around)?;
+            (select, None)
+        }
+    };
     let name = alias.clone().unwrap_or("unnamed_subquery".into());
-    Ok((Derived::new(name, select, names)?, alias))
+    Ok((Derived::new(name, select, names)?, alias, rows))
 }
 
 /// Finds a table, and the name that its columns can be qualified with.

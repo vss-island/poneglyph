@@ -669,7 +669,7 @@ fn serializable_transactions_are_like_one_after_the_other() {
 }
 
 /// Statements that read `t` in all kinds of ways. The result of each depends on row 2 and on whether there is a row 3.
-const WAYS_TO_READ: [&str; 32] = [
+const WAYS_TO_READ: &[&str] = &[
     "SELECT * FROM t WHERE id IN (2, 3)",
     "SELECT * FROM t WHERE id > 1",
     "SELECT * FROM t WHERE g = 1",
@@ -691,6 +691,8 @@ const WAYS_TO_READ: [&str; 32] = [
     "SELECT * FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = o.id AND n > 15)",
     "SELECT * FROM o WHERE id IN (SELECT id FROM t)",
     "SELECT id, (SELECT count(*) FROM t WHERE t.g = o.id) FROM o",
+    "SELECT * FROM o, LATERAL (SELECT * FROM t WHERE t.id = o.id) x",
+    "SELECT * FROM o LEFT JOIN LATERAL (SELECT max(n) FROM t WHERE t.g = o.id) x ON true",
     "SELECT ARRAY(SELECT n FROM t)",
     "WITH x AS (SELECT * FROM t) SELECT count(*) FROM x",
     "SELECT id FROM o EXCEPT SELECT id FROM t",

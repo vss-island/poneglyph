@@ -64,6 +64,10 @@ pub(crate) enum SetFunction {
     Nothing,
     /// The number of the row that others return, for `WITH ORDINALITY`.
     Position,
+    /// The rows of a [`SubqueryKind::Table`](super::SubqueryKind::Table). It becomes a [`Field`](Self::Field) for each column.
+    Rows,
+    /// The values of this column in such rows.
+    Field(usize),
 }
 
 /// What the functions with a regular expression return.
@@ -115,6 +119,20 @@ impl Computed {
             source: Source::Function {
                 function: SetFunction::Unnest,
                 args,
+                is_numbered: false,
+            },
+        }
+    }
+
+    /// The rows of a query that uses columns of the tables before it. The value of this expression has them.
+    pub fn of_query(name: String, columns: Vec<Column>, rows: Expr) -> Self {
+        Self {
+            name,
+            sequence: None,
+            columns,
+            source: Source::Function {
+                function: SetFunction::Rows,
+                args: vec![rows],
                 is_numbered: false,
             },
         }

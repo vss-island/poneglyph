@@ -61,6 +61,8 @@ pub(super) fn check_series(index: usize) -> Result<(), SqlError> {
 pub(super) enum Items<'a> {
     List(&'a [Value]),
     Position,
+    /// The values of a column of these rows.
+    Field(&'a [Value], usize),
     /// The first number, the step to the next one, how many there are, and what makes a value of one.
     Numbers(i64, i64, usize, fn(i64) -> Value),
     /// Moments whose distance isn't always the same, because it has months.
@@ -94,6 +96,7 @@ impl<'a> Items<'a> {
         Ok(match (function, args) {
             (SetFunction::Position, _) => Self::Position,
             (SetFunction::Unnest, [Value::Array(items)]) => Self::List(items),
+            (SetFunction::Field(column), [Value::Array(rows)]) => Self::Field(rows, column),
             (SetFunction::Series, [Value::Int(first), Value::Int(last), Value::Int(step)]) => {
                 if *step == 0 {
                     let message = "step size cannot equal zero";
@@ -156,7 +159,7 @@ impl<'a> Items<'a> {
 
     pub fn len(&self) -> usize {
         match self {
-            Self::List(items) => items.len(),
+            Self::List(items) | Self::Field(items, _) => items.len(),
             Self::Position => 0,
             Self::Numbers(_, _, count, _) => *count,
             Self::Moments(moments) => moments.len(),
@@ -167,6 +170,10 @@ impl<'a> Items<'a> {
     pub fn get(&self, index: usize) -> Value {
         match self {
             Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
+            Self::Field(rows, column) => match &rows[index] {
+                Value::Array(row) => row[*column].clone(),
+                _ => unreachable!("each of them is a row"),
+            },
             Self::Position => Value::Int(index as i64 + 1),
             Self::Moments(moments) => moments.get(index).cloned().unwrap_or(Value::Null),
             Self::Numbers(first, step, count, make) if index < *count => {

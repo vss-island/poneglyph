@@ -231,6 +231,9 @@ impl Derived {
         let mut calls: Vec<_> = match kind {
             // Each array has its own column.
             SetFunction::Unnest => args.iter().map(|arg| (*kind, vec![*arg])).collect(),
+            SetFunction::Rows => (0..function.columns.len())
+                .map(|index| (SetFunction::Field(index), args.clone()))
+                .collect(),
             _ => vec![(*kind, args)],
         };
         if *is_numbered {

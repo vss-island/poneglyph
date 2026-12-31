@@ -252,7 +252,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT cume_dist() OVER () FROM items",
         "SELECT sum(id) OVER (ORDER BY name RANGE 1 PRECEDING) FROM items",
         "SELECT (SELECT id FROM items FOR UPDATE)",
-        "SELECT id FROM LATERAL (SELECT 1 AS id) t",
         "SELECT 1 FROM items JOIN (sales a JOIN sales b USING (id)) ON true",
         "SELECT 1 FROM items i (a)",
         "VALUES (1) FETCH FIRST 1 ROW ONLY",

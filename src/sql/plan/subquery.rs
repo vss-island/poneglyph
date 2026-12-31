@@ -45,6 +45,10 @@ pub(crate) enum SubqueryKind {
     Rows,
     /// The same in their order, for `ARRAY`.
     Array,
+    /// All rows in their order, as arrays with items of different types. [`SetFunction::Field`] makes a table of them.
+    ///
+    /// [`SetFunction::Field`]: super::SetFunction::Field
+    Table,
 }
 
 /// A query in FROM.

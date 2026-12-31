@@ -24,13 +24,13 @@ statement error (0A000)
 SELECT x.a FROM t x, unnest(ARRAY[x.b]) FOR UPDATE
 
 statement error (0A000)
-SELECT x.a FROM t x, LATERAL (SELECT x.b) y
+SELECT x.a FROM t x, LATERAL (SELECT FROM t WHERE a = x.b) y
 
 statement error (42883)
 SELECT * FROM t(1)
 
 statement error (0A000)
-SELECT x.a FROM t x JOIN LATERAL (SELECT a FROM t) y ON true
+SELECT x.a FROM t z JOIN (t x JOIN LATERAL (SELECT a FROM t WHERE a = x.b) y ON true) ON true
 
 # Subqueries. This sum is one of the rows of the query around it.
 statement error (0A000)

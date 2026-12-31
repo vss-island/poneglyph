@@ -96,12 +96,38 @@ ORDER BY name;
 **What they can't do:**
 
 - One that uses columns of the query around it can't stand in `RETURNING`, in `ON CONFLICT`, or in the `ON` of an outer join, and an
-  aggregate function in it can't be about columns of the query around it alone. `(SELECT accounts.*)` can't name a table of the query
-  around it.
+  aggregate function in it can't be about columns of the query around it alone.
 - An expression with a subquery in `GROUP BY` has to be written in the same way in the rest of the query, also with the same names of
   tables in front of columns.
 
 What a subquery of an `UPDATE` has read isn't checked again at the `COMMIT`, see [Insert, update and delete](changes.md#subqueries-in-changes).
+
+## LATERAL
+
+A query in `FROM` can use the columns of the tables before it if it stands after `LATERAL`. It then has its own rows for each row of these
+tables. This finds the last two entries of every account:
+
+```sql
+SELECT name, last.id, last.amount
+FROM accounts, LATERAL (SELECT id, amount FROM entries WHERE account = accounts.id ORDER BY id DESC LIMIT 2) AS last
+ORDER BY name, last.id;
+```
+
+```text
+ name  | id | amount
+-------+----+--------
+ Alice |  2 |   -120
+ Alice |  4 |    -30
+ Bob   |  3 |     75
+```
+
+- With a comma or `JOIN`, a row for which the query finds nothing is left out. After `LEFT JOIN LATERAL (…) ON true`, it is there with nulls. Any
+  other condition can stand there, too. `RIGHT` and `FULL` are not possible, as in Postgres.
+- It is as fast as a [subquery](#subqueries) with the same condition, and runs in the same way. An index on what it compares, and then on what
+  it sorts by, helps most.
+- The rows that it finds for all rows before it are in memory at the same time.
+- Not possible yet: to use columns of a table in the same parentheses, as in `a LEFT JOIN (b JOIN LATERAL (…) ON true) ON …`.
+- A [function that returns rows](functions.md#functions-that-return-rows) can use the tables before it also without `LATERAL`.
 
 ## WITH
 

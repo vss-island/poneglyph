@@ -1,0 +1,393 @@
+# Queries in FROM that use columns of the tables before them.
+
+statement ok
+CREATE TABLE shops (id int PRIMARY KEY, n int, s text)
+
+statement ok
+CREATE TABLE sales (id int PRIMARY KEY, shop int, v numeric, t text)
+
+statement ok
+INSERT INTO shops VALUES (1,2,'x'),(2,0,'y'),(3,5,'x'),(4,null,'z'),(5,1,'y'),(6,3,'w'),(7,2,'x')
+
+statement ok
+INSERT INTO sales SELECT i, i % 6 + 1, i * 1.5, 't' || i % 3 FROM generate_series(1, 20) i
+
+# The last ones of each.
+query IIT
+SELECT shops.id, q.id, q.v FROM shops, LATERAL (SELECT * FROM sales WHERE shop = shops.id ORDER BY id DESC LIMIT 2) q ORDER BY 1, 2
+----
+1 12 18.0
+1 18 27.0
+2 13 19.5
+2 19 28.5
+3 14 21.0
+3 20 30.0
+4 9 13.5
+4 15 22.5
+5 10 15.0
+5 16 24.0
+6 11 16.5
+6 17 25.5
+
+# Each row has its own limit.
+query II
+SELECT shops.id, q.id FROM shops LEFT JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id ORDER BY id DESC LIMIT shops.n) q ON true ORDER BY 1, 2
+----
+1 12
+1 18
+2 NULL
+3 2
+3 8
+3 14
+3 20
+4 3
+4 9
+4 15
+5 16
+6 5
+6 11
+6 17
+7 NULL
+
+query IIT
+SELECT shops.id, q.* FROM shops CROSS JOIN LATERAL (SELECT count(*) c, sum(v) s FROM sales WHERE shop = shops.id) q ORDER BY 1
+----
+1 3 54.0
+2 4 60.0
+3 4 66.0
+4 3 40.5
+5 3 45.0
+6 3 49.5
+7 0 NULL
+
+query II
+SELECT shops.id, q.* FROM shops LEFT JOIN LATERAL (SELECT count(*) c FROM sales WHERE shop = shops.id HAVING count(*) > 3) q ON true ORDER BY 1
+----
+1 NULL
+2 4
+3 4
+4 NULL
+5 NULL
+6 NULL
+7 NULL
+
+# One can use those before it.
+query III
+SELECT shops.id, q.y, r.z FROM shops, LATERAL (SELECT shops.id + 1) q(y), LATERAL (SELECT q.y * shops.n) r(z) ORDER BY 1
+----
+1 2 4
+2 3 0
+3 4 20
+4 5 NULL
+5 6 6
+6 7 21
+7 8 16
+
+query II
+SELECT shops.id, k FROM shops, LATERAL (VALUES (shops.id), (shops.n)) v(k) WHERE shops.id < 5 ORDER BY 1, 2
+----
+1 1
+1 2
+2 0
+2 2
+3 3
+3 5
+4 4
+4 NULL
+
+query III
+SELECT shops.id, g, q.x FROM shops, generate_series(1, shops.n) g, LATERAL (SELECT g * shops.id x) q WHERE shops.id < 4 ORDER BY 1, 2
+----
+1 1 1
+1 2 2
+3 1 3
+3 2 6
+3 3 9
+3 4 12
+3 5 15
+
+query II
+SELECT shops.id, g FROM shops, LATERAL (SELECT shops.n + 1 m) q, generate_series(1, q.m) g WHERE shops.id < 4 ORDER BY 1, 2
+----
+1 1
+1 2
+1 3
+2 1
+3 1
+3 2
+3 3
+3 4
+3 5
+3 6
+
+query IIT
+SELECT q.* FROM shops, LATERAL (SELECT shops.*) q ORDER BY 1 LIMIT 2
+----
+1 2 x
+2 0 y
+
+# Conditions of joins.
+query II
+SELECT shops.id, q.id FROM shops LEFT JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON q.v > 20 ORDER BY 1, 2
+----
+1 18
+2 19
+3 14
+3 20
+4 15
+5 16
+6 17
+7 NULL
+
+query II
+SELECT shops.id, q.id FROM shops LEFT JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON q.v > 20 AND shops.n > 1 ORDER BY 1, 2
+----
+1 18
+2 NULL
+3 14
+3 20
+4 NULL
+5 NULL
+6 17
+7 NULL
+
+query II
+SELECT shops.id, i FROM shops LEFT JOIN LATERAL (SELECT id, v FROM sales WHERE shop = shops.id) q(i, w) ON w > 20 ORDER BY 1, 2
+----
+1 18
+2 19
+3 14
+3 20
+4 15
+5 16
+6 17
+7 NULL
+
+query II
+SELECT shops.id, q.id FROM shops JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON q.v > 20 ORDER BY 1, 2
+----
+1 18
+2 19
+3 14
+3 20
+4 15
+5 16
+6 17
+
+query IT
+SELECT id, q.v FROM shops JOIN LATERAL (SELECT * FROM sales WHERE shop > shops.id) q USING (id) ORDER BY 1
+----
+1 1.5
+2 3.0
+3 4.5
+4 6.0
+5 7.5
+
+query II
+SELECT shops.id, q.id FROM shops LEFT JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON q.v > (SELECT avg(v) FROM sales WHERE shop = shops.id) ORDER BY 1, 2
+----
+1 18
+2 13
+2 19
+3 14
+3 20
+4 15
+5 16
+6 17
+7 NULL
+
+query IIT
+SELECT x.id, q.c, r.d FROM shops x LEFT JOIN LATERAL (SELECT id c FROM sales WHERE shop = x.id ORDER BY id LIMIT 1) q ON true LEFT JOIN LATERAL (SELECT t d FROM sales WHERE id = q.c) r ON r.d <> 't1' ORDER BY 1
+----
+1 6 t0
+2 1 NULL
+3 2 t2
+4 3 t0
+5 4 NULL
+6 5 t2
+7 NULL NULL
+
+statement error (42P10)
+SELECT shops.id FROM shops RIGHT JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON true
+
+statement error (42P10)
+SELECT shops.id FROM shops FULL JOIN LATERAL (SELECT * FROM sales WHERE shop = shops.id) q ON true
+
+statement error (42P01)
+SELECT shops.id FROM shops, (SELECT shops.id) q
+
+query I
+SELECT * FROM LATERAL (SELECT 1 a) q
+----
+1
+
+# All kinds of queries can stand there.
+query ITI
+SELECT shops.id, q.r, q.rn FROM shops, LATERAL (SELECT v r, row_number() OVER (ORDER BY v DESC) rn FROM sales WHERE shop = shops.id) q WHERE rn = 1 ORDER BY 1
+----
+1 27.0 1
+2 28.5 1
+3 30.0 1
+4 22.5 1
+5 24.0 1
+6 25.5 1
+
+query IT
+SELECT shops.id, q.t FROM shops, LATERAL (SELECT DISTINCT t FROM sales WHERE shop = shops.id) q ORDER BY 1, 2
+----
+1 t0
+2 t1
+3 t2
+4 t0
+5 t1
+6 t2
+
+query II
+SELECT shops.id, q.u FROM shops, LATERAL (SELECT id u FROM sales WHERE shop = shops.id AND id < 9 UNION SELECT shops.n) q ORDER BY 1, 2
+----
+1 2
+1 6
+2 0
+2 1
+2 7
+3 2
+3 5
+3 8
+4 3
+4 NULL
+5 1
+5 4
+6 3
+6 5
+7 2
+
+query IT
+SELECT shops.id, q.x FROM shops, LATERAL (WITH z AS (SELECT v FROM sales WHERE shop = shops.id) SELECT max(v) x FROM z) q ORDER BY 1
+----
+1 27.0
+2 28.5
+3 30.0
+4 22.5
+5 24.0
+6 25.5
+7 NULL
+
+query II
+SELECT shops.id, q.x FROM shops, LATERAL (WITH RECURSIVE z(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM z WHERE i < shops.n) SELECT sum(i) x FROM z) q ORDER BY 1
+----
+1 3
+2 1
+3 15
+4 1
+5 1
+6 6
+7 3
+
+query III
+SELECT shops.id, q.id, r.id FROM shops, LATERAL (SELECT id, t FROM sales WHERE shop = shops.id ORDER BY id LIMIT 2) q, LATERAL (SELECT id FROM sales WHERE t = q.t AND id > q.id ORDER BY id LIMIT 1) r ORDER BY 1, 2
+----
+1 6 9
+1 12 15
+2 1 4
+2 7 10
+3 2 5
+3 8 11
+4 3 6
+4 9 12
+5 4 7
+5 10 13
+6 5 8
+6 11 14
+
+# It can be within others.
+query I
+SELECT id FROM shops WHERE EXISTS (SELECT 1 FROM sales, LATERAL (SELECT sales.v * shops.n AS w) q WHERE w > 40 AND shop = shops.id) ORDER BY 1
+----
+1
+3
+6
+
+query IT
+SELECT shops.id, (SELECT max(x) FROM LATERAL (SELECT sales.v + shops.id AS x FROM sales WHERE shop = shops.id) q) m FROM shops ORDER BY 1
+----
+1 28.0
+2 30.5
+3 33.0
+4 26.5
+5 29.0
+6 31.5
+7 NULL
+
+query TII
+SELECT q.t, count(*), sum(shops.id) FROM shops JOIN LATERAL (SELECT t FROM sales WHERE shop = shops.id AND id > shops.n) q ON true GROUP BY q.t ORDER BY 1
+----
+t0 3 3
+t1 7 23
+t2 6 27
+
+# Only the rows that are needed can fail.
+statement error (22012)
+SELECT shops.id, q.x FROM shops, LATERAL (SELECT 1 / (shops.id - 1) x) q ORDER BY 1
+
+query II
+SELECT shops.id, q.x FROM shops, LATERAL (SELECT 6 / (shops.id - 1) x) q WHERE shops.id > 5 ORDER BY 1
+----
+6 1
+7 1
+
+statement ok
+CREATE VIEW cheapest AS SELECT shops.id, q.v FROM shops LEFT JOIN LATERAL (SELECT v FROM sales WHERE shop = shops.id ORDER BY v LIMIT 1) q ON true
+
+query IT
+SELECT * FROM cheapest ORDER BY id
+----
+1 9.0
+2 1.5
+3 3.0
+4 4.5
+5 6.0
+6 7.5
+7 NULL
+
+statement ok
+PREPARE later (int) AS SELECT shops.id, q.id FROM shops, LATERAL (SELECT id FROM sales WHERE shop = shops.id AND id > $1 ORDER BY id LIMIT 1) q ORDER BY 1
+
+query II
+EXECUTE later(10)
+----
+1 12
+2 13
+3 14
+4 15
+5 16
+6 11
+
+statement ok
+CREATE INDEX sales_of_shop ON sales (shop, id)
+
+query IIT
+SELECT shops.id, q.id, q.v FROM shops, LATERAL (SELECT * FROM sales WHERE shop = shops.id ORDER BY id DESC LIMIT 1) q ORDER BY 1, 2
+----
+1 18 27.0
+2 19 28.5
+3 20 30.0
+4 15 22.5
+5 16 24.0
+6 17 25.5
+
+# Changes.
+query T
+UPDATE shops SET s = q.t FROM sales, LATERAL (SELECT sales.t || sales.shop AS t) q WHERE sales.id = shops.id AND shops.id < 4 RETURNING s
+----
+t12
+t23
+t04
+
+statement ok
+INSERT INTO sales SELECT 100 + shops.id, q.c, 0, 'n' FROM shops, LATERAL (SELECT count(*)::int c FROM sales WHERE shop = shops.id) q WHERE shops.id < 3
+
+query IITT
+SELECT * FROM sales WHERE id >= 100 ORDER BY id
+----
+101 3 0 n
+102 4 0 n

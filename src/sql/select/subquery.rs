@@ -361,6 +361,10 @@ pub(super) fn to_answer(
         Err(e) if is_of_values(&e) => return Ok(Answer::Failed(Box::new(e))),
         rows => rows?,
     };
+    if kind == SubqueryKind::Table {
+        let rows = rows.into_iter().map(|row| Value::Array(row.into()));
+        return Ok(Answer::Value(Value::Array(rows.collect())));
+    }
     let mut values = rows.into_iter().map(|mut row| row.pop());
     Ok(match kind {
         SubqueryKind::Exists => Answer::Value(Value::Bool(values.next().is_some())),
@@ -378,6 +382,7 @@ pub(super) fn to_answer(
         SubqueryKind::Set => Answer::Set(Arc::new(values.flatten().collect())),
         SubqueryKind::Rows => Answer::Set(Arc::new(ValueSet::of_rows(values.flatten()))),
         SubqueryKind::Array => Answer::Value(Value::array(values.flatten().collect())?),
+        SubqueryKind::Table => unreachable!("it was made above"),
     })
 }
 
@@ -387,7 +392,7 @@ impl SubqueryKind {
         match self {
             Self::Value => Some(2),
             Self::Exists => Some(1),
-            Self::Set | Self::Rows | Self::Array => None,
+            Self::Set | Self::Rows | Self::Array | Self::Table => None,
         }
     }
 }

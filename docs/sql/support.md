@@ -35,7 +35,7 @@ into the box to search this page.
 | `COPY … FROM STDIN`, `TO STDOUT` | Mostly | Text, CSV and binary, but no files on the server. See [Load and save many rows](../guides/load-data.md) |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
 | `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING`, `NATURAL` or commas, also in parentheses |
-| `LATERAL` | Partly | For [functions that return rows](functions.md#functions-that-return-rows), not for queries |
+| `LATERAL` | Yes | Not with a table in the same parentheses. See [LATERAL](queries.md#lateral) |
 | Subqueries: values, `IN`, `EXISTS`, `FROM` | Yes | Also with columns of the query around them. See [Queries](queries.md#subqueries) |
 | `WITH` | Yes | |
 | `WITH RECURSIVE` | Mostly | A query can't read a later one. No `SEARCH` or `CYCLE`. See [Queries](queries.md#with-recursive) |
