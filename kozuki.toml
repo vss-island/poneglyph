@@ -4,6 +4,7 @@ repo = "https://github.com/vss-island/poneglyph"
 source = "docs"
 out = "target/docs"
 theme = "docs/theme.blood"
+address = "https://vsslog.dev/poneglyph/"
 base = "/poneglyph/"
 logo = "images/symbol.svg"
 
