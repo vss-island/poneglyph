@@ -7,7 +7,7 @@
 //!
 //! None of this is on disk. Reads don't survive a restart either.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_set};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -76,8 +76,11 @@ impl Drop for Pin {
 pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
     changes: BTreeMap<(Time, RowKey), Row>,
-    /// The same keys the other way round.
-    times: BTreeSet<(InStore, Time)>,
+    /// The same keys the other way round, those that were noted first at the front. Most reads are only about the last
+    /// changes, so they need only the last part. And a small set stays in the caches of the CPU, where a large one wouldn't.
+    parts: VecDeque<Part>,
+    /// What is left of a part that isn't needed any more. To free all of it at once would keep the shard waiting.
+    unneeded: btree_set::IntoIter<(InStore, Time)>,
     /// The latest posting time of a change that is not in `changes`.
     forgotten: Time,
     size: usize,
@@ -85,6 +88,19 @@ pub(crate) struct OldRows {
     /// How many times as much it can be while somebody needs them.
     pinned: usize,
 }
+
+/// The keys of some changes that were noted one after another.
+#[derive(Default)]
+struct Part {
+    /// Some of these changes can be forgotten already.
+    times: BTreeSet<(InStore, Time)>,
+    latest: Time,
+    /// Roughly the memory that they take.
+    size: usize,
+}
+
+/// How many changes a [`Part`] has, unless their keys are long.
+const PART: usize = if cfg!(test) { 3 } else { 1 << 14 };
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -128,7 +144,8 @@ impl OldRows {
     pub fn new(max_size: usize, forgotten: Time) -> Self {
         Self {
             changes: BTreeMap::new(),
-            times: BTreeSet::new(),
+            parts: VecDeque::new(),
+            unneeded: BTreeSet::new().into_iter(),
             forgotten,
             size: 0,
             max_size,
@@ -139,15 +156,41 @@ impl OldRows {
     /// Notes that `row` was replaced or deleted at a time.
     pub fn add(&mut self, key: &RowKey, row: Row, at: Time) {
         self.size += size(key, &row);
-        self.times.insert((in_store(key), at));
+        // A part keeps the keys of changes that are forgotten until all of its changes are, so it can't be large.
+        let is_full = |part: &Part| part.times.len() >= PART || part.size >= self.max_size / 4;
+        if self.parts.back().is_none_or(is_full) {
+            self.parts.push_back(Part::default());
+        }
+        if let Some(part) = self.parts.back_mut() {
+            part.times.insert((in_store(key), at));
+            part.latest = part.latest.max(at);
+            part.size += key_size(key);
+        }
         self.changes.insert((at, key.clone()), row);
         while self.size > self.limit()
             && let Some(((at, key), row)) = self.changes.pop_first()
         {
             self.size -= size(&key, &row);
-            self.times.remove(&(in_store(&key), at));
             self.forgotten = self.forgotten.max(at);
         }
+        // Two for each new one, so there is mostly nothing left when the next part isn't needed any more.
+        self.unneeded.by_ref().take(2).for_each(drop);
+        let first = self.changes.first_key_value().map(|((at, _), _)| *at);
+        let is_unneeded = |part: &Part| first.is_none_or(|first| part.latest < first);
+        // Two parts, because this change can have begun one. And those that are noted late can be forgotten before the ones
+        // in the parts in front of theirs.
+        for _ in 0..2 {
+            if let Some(unneeded) = self.parts.iter().position(is_unneeded)
+                && let Some(part) = self.parts.remove(unneeded)
+            {
+                self.unneeded = part.times.into_iter();
+            }
+        }
+    }
+
+    /// The parts that can have changes after a time.
+    fn parts_after(&self, at: Time) -> impl Iterator<Item = &Part> {
+        self.parts.iter().filter(move |part| part.latest > at)
     }
 
     /// How much it keeps. The first change is needed if somebody reads as of a time before it.
@@ -174,8 +217,11 @@ impl OldRows {
     ) -> Option<Row> {
         let from = (in_store(key), at.checked_next()?);
         let to = (in_store(key), Time::MAX);
-        let times = self.times.range(from..=to).map(|(_, time)| *time);
-        for time in times.collect::<Vec<_>>() {
+        let parts = self.parts_after(at);
+        let times = parts.flat_map(|part| part.times.range(&from..=&to));
+        let mut times: Vec<_> = times.map(|(_, time)| *time).collect();
+        times.sort_unstable();
+        for time in times {
             // It can be forgotten when this makes room.
             let Some(old) = self.changes.get_mut(&(time, key.clone())) else {
                 continue;
@@ -244,9 +290,10 @@ impl OldRows {
     }
 
     /// The first key in a range of a table, or the last one if it goes backwards, whose row has changed
-    /// at any time that is still known.
+    /// after a time. It can also be one that has only changed before.
     pub fn next_key(
         &self,
+        at: Time,
         table: TableNumber,
         range: &RowRange,
         direction: Direction,
@@ -259,10 +306,11 @@ impl OldRows {
             Some(end) => from(table, end),
             None => from(table.next(), &[]),
         };
-        let mut times = self.times.range(from(table, &range.start)..end);
+        let start = from(table, &range.start);
+        let ranges = (self.parts_after(at)).map(|part| part.times.range(&start..&end));
         let (key, _) = match direction {
-            Direction::Ascending => times.next(),
-            Direction::Descending => times.next_back(),
+            Direction::Ascending => ranges.filter_map(|mut times| times.next()).min(),
+            Direction::Descending => ranges.filter_map(|mut times| times.next_back()).max(),
         }?;
         Some(row_key(key))
     }
@@ -270,18 +318,21 @@ impl OldRows {
     /// The row that was there at a time, if it has changed since.
     pub fn row_at(&self, key: &RowKey, at: Time) -> Option<&Row> {
         let from = (in_store(key), at.checked_next()?);
-        let (found, changed_at) = self.times.range(from..).next()?;
-        if *found != in_store(key) {
-            return None;
-        }
-        let row = &self.changes[&(*changed_at, key.clone())];
+        let times = (self.parts_after(at)).filter_map(|part| part.times.range(&from..).next());
+        let times = times.filter(|(found, _)| *found == from.0);
+        let changed_at = times.map(|(_, changed_at)| *changed_at).min()?;
+        let row = self.changes.get(&(changed_at, key.clone()))?;
         (row.posted_at <= at).then_some(row)
     }
 }
 
 /// Roughly the memory that an entry takes.
 fn size(key: &RowKey, row: &Row) -> usize {
-    200 + key.key.len() + row.value.len()
+    key_size(key) + row.value.len()
+}
+
+fn key_size(key: &RowKey) -> usize {
+    200 + key.key.len()
 }
 
 #[cfg(test)]
@@ -354,7 +405,7 @@ mod tests {
             let (start, end) = (start.into(), end.map(<[u8]>::to_vec));
             let mut range = RowRange { start, end };
             let mut keys = Vec::new();
-            while let Some(key) = old.next_key(TableNumber::new(1), &range, direction) {
+            while let Some(key) = old.next_key(t(0), TableNumber::new(1), &range, direction) {
                 range = range.beyond(&key.key, direction);
                 keys.push(key);
             }
@@ -390,6 +441,85 @@ mod tests {
         assert!(old.reach_back_to(t(3)) && !old.reach_back_to(t(2)));
     }
 
+    /// Many changes of a few rows, some of them noted late, against a plain list of them.
+    #[test]
+    fn parts_find_the_same_as_a_list() {
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for max_size in [3_000, 1 << 20] {
+            let mut old = OldRows::new(max_size, t(0));
+            let mut all = BTreeMap::<(RowKey, u64), Row>::new();
+            for step in 1..400u64 {
+                let key = key(1, random(12) as u8);
+                let at = (10 * step).saturating_sub(random(3) * random(40)) + 1;
+                if t(at) > old.forgotten && !all.contains_key(&(key.clone(), at)) {
+                    let mut before = all.range((key.clone(), 0)..(key.clone(), at));
+                    // Every third one was inserted again a moment before.
+                    let posted_at = match before.next_back() {
+                        Some(((_, before), _)) if random(3) > 0 => *before,
+                        _ => at - 1,
+                    };
+                    old.add(&key, row(posted_at), t(at));
+                    all.insert((key, at), row(posted_at));
+                }
+                let at = old.forgotten.get() + random(10 * step + 1);
+                let there = |key: &RowKey| {
+                    let mut later = all.range((key.clone(), at + 1)..=(key.clone(), u64::MAX));
+                    let (_, row) = later.next()?;
+                    (row.posted_at <= t(at)).then_some(row)
+                };
+                let mut range = RowRange {
+                    start: Vec::new(),
+                    end: None,
+                };
+                let direction = match random(2) {
+                    0 => Direction::Ascending,
+                    _ => Direction::Descending,
+                };
+                let mut found = Vec::new();
+                while let Some(key) = old.next_key(t(at), TableNumber::new(1), &range, direction) {
+                    range = range.beyond(&key.key, direction);
+                    found.push(key);
+                }
+                if direction == Direction::Descending {
+                    found.reverse();
+                }
+                assert!(found.is_sorted_by_key(|key| key.key[0]));
+                for name in 0..12 {
+                    let key = self::key(1, name);
+                    assert_eq!(old.row_at(&key, t(at)), there(&key), "{key:?} at {at}");
+                    assert!(there(&key).is_none() || found.contains(&key));
+                }
+            }
+            assert_eq!(old.forgotten > t(0), max_size == 3_000);
+        }
+    }
+
+    #[test]
+    fn forgotten_keys_take_little_memory() {
+        // Each long key has a part of its own, which goes with it.
+        let mut old = OldRows::new(20_000, t(0));
+        for at in 1..20 {
+            let mut key = key(1, at as u8);
+            key.key = vec![at as u8; 10_000].into();
+            old.add(&key, row(at - 1), t(at));
+            let noted: usize = old.parts.iter().map(|part| part.times.len()).sum();
+            assert_eq!(noted, old.changes.len());
+        }
+        // Many that are noted late, behind some that stay.
+        let mut old = OldRows::new(1_000, t(0));
+        for at in (1_000..1_003).chain(1..100) {
+            old.add(&key(1, 1), row(at - 1), t(at));
+            assert!(old.parts.len() <= 4, "{} parts", old.parts.len());
+        }
+        assert_eq!(old.row_at(&key(1, 1), t(1_001)), Some(&row(1_001)));
+    }
+
     #[test]
     fn the_oldest_changes_go_first() {
         let mut old = OldRows::new(1_000, t(0));
@@ -398,7 +528,8 @@ mod tests {
         for at in 2..100 {
             old.add(&key(1, 1), row(at - 1), t(at));
         }
-        assert!(old.changes.len() == old.times.len() && (2..=5).contains(&old.changes.len()));
+        let noted: usize = old.parts.iter().map(|part| part.times.len()).sum();
+        assert!(noted < old.changes.len() + PART && (2..=5).contains(&old.changes.len()));
         assert!(old.reach_back_to(t(98)) && !old.reach_back_to(t(90)));
         assert_eq!(old.row_at(&key(1, 1), t(98)), Some(&row(98)));
         // Those that somebody needs can stay longer, except for older ones. Other tests can have pins too.
@@ -412,5 +543,10 @@ mod tests {
         old.max_size = 0;
         old.add(&key(1, 1), row(103), t(104));
         assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == t(104));
+        // Each new one has a part, and frees two.
+        for at in 105..125 {
+            old.add(&key(1, 1), row(at - 1), t(at));
+        }
+        assert!(old.parts.is_empty());
     }
 }

@@ -132,13 +132,18 @@ pub(super) fn is_in_statement() -> bool {
 }
 
 /// Runs a statement that can be ended.
-pub(super) async fn with<T>(interrupt: Interrupt, statement: impl Future<Output = T>) -> T {
-    CURRENT.scope(Some(interrupt), statement).await
+///
+/// An `async fn` would have room for `statement` twice: as an argument, and while it waits for it.
+pub(super) fn with<T>(
+    interrupt: Interrupt,
+    statement: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    CURRENT.scope(Some(interrupt), statement)
 }
 
 /// Runs something to its end, whatever happens to the statement. It puts things in order after an error.
-pub(super) async fn to_the_end<T>(work: impl Future<Output = T>) -> T {
-    CURRENT.scope(None, work).await
+pub(super) fn to_the_end<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    CURRENT.scope(None, work)
 }
 
 /// For a loop with many quick steps.

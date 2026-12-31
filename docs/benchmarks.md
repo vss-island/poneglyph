@@ -50,6 +50,25 @@ than that between two runs.
 Before both, an `UPDATE` failed if somebody else had changed the row since it was read, and clients had to send each
 transfer of `busy-random-ids` about five times. Now no transfer is sent again.
 
+### Clients on other CPUs
+
+Above, clients and server share all four CPUs. Then the system can keep a client and its part of the server on the same CPU, where
+one wakes up the other in no time. How often that happens decides much of the result: searches by key with 16 to 40 clients went up and down
+between 159,000 and 220,000 per second in Poneglyph. Clients on machines of their own never have that. So here the
+server has two of the CPUs, and `pgbench -M prepared` the other two. There still is no real network. Statements or payments per second,
+Postgres / **Poneglyph**, by turns, as the middle one of three runs of two seconds, measured on 2026-12-31:
+
+| | 1 client | 4 clients | 8 clients | 32 clients | 90 clients |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Payments, sent statement by statement | 3,400 / **3,400** | 8,600 / **8,300** | 10,900 / **10,600** | 10,400 / **14,900** | 9,300 / **16,900** |
+| `SELECT … WHERE id = $1`, by the primary key | 23,800 / **24,400** | 70,600 / **73,700** | 81,600 / **94,200** | 74,000 / **105,700** | 59,000 / **112,600** |
+| `SELECT … WHERE ref = $1`, by an index | 24,300 / **22,700** | 69,200 / **65,100** | 80,100 / **80,700** | 73,700 / **81,900** | |
+| `UPDATE … WHERE id = $1`, of 2,000 rows | 10,300 / **9,800** | 21,900 / **21,600** | 28,400 / **27,000** | 33,300 / **46,900** | |
+
+So up to 8 clients both are about as fast: Postgres is up to 7% ahead in most lines, and Poneglyph by 15% in searches by the primary
+key with 8. With 32 clients Poneglyph is 11% to 43% ahead, and with 90, in the two lines that were measured, 82% and 91%. Runs this short
+differ from each other, so a few percent mean nothing.
+
 ### Without looking first
 
 An `UPDATE` that names the complete keys of its rows isn't read before the commit any more, and a statement that differs
@@ -161,6 +180,11 @@ Searches by the primary key became 7% to 14% faster, and those by an index staye
 
 These numbers were taken with a faster hash function for the keys of rows. It was given up again, because a client that finds
 out its secrets could choose keys that collide and stall a shard. That costs up to 3% of the batches and of `COPY`.
+
+Two more changes came after that. The old versions of rows, which reads of a moment ago need, are now noted in several small lists
+instead of one that no longer fits into the caches of the CPU. By turns, that gave 2% to 4% more payments with 4 to 32 clients. And each
+prepared statement began with a copy of 29 KB of memory, now 5 KB. That made no difference that could be measured, but a connection
+takes 12 KB for its state instead of 46.
 
 ### Totals that may not be there yet
 
