@@ -779,6 +779,9 @@ fn merge_groups(
         // As without GROUP BY, there is always a group for all rows.
         let mut key = vec![Value::Null; grouping.keys.len() - 1];
         key.push(Value::Int(number as i64));
+        if let Some(memory) = memory {
+            memory.grow(size_of_group(&key, grouping.aggregates.len()))?;
+        }
         let totals = grouping.aggregates.iter().map(Total::new).collect();
         parts.push(Groups::from_iter([(key, totals)]));
     }
