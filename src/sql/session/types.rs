@@ -108,6 +108,16 @@ impl Open {
             if !has(&table.columns, new) {
                 continue;
             }
+            // It can have the name as a text, and no row is written again.
+            let mut read = table.generated().flat_map(|(_, g)| &g.reads);
+            if matches!(change, TypeChange::RenameLabel { .. })
+                && read.any(|index| has(&table.columns[*index..=*index], new))
+            {
+                let what =
+                    "renaming a value that a generated column or an index can have as a text";
+                return Err(SqlError::unsupported(what)
+                    .hint(format!("It is one of the table \"{}\".", table.name)));
+            }
             let mut table = Table::clone(table);
             new.renew(&mut table.columns);
             let definition = table.encode();
@@ -216,13 +226,23 @@ impl Open {
                     });
                 }
             }
-            let columns = table.columns.iter().filter(|column| is_used(column));
+            let mut columns = Vec::new();
+            for column in &table.columns {
+                let names_it = match column.generated().filter(|_| !column.is_dropped()) {
+                    Some(generated) => names_a_type(&generated.sql, names)?,
+                    None => false,
+                };
+                if names_it || is_used(column) {
+                    columns.push(column);
+                }
+            }
             let drop = |column: &Column| TableChange::DropColumn {
                 name: column.name.clone(),
-                if_exists: false,
+                // It can be gone already, together with another one that it was worked out from.
+                if_exists: true,
                 cascade: true,
             };
-            changes.extend(columns.map(drop));
+            changes.extend(columns.into_iter().map(drop));
             if !changes.is_empty() {
                 let alter = AlterPlan::Table {
                     name: table.name.clone(),

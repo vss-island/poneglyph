@@ -361,7 +361,7 @@ impl Open {
                 };
                 new[*index] = table.check(*index, value)?;
             }
-            table.check_row(&new)?;
+            table.finish_row(&mut new)?;
             row.new = Some(new);
         }
         Ok(())

@@ -98,7 +98,7 @@ struct Reads {
 }
 
 impl Reads {
-    fn new(select: &Select, columns: usize) -> Self {
+    fn new(select: &Select, table: &Table, columns: usize) -> Self {
         let mark = |found: &mut dyn Iterator<Item = &Expr>| {
             let mut reads = vec![false; columns];
             for index in found.flat_map(Expr::columns) {
@@ -107,6 +107,7 @@ impl Reads {
                     *is_read = true;
                 }
             }
+            table.mark_needed(&mut reads);
             reads
         };
         let mut of_filter = mark(&mut select.filter.iter());
@@ -201,7 +202,7 @@ impl<S: Deref<Target = Select>> Part<S> {
         let columns = table.columns.len() - usize::from(table.shows_time);
         let reads = self
             .reads
-            .get_or_insert_with(|| Reads::new(&self.select, columns));
+            .get_or_insert_with(|| Reads::new(&self.select, table, columns));
         let damaged = || {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)

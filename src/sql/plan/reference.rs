@@ -91,6 +91,26 @@ pub(super) fn plan_references(
             })
         });
         let columns = indexes.collect::<Result<Vec<_>, _>>()?;
+        if columns
+            .iter()
+            .any(|i| table.columns[*i].generated().is_some())
+        {
+            let bad = |action: &Action| matches!(action, Action::SetNull | Action::SetDefault);
+            let what = match (
+                bad(&on_delete),
+                bad(&on_update) || on_update == Action::Cascade,
+            ) {
+                (_, true) => Some("UPDATE"),
+                (true, _) => Some("DELETE"),
+                _ => None,
+            };
+            if let Some(what) = what {
+                let message = format!(
+                    "invalid ON {what} action for foreign key constraint containing generated column"
+                );
+                return Err(SqlError::new(code::SYNTAX, message));
+            }
+        }
         let other = catalog.resolve_beside(schema.as_deref(), &other, &table.name);
         if table.name.is_temporary() != other.is_temporary() {
             let kind = match table.name.is_temporary() {

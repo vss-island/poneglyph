@@ -468,8 +468,13 @@ impl System {
                         table.set(&mut row, "identity_cycle", text("YES"));
                     }
                 } else if let Some(default) = &column.default {
-                    let sql = self.default_sql(of, index, default);
-                    table.set(&mut row, "column_default", text(&sql));
+                    let sql = text(&self.default_sql(of, index, default));
+                    if column.generated().is_some() {
+                        table.set(&mut row, "is_generated", text("ALWAYS"));
+                        table.set(&mut row, "generation_expression", sql);
+                    } else {
+                        table.set(&mut row, "column_default", sql);
+                    }
                 }
                 rows.push(row);
             }

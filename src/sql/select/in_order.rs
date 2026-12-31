@@ -213,6 +213,7 @@ impl<'s> Counted<'s> {
         for column in filter.iter().chain(&fallible).flat_map(|e| e.columns()) {
             *reads.get_mut(column)? = true;
         }
+        table.mark_needed(&mut reads);
         let covering = match index.filter(|_| filter.is_some() || !fallible.is_empty()) {
             Some(index) => {
                 let needed = Select {

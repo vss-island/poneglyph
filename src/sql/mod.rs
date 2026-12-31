@@ -19,6 +19,7 @@ mod expr;
 pub(crate) mod float;
 mod format;
 mod functions;
+mod generated;
 mod helpers;
 mod insert;
 pub(crate) mod interrupt;

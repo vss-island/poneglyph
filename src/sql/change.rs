@@ -77,7 +77,11 @@ pub(crate) fn find_quickly(
 ) -> Option<Result<Vec<Found>, SqlError>> {
     // The new row is checked here too.
     let mut checks = change.table.checks.iter();
-    if change.is_joined() || checks.any(|check| check.condition.can_take_long()) {
+    let mut generated = change.table.generated();
+    if change.is_joined()
+        || checks.any(|check| check.condition.can_take_long())
+        || generated.any(|(_, generated)| generated.value.can_take_long())
+    {
         return None;
     }
     let rows = select::run_by_key(db, &change.rows, params, now, own)?;
@@ -98,7 +102,7 @@ fn found_in(change: &Change, rows: Vec<Vec<Value>>) -> Result<Vec<Found>, SqlErr
             for (index, value) in targets.iter().zip(&mut values) {
                 new[*index] = change.table.check(*index, value)?;
             }
-            change.table.check_row(new)?;
+            change.table.finish_row(new)?;
         }
         Ok(Found {
             old,
@@ -226,6 +230,11 @@ impl Step {
     pub fn needs_session(&self) -> bool {
         let values = self.set.iter().flatten().map(|(_, value)| value);
         let checks = self.table.checks.iter().map(|check| &check.condition);
+        let generated = self
+            .table
+            .generated()
+            .map(|(_, generated)| &generated.value);
+        let checks = checks.chain(generated);
         let mut exprs = self.filter.iter().chain(values).chain(checks);
         exprs.any(|e| e.looks_up() || e.can_take_long())
     }
@@ -254,10 +263,13 @@ impl Step {
         values + self.work_of_checks(new)
     }
 
-    /// The work of looking whether a row meets the conditions of its table.
+    /// The work of looking whether a row meets the conditions of its table, and of working out its other columns.
     pub(super) fn work_of_checks(&self, new: &[Value]) -> usize {
+        let generated = self.table.generated();
+        let generated = generated.flat_map(|(_, generated)| generated.value.columns());
         let read = self.table.checks.iter().flat_map(|check| &check.reads);
-        read.filter_map(|index| new.get(*index)).map(length).sum()
+        let read = read.copied().chain(generated);
+        read.filter_map(|index| new.get(index)).map(length).sum()
     }
 
     /// All the work with a row that a shard does for this step.
@@ -329,7 +341,7 @@ impl Step {
         for (index, value) in set {
             new[*index] = self.table.check(*index, value.eval(&row)?)?;
         }
-        self.table.check_row(&new)?;
+        self.table.finish_row(&mut new)?;
         Ok(Some(Some(new)))
     }
 }

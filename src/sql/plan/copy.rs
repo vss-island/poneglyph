@@ -160,7 +160,9 @@ impl Named {
         }
         let table = catalog.find(schema.as_deref(), &table_name)?;
         let known = table.columns().iter().filter(|c| !c.is_dropped());
-        let known: Vec<_> = known.map(|c| c.name.to_string()).collect();
+        let of_table = table.columns().iter();
+        let generated: Vec<_> = of_table.filter(|c| c.generated().is_some()).collect();
+        let mut known: Vec<_> = known.map(|c| c.name.to_string()).collect();
         let mut names = Vec::new();
         for column in columns {
             let name = name_of(column);
@@ -169,6 +171,11 @@ impl Named {
                     format!("column \"{name}\" of relation \"{table_name}\" does not exist");
                 return Err(SqlError::new(code::NO_COLUMN, message));
             }
+            if generated.iter().any(|column| column.name == name) {
+                let message = format!("column \"{name}\" is a generated column");
+                return Err(SqlError::new(code::BAD_REFERENCE, message)
+                    .hint("Generated columns cannot be used in COPY."));
+            }
             if names.contains(&name) {
                 let message = format!("column \"{name}\" specified more than once");
                 return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
@@ -176,6 +183,7 @@ impl Named {
             names.push(name);
         }
         if columns.is_empty() {
+            known.retain(|name| !generated.iter().any(|column| column.name == *name));
             names = known;
         }
         Ok(Self {

@@ -2647,13 +2647,21 @@ impl<'a> Binder<'a> {
         let expr = match call {
             Call::Of(function) => Expr::Catalog(function, converted, Known::default()),
             Call::Always(_) | Call::First => {
+                // Whether the expression is wanted without its outer parentheses.
+                let pretty = match call {
+                    Call::First => converted.get(2).is_some().then(|| converted.remove(2)),
+                    _ => None,
+                };
                 // Null if one of them is, which also looks for a table that isn't there.
                 let mut has_null = Expr::Const(Value::Bool(false));
                 for arg in &converted {
                     has_null = Expr::Or(has_null.into(), Expr::IsNull(arg.clone().into()).into());
                 }
-                let otherwise = match call {
-                    Call::Always(value) => Expr::Const(value),
+                let otherwise = match (call, pretty) {
+                    (Call::Always(value), _) => Expr::Const(value),
+                    (_, Some(pretty)) => {
+                        Expr::Call(Function::Unwrap, vec![converted.swap_remove(0), pretty])
+                    }
                     _ => converted.swap_remove(0),
                 };
                 let null = Expr::Const(Value::Null);
@@ -3847,7 +3855,10 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
 }
 
 /// The parser takes the name in `t.a[1]` apart into `t` and `.a`. This puts it together again.
-fn name_with_dots(root: &ast::Expr, names: &[ast::AccessExpr]) -> Option<Vec<ast::Ident>> {
+pub(super) fn name_with_dots(
+    root: &ast::Expr,
+    names: &[ast::AccessExpr],
+) -> Option<Vec<ast::Ident>> {
     let ast::Expr::Identifier(first) = root else {
         return None;
     };

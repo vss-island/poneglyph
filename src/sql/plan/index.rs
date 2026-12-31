@@ -206,6 +206,7 @@ impl IndexPlan {
         }
         for index in &columns {
             super::create_table::check_key_type(table.columns[*index].ty)?;
+            table.check_can_have_index(*index)?;
         }
         let index = NewIndex {
             table: table.name.clone(),

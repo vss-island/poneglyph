@@ -25,6 +25,7 @@ use super::catalog::{
 };
 use super::enums::{Enum, Types};
 use super::float::Real;
+use super::generated::Generated;
 use super::name::{Name, PUBLIC as PUBLIC_NAME, is_temporary};
 use super::plan::parse_expression;
 use super::rights::{Access, Common};
@@ -497,10 +498,12 @@ impl System {
             Default::UuidV4 => "gen_random_uuid()".into(),
             Default::UuidV7 => "uuidv7()".into(),
             // One from a dump has the parentheses already.
-            Default::Computed(sql, _) => match parse_expression(sql) {
-                Ok(Expr::Nested(_)) => self.expression(sql),
-                _ => format!("({})", self.expression(sql)),
-            },
+            Default::Computed(sql, _) | Default::Generated(Generated { sql, .. }) => {
+                match parse_expression(sql) {
+                    Ok(Expr::Nested(_)) => self.expression(sql),
+                    _ => format!("({})", self.expression(sql)),
+                }
+            }
             Default::Number(_) | Default::Sequence(..) => {
                 let name = match default {
                     Default::Sequence(name, _) => Some(name),
@@ -986,6 +989,13 @@ impl System {
                             None => "",
                             Some(Numbered::Always) => "a",
                             Some(_) => "d",
+                        }),
+                    ),
+                    (
+                        "attgenerated",
+                        text(match column.generated().filter(|_| !is_index) {
+                            None => "",
+                            Some(_) => "s",
                         }),
                     ),
                     ("attisdropped", Value::Bool(column.is_dropped())),

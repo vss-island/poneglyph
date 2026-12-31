@@ -113,6 +113,15 @@ impl Moves {
                         *sql = new;
                     }
                 }
+                Some(Default::Generated(generated)) => {
+                    if let Some(new) = self.expression(&generated.sql)? {
+                        generated.sql = new;
+                    }
+                    if table.name != old.name {
+                        let to = Some(&table.name);
+                        generated.sql = renamed_condition(&generated.sql, None, to)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -172,7 +181,7 @@ impl Moves {
             }
             if Table::decode(table.number, table.name.key(), &definition).is_none() {
                 let message = format!(
-                    "a CHECK or DEFAULT of the table \"{old}\" doesn't fit the change",
+                    "a CHECK, a DEFAULT or a generated column of the table \"{old}\" doesn't fit the change",
                     old = old.name
                 );
                 return Err(SqlError::unsupported(message));

@@ -304,7 +304,10 @@ comment, owner and rights come before it. The number of a schema is 16,384 more 
 
 Whatever is in such a schema has the name of the schema, a zero byte and its own name as its name in the list, and wherever definitions refer to it. Stored SQL, such as
 that of views and `CHECK`, names the schema of each type that isn't in `public`.
-Older versions of Poneglyph can't open a database with any of these four.
+
+Version 30 is for a table with columns that are worked out from others. Such a column has 8 where others have the kind of their default, and then the expression
+as SQL.
+Older versions of Poneglyph can't open a database with any of these five.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

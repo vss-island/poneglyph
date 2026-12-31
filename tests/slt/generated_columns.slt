@@ -1,0 +1,559 @@
+# GENERATED ALWAYS AS (…) STORED
+
+statement ok
+create table g (id int primary key, a int, b int, s int generated always as (a + b) stored, t text generated always as ('x' || a::text) stored)
+
+statement ok
+insert into g values (1, 2, 3), (2, null, 4), (3, 5, 6)
+
+query ?
+select * from g order by id
+----
+1 2 3 5 x2
+2 NULL 4 NULL NULL
+3 5 6 11 x5
+
+statement ok
+insert into g (id, a, b, s) values (4, 1, 1, default)
+
+statement error (428C9)
+insert into g (id, a, b, s) values (5, 1, 1, 7)
+
+statement error (428C9)
+insert into g values (5, 1, 1, 7)
+
+query ?
+insert into g values (5, 1, 1, default, default) returning *
+----
+5 1 1 2 x1
+
+statement error (428C9)
+insert into g (id, s) overriding system value values (6, 7)
+
+statement error (428C9)
+insert into g (id, s) overriding user value values (6, 7)
+
+statement ok
+insert into g select 7, 8, 9
+
+statement error (428C9)
+insert into g select 8, 8, 9, 10
+
+query ?
+update g set a = 10 where id = 1 returning *
+----
+1 10 3 13 x10
+
+statement ok
+update g set a = a + 1, b = b * 2 where id <= 3
+
+statement error (428C9)
+update g set s = 1
+
+query ?
+update g set s = default, a = 0 where id = 2 returning *
+----
+2 0 8 8 x0
+
+statement error (428C9)
+update g set (a, s) = (1, 2)
+
+query ?
+insert into g values (1, 7, 7) on conflict (id) do update set a = excluded.s returning *
+----
+1 14 6 20 x14
+
+query ?
+insert into g values (1, 7, 7) on conflict (id) do update set b = g.s + excluded.s returning *
+----
+1 14 34 48 x14
+
+query ?
+delete from g where s = 17 returning *
+----
+7 8 9 17 x8
+
+query ?
+select id from g where s > 5 order by s, id
+----
+2
+3
+1
+
+query ?
+select * from g order by id
+----
+1 14 34 48 x14
+2 0 8 8 x0
+3 6 12 18 x6
+4 1 1 2 x1
+5 1 1 2 x1
+
+statement ok
+begin
+
+statement ok
+update g set a = 100 where id = 3
+
+query ?
+select * from g where id = 3
+----
+3 100 12 112 x100
+
+statement ok
+update g set a = a + 1 where id = 3
+
+statement ok
+commit
+
+query ?
+select * from g where id = 3
+----
+3 101 12 113 x101
+
+statement error (42P17)
+create table bad (a int, b int generated always as (a) stored, c int generated always as (b) stored)
+
+statement error (42P17)
+create table bad (a int, b int generated always as (b) stored)
+
+statement error (42703)
+create table bad (a int, b int generated always as (nothing) stored)
+
+statement error (0A000)
+create table bad (a int, b int generated always as ((select 1)) stored)
+
+statement error (42803)
+create table bad (a int, b int generated always as (sum(a)) stored)
+
+statement error (42601)
+create table bad (a int, b int default 5 generated always as (a) stored)
+
+statement error (42601)
+create table bad (a int, b int generated always as identity generated always as (a) stored)
+
+statement error (42601)
+create table bad (a int, b int generated always as (a) stored generated always as (a) stored)
+
+statement error (42804)
+create table bad (a int, b bool generated always as (a) stored)
+
+statement ok
+create table bad (a int, b int generated always as (a) stored check (b > 0) primary key)
+
+statement error (23514)
+insert into bad values (1), (0)
+
+statement ok
+insert into bad values (1), (2)
+
+statement error (23505)
+insert into bad values (1)
+
+query ?
+select * from bad order by a
+----
+1 1
+2 2
+
+statement error (23505)
+update bad set a = 2 where a = 1
+
+query ?
+update bad set a = 3 where a = 1 returning *
+----
+3 3
+
+statement error (23514)
+update bad set a = -3 where a = 2
+
+query ?
+select * from bad order by b
+----
+2 2
+3 3
+
+statement ok
+create table u (id int primary key, name varchar(10), low varchar(5) generated always as (lower(name)) stored unique, n numeric(5, 1) generated always as (id / 3.0) stored not null)
+
+statement ok
+insert into u values (1, 'Alice'), (2, 'BOB')
+
+statement error (23505)
+insert into u values (3, 'alice')
+
+statement error (22001)
+insert into u values (3, 'abcdefg')
+
+query ?
+insert into u values (3, null), (4, null) returning *
+----
+3 NULL NULL 1.0
+4 NULL NULL 1.3
+
+statement error (23505)
+update u set name = 'Bob' where id = 1
+
+query ?
+update u set name = 'Carl' where id = 1 returning *
+----
+1 Carl carl 0.3
+
+query ?
+insert into u values (5, 'CARL') on conflict (low) do update set name = 'Dora' returning *
+----
+1 Dora dora 0.3
+
+statement ok
+insert into u values (5, 'DORA') on conflict (low) do nothing
+
+statement error (22003)
+insert into u values (99999, 'x')
+
+query ?
+select * from u order by id
+----
+1 Dora dora 0.3
+2 BOB bob 0.7
+3 NULL NULL 1.0
+4 NULL NULL 1.3
+
+statement ok
+create table r (id int primary key, x int, ref int generated always as (x % 3 + 1) stored references u)
+
+statement ok
+insert into r values (1, 1), (2, 5)
+
+statement error (23503)
+insert into r values (3, -5)
+
+query ?
+update r set x = 9 where id = 1 returning *
+----
+1 9 1
+
+statement error (23503)
+delete from u where id = 1
+
+statement error (42601)
+create table bad2 (x int, y int generated always as (x) stored references u on update cascade)
+
+statement error (42601)
+create table bad2 (x int, y int generated always as (x) stored references u on delete set null)
+
+statement ok
+create table bad2 (x int, y int generated always as (x) stored references u on delete cascade)
+
+statement ok
+create table bad3 (x int references u on delete set null, y int generated always as (coalesce(x, -1)) stored)
+
+statement ok
+insert into bad3 values (3), (4)
+
+statement error (23503)
+delete from u where id = 3
+
+query ?
+select * from bad3 order by y
+----
+3 3
+4 4
+
+statement ok
+create index on g (s)
+
+query ?
+select id, s from g where s = 23
+----
+
+statement error (42601)
+alter table g alter column s set default 5
+
+statement error (42601)
+alter table g alter column s drop default
+
+statement error (0A000)
+alter table g alter column a type bigint
+
+statement ok
+alter table g rename column a to aa
+
+query ?
+insert into g values (20, 1, 2) returning *
+----
+20 1 2 3 x1
+
+statement ok
+alter table g rename to gg
+
+query ?
+insert into gg values (21, 1, 2) returning *
+----
+21 1 2 3 x1
+
+statement error (2BP01)
+alter table gg drop column b
+
+statement ok
+alter table gg drop column b cascade
+
+query ?
+insert into gg values (22, 1) returning *
+----
+22 1 x1
+
+query ?
+select attname, atthasdef, attgenerated from pg_attribute where attrelid = 'gg'::regclass and attnum > 0 and not attisdropped order by attnum
+----
+id f ""
+aa f ""
+t t s
+
+statement ok
+alter table gg add column d int generated always as (aa * 2) stored
+
+query ?
+select * from gg order by id
+----
+1 14 x14 28
+2 0 x0 0
+3 101 x101 202
+4 1 x1 2
+5 1 x1 2
+20 1 x1 2
+21 1 x1 2
+22 1 x1 2
+
+query ?
+select id, d from gg where d > 2 order by d, id
+----
+1 28
+3 202
+
+query ?
+select d from gg where id = 20
+----
+2
+
+query ?
+update gg set aa = 50 where id = 20 returning *
+----
+20 50 x50 100
+
+query ?
+select count(*), sum(d) from gg
+----
+8 338
+
+statement error (22012)
+alter table gg add column e int generated always as (10 / (aa - 50)) stored
+
+statement ok
+alter table gg add column e numeric(5, 1) generated always as (aa * 2) stored
+
+statement error (42P17)
+alter table gg add column f int generated always as (d) stored
+
+statement ok
+alter table gg add column f int default 5
+
+query ?
+insert into gg values (30, 7) returning *
+----
+30 7 x7 14 14.0 5
+
+query ?
+select * from gg order by id
+----
+1 14 x14 28 28.0 5
+2 0 x0 0 0.0 5
+3 101 x101 202 202.0 5
+4 1 x1 2 2.0 5
+5 1 x1 2 2.0 5
+20 50 x50 100 100.0 5
+21 1 x1 2 2.0 5
+22 1 x1 2 2.0 5
+30 7 x7 14 14.0 5
+
+query ?
+select e, count(*) from gg group by e order by e
+----
+0.0 1
+2.0 4
+14.0 1
+28.0 1
+100.0 1
+202.0 1
+
+statement error (2BP01)
+alter table gg drop column aa
+
+statement ok
+create table l (like gg)
+
+statement error (22P02)
+insert into l values (1, 2, 'a', 3, 'b', 4) returning *
+
+statement ok
+create table l2 (like gg including generated)
+
+query ?
+insert into l2 values (1, 2) returning *
+----
+1 2 x2 4 4.0 NULL
+
+statement ok
+create table l3 (like gg including all)
+
+query ?
+insert into l3 values (1, 2) returning *
+----
+1 2 x2 4 4.0 5
+
+statement ok
+create temp table tg (a int, b int generated always as (a * a) stored)
+
+statement ok
+insert into tg select generate_series(1, 4)
+
+query ?
+select * from tg order by a
+----
+1 1
+2 4
+3 9
+4 16
+
+statement ok
+merge into tg using (values (2), (9)) x (v) on a = v when matched then update set a = 20 when not matched then insert values (v)
+
+statement error (428C9)
+merge into tg using (values (2), (9)) x (v) on a = v when not matched then insert values (v, 5)
+
+statement ok
+merge into tg using (values (2), (9)) x (v) on a = v when not matched then insert values (v, default)
+
+query ?
+select * from tg order by a, b
+----
+1 1
+2 4
+3 9
+4 16
+9 81
+20 400
+
+statement ok
+create table tz (at timestamptz, d date generated always as ((at at time zone 'UTC')::date) stored)
+
+query ?
+insert into tz values ('2026-01-02 03:04:05+00') returning d
+----
+2026-01-02
+
+statement ok
+create table js (j jsonb, k text generated always as (j ->> 'k') stored, n int generated always as ((j ->> 'n')::int) stored)
+
+query ?
+insert into js values ('{"k": "v", "n": "12"}'), ('{}') returning *
+----
+"{\"k\": \"v\", \"n\": \"12\"}" v 12
+{} NULL NULL
+
+statement error (22P02)
+insert into js values ('{"n": "x"}')
+
+query ?
+with new as (insert into js values ('{"k": "w"}') returning k) select * from new
+----
+w
+
+# With the name of its table in it.
+statement ok
+CREATE TABLE named_g (id integer, twice integer GENERATED ALWAYS AS (named_g.id * 2) STORED)
+
+statement ok
+CREATE TABLE named_g_too (LIKE named_g INCLUDING ALL)
+
+statement ok
+INSERT INTO named_g_too (id) VALUES (4)
+
+query ?
+SELECT * FROM named_g_too
+----
+4 8
+
+statement ok
+DROP TABLE named_g, named_g_too
+
+# Rows from before the column was added, behind an OFFSET that goes past rows of all shards.
+statement ok
+CREATE TABLE skipped_g (id bigint PRIMARY KEY, n bigint NOT NULL)
+
+statement ok
+INSERT INTO skipped_g SELECT i, i % 7 FROM generate_series(1, 3000) AS i
+
+statement ok
+ALTER TABLE skipped_g ADD COLUMN twice bigint GENERATED ALWAYS AS (n * 2) STORED
+
+query ?
+SELECT id, twice FROM skipped_g WHERE twice > 6 ORDER BY id LIMIT 2 OFFSET 600
+----
+1404 8
+1405 10
+
+query ?
+SELECT id FROM skipped_g ORDER BY 12 / (twice + 1), id LIMIT 1 OFFSET 2000
+----
+2004
+
+statement error (22012)
+SELECT 10 / (twice - 12) FROM skipped_g WHERE id > 1 ORDER BY id LIMIT 1 OFFSET 600
+
+statement ok
+DROP TABLE skipped_g
+
+# An item of an array that is worked out.
+statement ok
+CREATE TABLE items_g (a integer, g integer[] GENERATED ALWAYS AS (ARRAY[a, 1]) STORED)
+
+statement error (428C9)
+UPDATE items_g SET g[1] = 5
+
+statement ok
+UPDATE items_g SET g = DEFAULT
+
+statement ok
+DROP TABLE items_g
+
+# Its table's name before an item of an array.
+statement ok
+CREATE TABLE arr_g (arr_g integer[], a integer[], g integer GENERATED ALWAYS AS (arr_g.a[1]) STORED, CHECK (arr_g.a[2] > 0))
+
+statement ok
+CREATE TABLE arr_copy (LIKE arr_g INCLUDING ALL)
+
+statement ok
+ALTER TABLE arr_g RENAME COLUMN arr_g TO other
+
+statement ok
+ALTER TABLE arr_g RENAME COLUMN a TO b
+
+statement ok
+ALTER TABLE arr_g RENAME TO arr_h
+
+query ?
+INSERT INTO arr_h (b) VALUES ('{7,8}') RETURNING g
+----
+7
+
+query ?
+INSERT INTO arr_copy (a) VALUES ('{5,6}') RETURNING g
+----
+5
+
+statement error (23514)
+INSERT INTO arr_copy (a) VALUES ('{5,0}')
+
+statement ok
+DROP TABLE arr_h, arr_copy

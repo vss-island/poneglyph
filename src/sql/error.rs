@@ -65,6 +65,7 @@ pub(crate) mod code {
     pub const TYPE_MISMATCH: &str = "42804";
     pub const RECURSION: &str = "42P19";
     pub const BAD_TABLE: &str = "42P16";
+    pub const BAD_DEFINITION: &str = "42P17";
     pub const BAD_FOREIGN_KEY: &str = "42830";
     pub const BAD_REFERENCE: &str = "42P10";
     pub const NO_PARAMETER: &str = "42P02";
