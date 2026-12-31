@@ -229,3 +229,17 @@ query ?
 select nextval('calls')
 ----
 2
+
+statement ok
+create type size as enum ('s', 'm')
+
+statement ok
+create table shirts (id int primary key, a size, b size generated always as (a) stored, c text generated always as ('s'::size::text) stored, d int)
+
+statement ok
+drop type size cascade
+
+query ?
+insert into shirts values (1, 2) returning *
+----
+1 2

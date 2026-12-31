@@ -3855,7 +3855,10 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
 }
 
 /// The parser takes the name in `t.a[1]` apart into `t` and `.a`. This puts it together again.
-fn name_with_dots(root: &ast::Expr, names: &[ast::AccessExpr]) -> Option<Vec<ast::Ident>> {
+pub(super) fn name_with_dots(
+    root: &ast::Expr,
+    names: &[ast::AccessExpr],
+) -> Option<Vec<ast::Ident>> {
     let ast::Expr::Identifier(first) = root else {
         return None;
     };

@@ -3,12 +3,12 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{self, Expr as Ast, Ident};
+use sqlparser::ast::{self, AccessExpr, Expr as Ast, Ident};
 
 use super::create_table::{check_name, unsupported_constraint};
 use super::parse::parse_expression;
 use super::schema::with_schemas_of_types;
-use crate::sql::bind::{Binder, Scope, name_of};
+use crate::sql::bind::{Binder, Scope, name_of, name_with_dots};
 use crate::sql::catalog::{Check, Table};
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
@@ -118,6 +118,18 @@ pub(in crate::sql) fn renamed_condition(
             *ident = new(to);
         }
     };
+    // Puts together the name before the `[` in `t.a[1]` first. What is in an expression is visited before the expression.
+    let _ = ast::visit_expressions_mut(&mut condition, |e| {
+        if let Ast::CompoundFieldAccess { root, access_chain } = e {
+            let is_dot = |part: &&AccessExpr| matches!(part, AccessExpr::Dot(_));
+            let dots = access_chain.iter().take_while(is_dot).count();
+            if let Some(name) = name_with_dots(root, &access_chain[..dots]).filter(|_| dots > 0) {
+                **root = Ast::CompoundIdentifier(name);
+                access_chain.drain(..dots);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
     let _ = ast::visit_expressions_mut(&mut condition, |e| {
         match e {
             Ast::Identifier(name) => rename(name),
