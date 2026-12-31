@@ -3087,7 +3087,7 @@ impl Open {
                 self.check_generated(db, table, index, None)?;
             }
             for (_, index) in &indexes {
-                if let Some(only) = index.only.filter(|only| *only >= before) {
+                if let Some(only) = index.only {
                     self.check_generated(db, table, only, None)?;
                 }
                 for column in &index.columns {

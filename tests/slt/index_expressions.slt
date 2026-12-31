@@ -422,6 +422,22 @@ insert into parts values (6, 0, 6)
 statement error (22012)
 create index on parts (m) where 10 / n > 1
 
+# The value of one index can be the condition of another one, which needs it for all rows.
+statement ok
+create table halves (id int primary key, n int)
+
+statement ok
+create index on halves ((10 / n > 1)) where n <> 0
+
+statement ok
+insert into halves values (1, 0), (2, 2)
+
+statement error (22012)
+create index on halves (id) where 10 / n > 1
+
+statement ok
+update halves set id = 3 where id = 1
+
 # Two indexes with the same expression, of which one has all rows.
 statement ok
 create table shares (id int primary key, n int)
