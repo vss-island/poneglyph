@@ -32,6 +32,8 @@ It can do all that an ordinary table can: it has indexes and constraints, takes 
 | `ON COMMIT DELETE ROWS` | It becomes empty |
 | `ON COMMIT DROP` | It is dropped |
 
+If a table becomes empty at each commit, those that refer to it with a foreign key must too. Otherwise, the commit fails (0A000).
+
 ```sql
 BEGIN;
 CREATE TEMPORARY TABLE steps (n int) ON COMMIT DROP;

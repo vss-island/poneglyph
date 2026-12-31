@@ -351,7 +351,7 @@ impl Open {
             let message = format!("cannot move objects into the system schema {schema}");
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }
-        if is_temporary(name.schema()) != is_temporary(schema) || schema == TEMPORARY {
+        if is_temporary(name.schema()) || is_temporary(schema) || schema == TEMPORARY {
             let message = "cannot move objects into or out of temporary schemas";
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }

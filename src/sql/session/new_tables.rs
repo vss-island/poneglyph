@@ -251,11 +251,8 @@ impl Open {
         };
         // Other entries know a role or a schema by its number, and SET ROLE knows a role by it.
         // The last number of a sequence has the number of the sequence in its key.
-        let chosen = [settings.chosen_role(), settings.chosen_session_role()];
-        let is_chosen = chosen.into_iter().flatten().any(|(_, role)| {
-            let number = number_of(role.oid());
-            number.is_some_and(|number| catalog.place_among_new(number).is_some())
-        });
+        let is_chosen =
+            chosen_roles(settings).any(|number| catalog.place_among_new(number).is_some());
         // It can even have been dropped again, and then nobody else may get the number.
         let has_known = is_chosen
             || self.writes.len() > 1
@@ -304,14 +301,21 @@ impl Open {
     }
 }
 
+/// The numbers of the roles of `SET ROLE` and `SET SESSION AUTHORIZATION`.
+fn chosen_roles(settings: &Settings) -> impl Iterator<Item = TableNumber> {
+    let chosen = [settings.chosen_role(), settings.chosen_session_role()];
+    let roles = chosen.into_iter().flatten();
+    roles.filter_map(|(_, role)| number_of(role.oid()))
+}
+
 /// The numbers of the tables and the like that a transaction makes. Its rows have them in their keys.
 pub(super) struct NewNumbers {
     first: TableNumber,
 }
 
 impl NewNumbers {
-    /// `None` if they can't be changed any more.
-    pub fn of(transaction: &Transaction, sources: &[Source]) -> Option<Self> {
+    /// `None` if they can't be changed any more. `settings` are those that the client has afterwards.
+    pub fn of(transaction: &Transaction, sources: &[Source], settings: &Settings) -> Option<Self> {
         // The rights to something have the numbers of roles and schemas in them.
         let mut sources = sources.iter();
         if sources.any(|source| matches!(source, Source::User(_) | Source::Common)) {
@@ -325,7 +329,9 @@ impl NewNumbers {
         });
         let numbers = numbers.collect::<Result<Vec<_>, ()>>().ok()?;
         let first = numbers.into_iter().flatten().min()?;
-        Some(Self { first })
+        // One that the transaction has made and dropped again is in no source any more.
+        let has_new_role = chosen_roles(settings).any(|number| number >= first);
+        (!has_new_role).then_some(Self { first })
     }
 
     /// Makes `next` the first of them, and returns by how much they are higher now. `None` if that isn't later.

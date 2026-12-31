@@ -84,6 +84,10 @@ create table lasting (a int)
 statement error (0A000)
 alter table lasting set schema pg_temp
 
+# Otherwise, one client could hide a table from another one behind its own.
+statement error (0A000)
+alter table t set schema pg_temp_999
+
 statement ok
 begin read only
 

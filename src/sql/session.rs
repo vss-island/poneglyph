@@ -33,8 +33,9 @@ use super::name::Name;
 use super::needs::{self, Need};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
-    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, Only, OutputColumn, Plan,
-    Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked, plan,
+    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnCommit, OnConflict, Only,
+    OutputColumn, Plan, Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked,
+    plan,
 };
 use super::rights::{Kind, Rights, Role};
 use super::select::subquery::Answers;
@@ -158,6 +159,8 @@ struct Open {
     followed: Vec<Followed>,
     /// `None` as long as it hasn't changed any.
     settings: Option<SetHere>,
+    /// What it says about its temporary tables, see [`Temporary`]. `None` means that nothing happens to them.
+    on_commit: Undo<BTreeMap<Name, Option<OnCommit>>>,
     cursors: Cursors,
 }
 
@@ -210,6 +213,7 @@ struct Savepoint {
     holders: usize,
     deferred: DeferredMark,
     settings: Option<SetHere>,
+    on_commit: usize,
     cursors: usize,
     /// See [`Open::state`].
     #[cfg(test)]
@@ -527,6 +531,7 @@ impl Open {
             parts: None,
             followed: Vec::new(),
             settings: None,
+            on_commit: Undo::default(),
             cursors: Cursors::default(),
         }
     }
@@ -548,6 +553,7 @@ impl Open {
             self.expects_free.noted(),
             self.holders.noted(),
             self.deferred.noted(),
+            self.on_commit.noted(),
             self.savepoints.len(),
         ];
         all.iter().sum()
@@ -577,6 +583,7 @@ impl Open {
             holders: self.holders.mark(),
             deferred: self.deferred.mark(),
             settings: self.settings.clone(),
+            on_commit: self.on_commit.mark(),
             cursors: self.cursors.mark(),
             #[cfg(test)]
             state: self.state(),
@@ -608,7 +615,7 @@ impl Open {
             format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
             self.own.state(),
             self.deferred.state(),
-            format!("{:?} {:?}", self.mixed, self.settings),
+            format!("{:?} {:?} {:?}", self.mixed, self.settings, *self.on_commit),
         ];
         parts.join("\n")
     }
@@ -638,6 +645,7 @@ impl Open {
             self.expects_free.forget();
             self.holders.forget();
             self.deferred.forget_marks();
+            self.on_commit.forget();
         }
     }
 
@@ -664,6 +672,7 @@ impl Open {
         self.expects_free.go_back(to.expects_free);
         self.holders.go_back(to.holders);
         self.deferred.go_back(&to.deferred);
+        self.on_commit.go_back(to.on_commit);
         self.cursors.go_back(to.cursors);
         self.parts = None;
         self.followed.clear();
@@ -1459,8 +1468,8 @@ impl Session {
                 if_not_exists,
                 on_commit,
             } => {
-                self.temporary.keep(&table.name, *on_commit);
-                self.create_table(table, sequences, references, uniques, *if_not_exists)
+                let constraints = (&references[..], &uniques[..]);
+                self.create_table(table, sequences, constraints, *if_not_exists, *on_commit)
                     .await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
@@ -1528,11 +1537,6 @@ impl Session {
                 Ok(Outcome::Done(plan.tag()))
             }
             Plan::Alter(alter) => {
-                if let AlterPlan::Table { name, changes, .. } = alter
-                    && let [TableChange::Rename { to }] = &changes[..]
-                {
-                    self.temporary.rename(name, to);
-                }
                 let tag = match alter {
                     AlterPlan::Table {
                         only: Some(only), ..
@@ -1606,7 +1610,7 @@ impl Session {
         select: &SelectForUpdate,
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        self.check_writable("SELECT FOR UPDATE")?;
+        self.check_writable_to(&select.table, "SELECT FOR UPDATE")?;
         self.check_all_readable(&select.rows)?;
         let mut rows = self.select(&select.rows, params).await?;
         for row in &mut rows {
@@ -1704,9 +1708,9 @@ impl Session {
         &mut self,
         table: &Table,
         sequences: &[NewSequence],
-        references: &[NewReference],
-        uniques: &[NewUnique],
+        (references, uniques): (&[NewReference], &[NewUnique]),
         if_not_exists: bool,
+        on_commit: Option<OnCommit>,
     ) -> Result<bool, SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
@@ -1769,6 +1773,9 @@ impl Session {
         let first = open.writes.is_empty();
         let source = Source::Table(name.clone());
         open.make(&self.db, source, table.encode(), needs)?;
+        if name.is_temporary() {
+            open.on_commit.insert(name.clone(), on_commit);
+        }
         for sequence in sequences {
             let catalog = open.own.catalog(&self.db);
             let name = sequence.name(&table, |name| catalog.has(name));
@@ -1859,9 +1866,19 @@ impl Session {
 
     async fn alter(&mut self, alter: &AlterPlan, tag: &str) -> Result<(), SqlError> {
         let mut unchecked = None;
+        let renamed = match alter {
+            AlterPlan::Table { name, changes, .. } if name.is_temporary() => match &changes[..] {
+                [TableChange::Rename { to }] => Some((name.beside(to), self.on_commit_of(name))),
+                _ => None,
+            },
+            _ => None,
+        };
         let change = |open: &mut Open, db: &Database| {
             let (is_changed, left) = open.alter_table(db, alter)?;
             unchecked = left;
+            if is_changed && let Some((name, on_commit)) = &renamed {
+                open.on_commit.insert(name.clone(), *on_commit);
+            }
             Ok(is_changed)
         };
         self.change_tables(tag, change).await?;
@@ -2444,11 +2461,16 @@ impl Session {
 
     /// Ends the transaction and makes its writes.
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
-        if self.temporary.is_unused() {
+        let Some(on_commit) = self.on_commit_afterwards() else {
             return self.commit_writes().await;
+        };
+        if let Err(e) = self.check_can_empty(&on_commit) {
+            self.transaction = None;
+            return Err(e);
         }
-        let (emptied, dropped) = self.tables_to_clear();
+        let (emptied, dropped) = self.tables_to_clear(&on_commit);
         let receipt = self.commit_writes().await?;
+        self.temporary.on_commit = on_commit;
         // The commit counts, whatever happens now.
         let clear = self.clear_tables(emptied, dropped);
         let _ = interrupt::to_the_end(clear).await;
@@ -2524,7 +2546,7 @@ impl Session {
         };
         let has_numbers = writes.writes.iter().any(has_number);
         let mut again = has_numbers
-            .then(|| NewNumbers::of(&writes, &sources))
+            .then(|| NewNumbers::of(&writes, &sources, &settings))
             .flatten();
         let started = Instant::now();
         let mut moved = 0;

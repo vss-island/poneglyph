@@ -12,7 +12,6 @@ impl Session {
         &mut self,
         plan: &CreateTableAs,
     ) -> Result<Outcome, SqlError> {
-        self.temporary.keep(&plan.table.name, plan.on_commit);
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
@@ -45,7 +44,13 @@ impl Session {
     async fn make_and_fill(&mut self, plan: &CreateTableAs) -> Result<Outcome, SqlError> {
         // Only this knows the newest tables, if there are other nodes.
         let is_made = self
-            .create_table(&plan.table, &[], &[], &[], plan.if_not_exists)
+            .create_table(
+                &plan.table,
+                &[],
+                (&[], &[]),
+                plan.if_not_exists,
+                plan.on_commit,
+            )
             .await?;
         if !is_made {
             return Ok(Outcome::Done("CREATE TABLE AS"));

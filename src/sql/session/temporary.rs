@@ -12,7 +12,7 @@ use crate::sql::Database;
 use crate::sql::about::About;
 use crate::sql::bind::split_name;
 use crate::sql::catalog::Table;
-use crate::sql::error::SqlError;
+use crate::sql::error::{SqlError, code};
 use crate::sql::name::{Name, TEMPORARY, is_temporary};
 use crate::sql::plan::{DropKind, DropPlan, OnCommit, TruncatePlan};
 use crate::sql::rights::{Access, Acl, Rights, Role};
@@ -106,8 +106,9 @@ impl Database {
 #[derive(Default)]
 pub(super) struct Temporary {
     schema: Mutex<Option<TakenSchema>>,
-    /// The tables whose rows don't outlast a transaction, or that don't themselves.
-    on_commit: BTreeMap<Name, OnCommit>,
+    /// The tables whose rows don't outlast a transaction, or that don't themselves. An open transaction has its own
+    /// changes of this, see [`Open::on_commit`](super::Open).
+    pub on_commit: BTreeMap<Name, OnCommit>,
 }
 
 impl Temporary {
@@ -118,25 +119,6 @@ impl Temporary {
     /// The schema of the client, which may not be there yet.
     pub fn schema(&self) -> Option<Arc<str>> {
         self.lock().as_ref().map(|schema| schema.name.clone())
-    }
-
-    /// Remembers what a new table is to do at each commit, or that it does nothing.
-    pub fn keep(&mut self, table: &Name, on_commit: Option<OnCommit>) {
-        match on_commit {
-            Some(what) => self.on_commit.insert(table.clone(), what),
-            None => self.on_commit.remove(table),
-        };
-    }
-
-    pub fn rename(&mut self, table: &Name, to: &str) {
-        // The transaction can fail, and then it has the old name.
-        if let Some(what) = self.on_commit.get(table) {
-            self.on_commit.insert(table.beside(to), *what);
-        }
-    }
-
-    pub fn is_unused(&self) -> bool {
-        self.on_commit.is_empty()
     }
 }
 
@@ -238,24 +220,78 @@ impl Session {
         }
     }
 
+    /// What the end of a transaction does to a table.
+    pub(super) fn on_commit_of(&self, table: &Name) -> Option<OnCommit> {
+        let open = self.transaction.as_ref();
+        let own = open.and_then(|open| open.on_commit.get(table));
+        own.copied()
+            .unwrap_or_else(|| self.temporary.on_commit.get(table).copied())
+    }
+
+    /// What is known about the client's tables if the transaction is successful. `None` if there is nothing.
+    pub(super) fn on_commit_afterwards(&self) -> Option<BTreeMap<Name, OnCommit>> {
+        let open = self.transaction.as_ref()?;
+        if self.temporary.on_commit.is_empty() && open.on_commit.is_empty() {
+            return None;
+        }
+        let mut all = self.temporary.on_commit.clone();
+        for (name, what) in open.on_commit.iter() {
+            match what {
+                Some(what) => all.insert(name.clone(), *what),
+                None => all.remove(name),
+            };
+        }
+        let catalog = open.own.catalog(&self.db);
+        all.retain(|name, _| catalog.table(name).is_some());
+        Some(all)
+    }
+
+    /// Fails if a table that is emptied at each commit has rows in another one that refer to it, and that stay.
+    pub(super) fn check_can_empty(
+        &self,
+        on_commit: &BTreeMap<Name, OnCommit>,
+    ) -> Result<(), SqlError> {
+        let Some(open) = &self.transaction else {
+            return Ok(());
+        };
+        let catalog = open.own.catalog(&self.db);
+        let is_emptied = |name: &Name| on_commit.get(name) == Some(&OnCommit::Empty);
+        for name in on_commit.keys().filter(|name| is_emptied(name)) {
+            let mut others = catalog.referrers(name).map(|(table, _)| &table.name);
+            if let Some(other) = others.find(|other| !is_emptied(other)) {
+                let message = format!(
+                    "unsupported ON COMMIT and foreign key combination: \"{}\" refers to \"{}\", which each commit empties",
+                    other.plain(),
+                    name.plain()
+                );
+                return Err(SqlError::new(code::UNSUPPORTED, message));
+            }
+        }
+        Ok(())
+    }
+
     /// The tables that the end of this transaction empties, and those that it drops.
-    pub(super) fn tables_to_clear(&self) -> (Vec<Name>, Vec<Name>) {
+    pub(super) fn tables_to_clear(
+        &self,
+        on_commit: &BTreeMap<Name, OnCommit>,
+    ) -> (Vec<Name>, Vec<Name>) {
         let Some(open) = &self.transaction else {
             return Default::default();
         };
         let catalog = open.own.catalog(&self.db);
-        let there = self.temporary.on_commit.iter();
-        let there = there.filter(|(name, _)| catalog.table(name).is_some());
-        let (dropped, emptied): (Vec<_>, Vec<_>) =
-            there.partition(|(_, what)| **what == OnCommit::Drop);
+        // The transaction can have renamed the table since.
         let is_used = |name: &Name| {
+            let number = catalog.table(name).map(|table| table.number);
             let mut sources = open.sources.iter();
-            sources.any(|source| matches!(source, Source::Row(table, _) if table.name == *name))
+            sources.any(
+                |source| matches!(source, Source::Row(table, _) if Some(table.number) == number),
+            )
         };
-        let emptied = emptied.into_iter().map(|(name, _)| name);
-        let dropped = dropped.into_iter().map(|(name, _)| name.clone());
-        let emptied = emptied.filter(|name| is_used(name)).cloned();
-        (emptied.collect(), dropped.collect())
+        let with = |what| on_commit.iter().filter(move |(_, w)| **w == what);
+        let emptied = with(OnCommit::Empty).filter(|(name, _)| is_used(name));
+        let dropped = with(OnCommit::Drop);
+        let names = |(name, _): (&Name, &OnCommit)| name.clone();
+        (emptied.map(names).collect(), dropped.map(names).collect())
     }
 
     /// Does what `ON COMMIT` says, after the commit. Nobody else can look at these tables, so nobody can see the difference.
@@ -264,9 +300,6 @@ impl Session {
         emptied: Vec<Name>,
         dropped: Vec<Name>,
     ) -> Result<(), SqlError> {
-        for name in &dropped {
-            self.temporary.on_commit.remove(name);
-        }
         let mut other = Self::new(self.db.clone());
         if !dropped.is_empty() {
             let drop = DropPlan {

@@ -449,3 +449,206 @@ t
 
 statement ok
 discard temp
+
+# What ON COMMIT says is about the table that was made, not about its name.
+statement ok
+create temp table kept (a int)
+
+statement ok
+insert into kept values (1)
+
+statement ok
+create temp table if not exists kept (a int) on commit drop
+
+statement error (42P07)
+create temp table kept (a int) on commit drop
+
+statement ok
+create temp table if not exists kept on commit delete rows as select 5 as a
+
+statement ok
+insert into kept values (2)
+
+query ?
+select * from kept order by 1
+----
+1
+2
+
+statement ok
+begin
+
+statement ok
+drop table kept
+
+statement ok
+create temp table kept (a int) on commit drop
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+savepoint s
+
+statement ok
+drop table kept
+
+statement ok
+create temp table kept (a int) on commit delete rows
+
+statement ok
+rollback to s
+
+statement ok
+insert into kept values (3)
+
+statement ok
+commit
+
+statement ok
+insert into kept values (4)
+
+query ?
+select count(*) from kept
+----
+4
+
+statement ok
+create temp table emptied (a int) on commit delete rows
+
+statement error (42P07)
+create temp table emptied (a int)
+
+statement ok
+begin
+
+statement ok
+drop table emptied
+
+statement ok
+create temp table emptied (a int)
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+alter table emptied rename to other
+
+statement ok
+rollback
+
+statement ok
+insert into emptied values (1)
+
+query ?
+select count(*) from emptied
+----
+0
+
+statement ok
+drop table emptied
+
+statement ok
+alter table kept rename to emptied
+
+statement ok
+insert into emptied values (5)
+
+query ?
+select count(*) from emptied
+----
+5
+
+statement ok
+begin
+
+statement ok
+create temp table before (a int) on commit delete rows
+
+statement ok
+create temp table gone_before (a int) on commit drop
+
+statement ok
+insert into before values (1)
+
+statement ok
+alter table before rename to later
+
+statement ok
+alter table gone_before rename to gone_later
+
+query ?
+select count(*) from later
+----
+1
+
+statement ok
+commit
+
+query ?
+select count(*) from later
+----
+0
+
+statement error (42P01)
+select * from gone_later
+
+# A commit can't empty a table if rows that stay refer to it.
+statement ok
+create temp table parent (id int primary key) on commit delete rows
+
+statement ok
+create temp table child (id int references parent) on commit delete rows
+
+statement error (0A000)
+create temp table lasting_child (id int references parent)
+
+statement ok
+begin
+
+statement ok
+insert into parent values (1)
+
+statement ok
+insert into child values (1)
+
+query ?
+select * from child
+----
+1
+
+statement ok
+commit
+
+query ?
+select count(*) from child
+----
+0
+
+statement ok
+begin read only
+
+query ?
+select a from emptied where a = 5 for update
+----
+5
+
+statement ok
+delete from emptied where a = 5
+
+statement ok
+commit
+
+query ?
+select count(*) from emptied
+----
+4
+
+statement ok
+discard temp
