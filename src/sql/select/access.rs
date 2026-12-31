@@ -42,6 +42,45 @@ impl Access {
         })
     }
 
+    /// What decides about the order in which places are read: where they are in the primary key or the index.
+    fn position(&self) -> (&[u8], Option<&[u8]>, Option<RowPlace>) {
+        match self {
+            Self::Row(key) => (&key.key, None, Some(key.place)),
+            Self::Rows { place, range } | Self::Index { place, range, .. } => {
+                (&range.start, range.end.as_deref(), *place)
+            }
+            Self::Everything => (&[], None, None),
+        }
+    }
+
+    /// Takes a range in that begins where this one ends. Returns whether that was so.
+    fn goes_on_with(&mut self, next: &mut Self) -> bool {
+        let (range, next) = match (self, next) {
+            (Self::Rows { place, range }, Self::Rows { place: p, range: r }) if place == p => {
+                (range, r)
+            }
+            // With a place, others can have the same entries, and that shows only while the ranges are the same.
+            (
+                Self::Index {
+                    index,
+                    place: None,
+                    range,
+                },
+                Self::Index {
+                    index: i,
+                    place: None,
+                    range: r,
+                },
+            ) if index == i => (range, r),
+            _ => return false,
+        };
+        let touches = range.end.as_ref() == Some(&next.start);
+        if touches {
+            range.end = next.end.take();
+        }
+        touches
+    }
+
     /// Whether it can be more than one row.
     pub(super) fn is_large(&self) -> bool {
         !matches!(self, Self::Row(_))
@@ -643,7 +682,6 @@ impl KnownValues {
         let Lookup { columns, keys, .. } = lookup;
         let mut known = self.clone();
         let mut accesses = Vec::new();
-        let mut seen = HashSet::new();
         // Different keys can lead to the same places, and finding those takes time as well.
         let mut found = 0;
         // Every key is about the same columns, so all of them have the same index.
@@ -658,12 +696,10 @@ impl KnownValues {
                 if access == Access::Everything || found > MAX_ACCESSES {
                     return None;
                 }
-                if seen.insert(access.clone()) {
-                    accesses.push(access);
-                }
+                accesses.push(access);
             }
         }
-        Some((accesses, chosen.flatten()))
+        Some((in_order(accesses), chosen.flatten()))
     }
 
     /// No row is in two of them. All of them are in the index if there is one, and otherwise in the primary
@@ -750,13 +786,12 @@ impl KnownValues {
                 range: shortened(range),
             }
         });
-        let accesses: HashSet<_> = accesses.collect();
-        Some(without_empty(accesses))
+        Some(in_order(accesses.collect()))
     }
 
     fn row_accesses(&self, table: &Table) -> Option<Vec<Access>> {
         let (rows, found) = self.combinations(table, &table.key);
-        let accesses: HashSet<_> = if found == table.key.len() {
+        let accesses: Vec<_> = if found == table.key.len() {
             let keys = rows.iter().map(|row| table.row_key(row));
             keys.map(Access::Row).collect()
         } else {
@@ -778,7 +813,7 @@ impl KnownValues {
             });
             ranges.collect()
         };
-        Some(without_empty(accesses))
+        Some(in_order(accesses))
     }
 
     /// The direction in which an index, or without one the primary key, has to be read so that the rows come
@@ -848,14 +883,23 @@ fn without_conversion(e: &Expr) -> &Expr {
     }
 }
 
-fn without_empty(accesses: HashSet<Access>) -> Vec<Access> {
+/// Each of these places once, without those that are empty. All are of the same kind. What is next to each other in the store
+/// also is here, so that a shard finds it quickly. Ranges without anything between them become one, such as those of the numbers
+/// 7 and 8.
+fn in_order(mut accesses: Vec<Access>) -> Vec<Access> {
     let is_empty = |access: &Access| match access {
         Access::Rows { range, .. } | Access::Index { range, .. } => {
             range.end.as_ref().is_some_and(|e| *e <= range.start)
         }
         _ => false,
     };
-    accesses.into_iter().filter(|a| !is_empty(a)).collect()
+    accesses.retain(|access| !is_empty(access));
+    accesses.sort_unstable_by(|a, b| a.position().cmp(&b.position()));
+    // This has to be done before, because a range that was joined to another isn't equal to its copy any more.
+    accesses.dedup();
+    // `dedup_by` gives the later one first.
+    accesses.dedup_by(|next, last| last.goes_on_with(next));
+    accesses
 }
 
 /// The lowest and highest value of a column, and whether it can have that value itself.

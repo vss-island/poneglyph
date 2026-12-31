@@ -30,7 +30,7 @@ use crate::sql::addition::{Addition, add_to, additions, load_row};
 use crate::sql::catalog::TableIndex;
 use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
-use crate::store::{Checkpoint, Direction, Keys, Near, Scan, Store};
+use crate::store::{Checkpoint, Direction, Keys, Near, NearRanges, Scan, Store};
 use crate::types::{
     Duplicate, Redefined, Reject, RowKey, RowRange, ShardId, Steps, Unreferenced, Version,
     Versions, Write,
@@ -896,6 +896,16 @@ impl State {
     ) -> Result<Entries<'_>, StorageError> {
         let keys = entry::index_keys(index, range);
         Ok(Entries(self.store.scan_in(keys, direction)?))
+    }
+
+    /// Does the same as [`Self::entries_now`] for several ranges. That is faster if they are near each other, and in ascending
+    /// order.
+    pub fn entries_near(&self, index: TableNumber, direction: Direction) -> NearEntries<'_> {
+        let all = entry::index_keys(index, &RowRange::default());
+        NearEntries {
+            entries: NearRanges::new(&self.store, all.end, direction),
+            index,
+        }
     }
 
     /// Like [`Self::row_at`], without the place of the row.
@@ -2258,25 +2268,50 @@ pub(crate) struct EntryNow<'a> {
 
 impl Entries<'_> {
     pub fn next(&mut self) -> Result<Option<EntryNow<'_>>, StorageError> {
-        loop {
-            if !self.0.next()? {
-                return Ok(None);
-            }
+        while self.0.next()? {
             if self.0.value().is_some() {
-                break;
+                return EntryNow::of(self.0.key(), self.0.value()).map(Some);
             }
         }
-        let found = entry::decode_row_key(self.0.key()).and_then(|entry| {
-            let (row_key, is_cut) = IndexEntry::row_key(entry, self.0.value()?)?;
-            Some(EntryNow {
+        Ok(None)
+    }
+}
+
+impl<'a> EntryNow<'a> {
+    fn of(key: &'a [u8], value: Option<&'a [u8]>) -> Result<Self, StorageError> {
+        let found = entry::decode_row_key(key).and_then(|entry| {
+            let (row_key, is_cut) = IndexEntry::row_key(entry, value?)?;
+            Some(Self {
                 entry,
                 row_key,
                 is_cut,
             })
         });
-        found
-            .map(Some)
-            .ok_or_else(|| unreadable("an entry of an index"))
+        found.ok_or_else(|| unreadable("an entry of an index"))
+    }
+}
+
+/// See [`State::entries_near`].
+pub(crate) struct NearEntries<'a> {
+    entries: NearRanges<'a>,
+    index: TableNumber,
+}
+
+impl NearEntries<'_> {
+    /// Goes to the start of a range. `is_last` says that there is no other one after it.
+    pub fn go_to(&mut self, range: &RowRange, is_last: bool) -> Result<(), StorageError> {
+        let keys = entry::index_keys(self.index, range);
+        self.entries.go_to(keys, is_last)
+    }
+
+    /// The next entry of the range.
+    pub fn next(&mut self) -> Result<Option<EntryNow<'_>>, StorageError> {
+        while self.entries.next()? {
+            if self.entries.value().is_some() {
+                return EntryNow::of(self.entries.key(), self.entries.value()).map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 

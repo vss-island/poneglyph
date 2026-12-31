@@ -142,6 +142,8 @@ pub(crate) struct Running {
     pub(super) part: Option<Part<Arc<Select>>>,
     /// Whether it has begun to read this shard.
     has_begun: bool,
+    /// Whether the part also has what was in other shards.
+    has_others: bool,
     /// The access that is being read, and how far.
     access: usize,
     seen: Seen,
@@ -217,6 +219,7 @@ impl Running {
             scan,
             part: None,
             has_begun: false,
+            has_others: false,
             access: 0,
             seen: Seen::Nothing,
             without_index: false,
@@ -255,8 +258,7 @@ impl Running {
         for (scan, state, confirmed) in shards {
             let running = match &mut running {
                 Some(running) => {
-                    if scan.select.distinct_on > 0 {
-                        // Its first rows are only known within a shard.
+                    if running.is_by_shard() {
                         parts.extend(running.part.take().map(Part::finish));
                     }
                     running.go_to(scan.clone());
@@ -272,12 +274,34 @@ impl Running {
         Ok(parts)
     }
 
-    /// Goes on with another shard.
-    fn go_to(&mut self, scan: Arc<Scan>) {
+    /// Runs on whoever looks at a shard. Returns `None` if it has to pause. Otherwise it can [go to](Self::go_to) another
+    /// shard, or [end](Self::end).
+    pub fn look(&mut self, state: &State, pace: &Pace) -> Option<Result<(), SqlError>> {
+        match self.step_as_of(None, state, pace) {
+            Ok(true) => Some(Ok(())),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// What it has found in all shards that it went to.
+    pub fn end(self) -> Option<PartResult> {
+        self.part.map(Part::finish)
+    }
+
+    /// Whether what it finds in several shards can't come together at once, because the first rows are only known within a
+    /// shard.
+    pub fn is_by_shard(&self) -> bool {
+        self.scan.select.distinct_on > 0
+    }
+
+    /// Goes on with the same query in another shard.
+    pub fn go_to(&mut self, scan: Arc<Scan>) {
         self.scan = scan;
         self.has_begun = false;
         if let Some(part) = &mut self.part {
             part.end_shard();
+            self.has_others = true;
         }
     }
 
@@ -330,6 +354,9 @@ impl Running {
         ) && state.is_dropped(*index)
         {
             // This has paused in the middle of an index that is gone now, so it starts again without it.
+            if self.has_others {
+                return Err(too_old());
+            }
             self.part = None;
             self.has_begun = false;
         }
@@ -369,13 +396,23 @@ impl Running {
         let direction = scan
             .direction
             .filter(|_| accesses.len() == 1 && !self.without_index);
+        let mut near = match accesses.first() {
+            Some(Access::Index { index, .. }) if self.by_entries => {
+                let direction = direction.unwrap_or(Direction::Ascending);
+                let rows = state.rows_near(table.number, direction);
+                Some((state.entries_near(*index, direction), rows))
+            }
+            _ => None,
+        };
         while let Some(access) = accesses.get(self.access) {
             part.is_ordered = direction.is_some() && !self.is_cut;
             let direction = direction.unwrap_or(Direction::Ascending);
             let place = (access, direction, &self.seen);
-            let step = if self.by_entries {
+            let step = if let Some((entries, rows)) = &mut near {
                 let covering = self.covering.as_mut().and_then(Option::as_mut);
-                scan.add_entries(state, covering, place, part, &mut self.is_cut, pace)?
+                let is_last = self.access + 1 == accesses.len();
+                let entries = (entries, is_last, rows);
+                scan.add_entries(entries, covering, place, part, &mut self.is_cut, pace)?
             } else {
                 scan.add(state, at, place, part, &mut self.is_cut, pace)?
             };
@@ -441,17 +478,17 @@ impl Scan {
     }
 
     /// Does the same as [`Self::add`] for the rows of now by the entries of an index, and from these alone if they have
-    /// all that is needed.
+    /// all that is needed. `is_last` says that there is no other place after this one.
     fn add_entries(
         &self,
-        state: &State,
+        (entries, is_last, rows): (&mut NearEntries<'_>, bool, &mut NearRows<'_>),
         mut covering: Option<&mut Covering>,
         (access, direction, seen): (&Access, Direction, &Seen),
         part: &mut Part<Arc<Select>>,
         is_cut: &mut bool,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
-        let Access::Index { index, range, .. } = access else {
+        let Access::Index { range, .. } = access else {
             unreachable!("all are of the same index");
         };
         let table = self.table();
@@ -459,8 +496,7 @@ impl Scan {
         if let Seen::Rows(entry) = seen {
             range = range.beyond(entry, direction);
         }
-        let mut entries = state.entries_now(*index, &range, direction)?;
-        let mut rows = state.rows_near(table.number, direction);
+        entries.go_to(&range, is_last)?;
         while let Some(found) = entries.next()? {
             let mut size = found.entry.len();
             let progress = if self.hidden.contains(found.row_key) {
