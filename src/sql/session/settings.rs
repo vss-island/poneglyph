@@ -115,7 +115,9 @@ impl Session {
     /// Works out whom the statements run for now.
     pub(super) fn find_actor(&mut self, catalog: &Catalog) {
         let users = &catalog.users;
-        if self.acting.as_ref().is_none_or(|a| a.0 != catalog.edition) {
+        // The second one counts what others do while a transaction has its own tables.
+        let edition = (catalog.edition, catalog.changes);
+        if self.acting.as_ref().is_none_or(|a| a.0 != edition) {
             self.numbers.renew_user(users);
         }
         let session = self.settings().chosen_session_role();
@@ -127,17 +129,17 @@ impl Session {
             Some((_, role)) => role,
             None => self.numbers.user_role(users),
         };
-        if let Some((edition, known)) = self.acting
+        if let Some((then, known)) = self.acting
             && known == role
             // The built-in one can do everything, whatever else changes.
-            && (edition == catalog.edition || role == Role::FIRST)
+            && (then == edition || role == Role::FIRST)
         {
             return;
         }
         let user = self.numbers.user();
         let name = chosen.map_or(&*user, |(name, _)| name);
         let actor = Actor::of(users, role, users.known_name(role).unwrap_or(name).into());
-        self.acting = Some((catalog.edition, role));
+        self.acting = Some((edition, role));
         self.numbers.set_actor(actor.into());
     }
 

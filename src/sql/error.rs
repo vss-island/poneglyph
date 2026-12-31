@@ -5,6 +5,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::catalog::Table;
+use crate::numbers::TableNumber;
 use crate::storage::StorageError;
 
 /// See <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
@@ -111,6 +113,8 @@ pub struct SqlError {
 pub(crate) struct NamedRow {
     /// The table. Only who may read it can know the values.
     pub table: String,
+    /// Its number, or that of its index that has the values.
+    pub number: Option<TableNumber>,
     text: String,
     /// Where the values begin in the text, if there are any.
     values: Option<usize>,
@@ -118,19 +122,21 @@ pub(crate) struct NamedRow {
 
 impl NamedRow {
     /// `values` are those of its key.
-    pub fn new(table: &str, columns: &str, values: &str) -> Self {
-        let start = format!("\"{table}\" ({columns})=(");
+    pub fn new(table: &Table, columns: &str, values: &str) -> Self {
+        let start = format!("\"{}\" ({columns})=(", table.name);
         Self {
-            table: table.into(),
+            table: table.name.clone(),
+            number: Some(table.number),
             values: Some(start.len()),
             text: format!("{start}{values})"),
         }
     }
 
     /// The same if the values come from a row of another table.
-    pub fn with_values_of(&self, table: &str) -> Self {
+    pub fn with_values_of(&self, table: &Table) -> Self {
         Self {
-            table: table.into(),
+            table: table.name.clone(),
+            number: Some(table.number),
             ..self.clone()
         }
     }
@@ -141,6 +147,7 @@ impl From<String> for NamedRow {
     fn from(text: String) -> Self {
         Self {
             table: String::new(),
+            number: None,
             text,
             values: None,
         }

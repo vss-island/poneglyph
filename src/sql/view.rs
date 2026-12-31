@@ -49,7 +49,7 @@ pub(crate) struct Read {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct View {
     pub number: TableNumber,
     pub version: Version,

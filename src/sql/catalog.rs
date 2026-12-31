@@ -1763,6 +1763,65 @@ impl Catalog {
         Ok(new)
     }
 
+    /// The same tables with the rights that others have changed meanwhile, or `None` if nobody has changed anything. This
+    /// one is of a transaction that has changed `pending`, and `newest` is the shared one.
+    ///
+    /// Without this, a transaction that makes a table would keep the rights from when it did.
+    pub fn with_rights_of(&self, newest: &Self, pending: &Pending) -> Option<Self> {
+        if newest.changes == self.changes {
+            return None;
+        }
+        let known = self.first_new.map_or(self.list.len(), |n| n.get() as usize);
+        // Later numbers can stand for something else there.
+        let is_same = |number: TableNumber| {
+            (number.get() as usize) < known
+                && !pending.dropped.contains(&number)
+                && !pending.redefined.contains_key(&number)
+        };
+        let mut new = self.clone();
+        new.changes = newest.changes;
+        new.users = Users::default();
+        for (users, is_theirs) in [(&newest.users, true), (&self.users, false)] {
+            for (name, user) in users.all() {
+                if is_same(user.number) == is_theirs {
+                    new.users.insert(name.into(), user.clone());
+                }
+            }
+        }
+        if self.common_entry.is_none_or(is_same) {
+            new.common.clone_from(&newest.common);
+        }
+        let tables = newest.tables.values();
+        let mut rights: HashMap<_, _> = tables.map(|t| (t.number, &t.about.access)).collect();
+        let views = newest.views.values();
+        rights.extend(views.map(|v| (v.number, &v.new.about.access)));
+        let sequences = newest.sequences.by_number.values();
+        rights.extend(sequences.map(|s| (s.number, &s.about.access)));
+        let newer = |number, access: &Access| {
+            let newer = rights.get(&number).filter(|_| is_same(number));
+            newer.filter(|newer| **newer != access).copied()
+        };
+        for table in new.tables.values_mut() {
+            if let Some(access) = newer(table.number, &table.about.access) {
+                let about = &mut Arc::make_mut(table).about;
+                Arc::make_mut(about).access.clone_from(access);
+            }
+        }
+        for view in new.views.values_mut() {
+            if let Some(access) = newer(view.number, &view.new.about.access) {
+                let about = &mut Arc::make_mut(view).new.about;
+                Arc::make_mut(about).access.clone_from(access);
+            }
+        }
+        for sequence in new.sequences.by_number.values_mut() {
+            if let Some(access) = newer(sequence.number, &sequence.about.access) {
+                let about = &mut Arc::make_mut(sequence).about;
+                Arc::make_mut(about).access.clone_from(access);
+            }
+        }
+        Some(new)
+    }
+
     /// Which of the new tables and indexes this is, from 0, or `None` if it isn't new.
     pub fn place_among_new(&self, number: TableNumber) -> Option<usize> {
         let place = number.get().checked_sub(self.first_new?.get())?;

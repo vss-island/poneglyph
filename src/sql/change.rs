@@ -565,6 +565,18 @@ impl OwnRows {
         }
     }
 
+    /// The same with the rights that count now, also if others have changed them since the transaction changed a table.
+    pub fn rights(&self, db: &Database) -> Arc<Catalog> {
+        let newest = db.catalog();
+        match &self.changed {
+            Some((pending, catalog)) => match catalog.with_rights_of(&newest, pending) {
+                Some(newer) => newer.into(),
+                None => catalog.clone(),
+            },
+            None => newest,
+        }
+    }
+
     /// Whether the transaction makes, drops or alters tables.
     pub fn has_changed_tables(&self) -> bool {
         self.changed.is_some()

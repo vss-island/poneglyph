@@ -189,6 +189,8 @@ async fn errors_show_keys_only_to_those_who_may_read_them() {
     let sql = "INSERT INTO t VALUES (71, 1, 81), (72, 2, 81); INSERT INTO r VALUES (1, 71)";
     run(&first, sql).await;
     let ann = connect(&server, "ann").await;
+    run(&first, "CREATE USER eve; GRANT ALL ON t, r TO eve").await;
+    let eve = connect(&server, "eve").await;
     let statements = [
         ("UPDATE t SET a = 5", "23505", "(a, b)=(", "5, 81"),
         ("UPDATE t SET id = 5", "23505", "(id)=(", "5"),
@@ -197,7 +199,7 @@ async fn errors_show_keys_only_to_those_who_may_read_them() {
     ];
     for begin in ["", "BEGIN; SAVEPOINT s; "] {
         for (sql, state, start, values) in statements {
-            for (client, shown) in [(&first, values), (&ann, "…")] {
+            for (client, shown) in [(&first, values), (&eve, values), (&ann, "…")] {
                 let error = simple(client, &format!("{begin}{sql}")).await;
                 let error = error.expect_err(sql);
                 run(client, "ROLLBACK").await;
@@ -235,6 +237,51 @@ async fn errors_of_copy_in_parts_show_no_keys() {
         let error = sink.as_mut().finish().await.expect_err("the row is there");
         let error = error.as_db_error().unwrap();
         assert!(error.message().contains(shown), "{error}");
+    }
+}
+
+/// A transaction that makes a table keeps its own list of tables, but not its rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_revoked_is_gone_in_open_transactions() {
+    let server = Server::start(1);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t;
+               CREATE SEQUENCE s; CREATE ROLE readers; CREATE USER ann; CREATE USER boss SUPERUSER;
+               GRANT CREATE ON SCHEMA public TO ann";
+    run(&first, sql).await;
+    let (ann, boss) = (
+        connect(&server, "ann").await,
+        connect(&server, "boss").await,
+    );
+    let cases = [
+        ("GRANT SELECT ON t TO ann", "SELECT * FROM t"),
+        ("GRANT SELECT ON v TO ann", "SELECT * FROM v"),
+        ("GRANT USAGE ON SEQUENCE s TO ann", "SELECT nextval('s')"),
+        ("GRANT INSERT (id) ON t TO ann", "INSERT INTO t VALUES (1)"),
+        ("GRANT readers TO ann", "SELECT * FROM t"),
+    ];
+    run(&first, "GRANT SELECT ON t TO readers").await;
+    for (grant, sql) in cases {
+        let revoke = grant.replace("GRANT", "REVOKE").replace(" TO ", " FROM ");
+        run(&first, grant).await;
+        run(&ann, "BEGIN; CREATE TABLE own (id int PRIMARY KEY)").await;
+        run(&ann, &format!("SAVEPOINT a; {sql}; ROLLBACK TO a")).await;
+        run(&first, &revoke).await;
+        let error = simple(&ann, sql).await.expect_err(sql);
+        assert_eq!(state(&error), "42501", "{sql}");
+        // What is its own stays so.
+        run(&ann, "ROLLBACK TO a; INSERT INTO own VALUES (1)").await;
+        run(&ann, "ROLLBACK").await;
+    }
+    let sql =
+        "BEGIN; CREATE ROLE new; CREATE TABLE own (id int PRIMARY KEY); GRANT SELECT ON own TO new;
+               SET LOCAL ROLE new; SELECT * FROM own; RESET ROLE; SAVEPOINT a";
+    run(&boss, sql).await;
+    run(&first, "ALTER USER boss NOSUPERUSER").await;
+    for sql in ["SELECT * FROM t", "DROP TABLE t", "CREATE ROLE other"] {
+        let error = simple(&boss, sql).await.expect_err(sql);
+        assert_eq!(state(&error), "42501", "{sql}");
+        run(&boss, "ROLLBACK TO a").await;
     }
 }
 

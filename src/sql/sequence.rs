@@ -424,6 +424,8 @@ pub(crate) struct Numbers {
     session_user: Mutex<Option<Arc<str>>>,
     /// Whom the statement runs for.
     actor: Mutex<Arc<Actor>>,
+    /// The rights that count now, if the transaction has its own list of tables. That can have older ones.
+    rights: Mutex<Option<Arc<Catalog>>>,
     db: Arc<Database>,
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
@@ -527,6 +529,7 @@ impl Numbers {
             user: Mutex::new((USER.into(), Some(Role::FIRST))),
             session_user: Mutex::default(),
             actor: Mutex::new(Actor::first().into()),
+            rights: Mutex::default(),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
@@ -726,6 +729,20 @@ impl Numbers {
         *lock(&self.actor) = actor;
     }
 
+    /// See [`OwnRows::rights`](super::change::OwnRows::rights).
+    pub fn set_rights(&self, rights: Option<Arc<Catalog>>) {
+        *lock(&self.rights) = rights;
+    }
+
+    /// Fails unless the client has one of these rights on a sequence.
+    fn check_rights(&self, sequence: &Sequence, any: Rights) -> Result<(), SqlError> {
+        let rights = lock(&self.rights).clone();
+        let newest = rights.as_ref().and_then(|r| r.sequence(sequence.number));
+        let access = &newest.map_or(&sequence.about, |s| &s.about).access;
+        let actor = self.actor();
+        actor.check(access, Kind::Sequence, any, "sequence", &sequence.name)
+    }
+
     pub fn set_read_only(&self, is_read_only: bool) {
         self.is_read_only.store(is_read_only, Ordering::Relaxed);
     }
@@ -839,9 +856,7 @@ impl Numbers {
             let message = "lastval is not yet defined in this session";
             let last = last.ok_or_else(|| SqlError::new(code::NOT_POSSIBLE_NOW, message))?;
             if let Some(sequence) = catalog.all_sequences().find(|s| s.number == last.0) {
-                let (access, name) = (&sequence.about.access, &sequence.name);
-                let any = Rights::USAGE.and(Rights::SELECT);
-                (self.actor()).check(access, Kind::Sequence, any, "sequence", name)?;
+                self.check_rights(sequence, Rights::USAGE.and(Rights::SELECT))?;
             }
             return Ok(Value::Int(last.1));
         };
@@ -857,9 +872,7 @@ impl Numbers {
         };
         // An identity column takes its numbers for whoever may insert rows.
         if args != [Value::Bool(true)] {
-            let (access, name) = (&sequence.about.access, &sequence.name);
-            let actor = self.actor();
-            actor.check(access, Kind::Sequence, rights, "sequence", name)?;
+            self.check_rights(&sequence, rights)?;
         }
         let what = match function {
             CatalogFunction::NextNumber => "nextval()",

@@ -295,6 +295,10 @@ fn is_own(name: &str) -> bool {
 /// Checks a value for a setting, and returns it as it is shown, or `None` if it is what the setting is without this.
 /// No value stands for the keyword `DEFAULT`.
 pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>, SqlError> {
+    if name == IS_SUPERUSER {
+        let message = format!("parameter \"{name}\" cannot be changed");
+        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
+    }
     let Some(given) = given else {
         return match setting(name).is_some() || is_own(name) {
             true => Ok(None),
@@ -302,10 +306,6 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         };
     };
     let value = given.to_lowercase();
-    if name == IS_SUPERUSER {
-        let message = format!("parameter \"{name}\" cannot be changed");
-        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
-    }
     if is_role(name) {
         let what = format!("{name} in this place");
         return Err(SqlError::unsupported(what).hint("Use SET ROLE."));

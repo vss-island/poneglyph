@@ -117,10 +117,14 @@ impl Users {
         name == USER || self.0.contains_key(name)
     }
 
+    /// Also the built-in one, if it has an entry.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &User)> {
+        self.0.iter().map(|(name, user)| (name.as_str(), user))
+    }
+
     /// Without the built-in one.
     pub fn others(&self) -> impl Iterator<Item = (&str, &User)> {
-        let all = self.0.iter().map(|(name, user)| (name.as_str(), user));
-        all.filter(|(name, _)| *name != USER)
+        self.all().filter(|(name, _)| *name != USER)
     }
 
     pub fn role(&self, name: &str) -> Option<Role> {

@@ -92,5 +92,5 @@ pub(crate) fn describe_key(table: &Table, values: &[Value]) -> NamedRow {
     let names: Vec<_> = table.key.iter().map(|i| &*table.columns[*i].name).collect();
     let values: Vec<_> = table.key.iter().map(|i| values[*i].to_string()).collect();
     let (names, values) = (names.join(", "), values.join(", "));
-    NamedRow::new(&table.name, &names, &values)
+    NamedRow::new(table, &names, &values)
 }

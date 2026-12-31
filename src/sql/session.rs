@@ -93,7 +93,7 @@ pub(crate) struct Session {
     copy: Option<Copy>,
     settings: Settings,
     /// The role that the last statement ran for, and for which tables it was looked up.
-    acting: Option<(Edition, Role)>,
+    acting: Option<((Edition, u64), Role)>,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -740,8 +740,14 @@ impl Session {
         };
         let actor = self.numbers.actor();
         let can_read = actor.is_superuser() || {
-            let catalog = self.catalog();
-            let access = catalog.table(&row.table).map(|table| &table.about.access);
+            let catalog = self.rights();
+            // Somebody else can have made another table with this name.
+            let table = catalog.table(&row.table).filter(|table| {
+                let mut indexes = table.indexes.iter().map(|index| index.number);
+                row.number
+                    .is_some_and(|n| n == table.number || indexes.any(|index| index == n))
+            });
+            let access = table.map(|table| &table.about.access);
             let rights = access.map(|access| access.rights_of(Kind::Table, &actor.roles));
             rights.is_some_and(|rights| rights.has(Rights::SELECT))
         };
@@ -1031,6 +1037,14 @@ impl Session {
         }
     }
 
+    /// The same with the rights that count now.
+    fn rights(&self) -> Arc<Catalog> {
+        match &self.transaction {
+            Some(open) => open.own.rights(&self.db),
+            None => self.db.catalog(),
+        }
+    }
+
     pub async fn execute(
         &mut self,
         prepared: &Prepared,
@@ -1086,7 +1100,10 @@ impl Session {
             };
             let result = match newer {
                 Ok(newer) => {
-                    self.find_actor(&catalog);
+                    let rights = self.rights();
+                    self.find_actor(&rights);
+                    let is_own = !rights.edition.is_shared();
+                    self.numbers.set_rights(is_own.then(|| rights.clone()));
                     let (plan, needs) = match newer.as_deref() {
                         Some(newer) => (&newer.plan, &newer.needs[..]),
                         None => (plan, &prepared.needs[..]),
@@ -1094,11 +1111,10 @@ impl Session {
                     let needs = if prepared.is_free { &[] } else { needs };
                     let actor = self.numbers.actor();
                     let is_allowed = match plan.changes_a_definition() {
-                        true => needs::check_schema(&catalog, &actor),
+                        true => needs::check_schema(&rights, &actor),
                         false => Ok(()),
                     };
-                    let is_allowed =
-                        is_allowed.and_then(|()| needs::check(needs, &catalog, &actor));
+                    let is_allowed = is_allowed.and_then(|()| needs::check(needs, &rights, &actor));
                     let changes_rows = matches!(
                         plan,
                         Plan::Insert(_) | Plan::Change(_) | Plan::WithChanges(_)
@@ -1187,7 +1203,7 @@ impl Session {
                 let catalog = self.catalog();
                 let newer = prepared.plan_again(&catalog)?;
                 let needs = newer.as_ref().map_or(&prepared.needs, |newer| &newer.needs);
-                needs::check(needs, &catalog, &self.numbers.actor())?;
+                needs::check(needs, &self.rights(), &self.numbers.actor())?;
                 let newer = newer.as_ref().map(|newer| &newer.plan);
                 let plan = newer.or(prepared.plan());
                 (plan.cloned().unwrap_or(Plan::Rollback), &args[..])
@@ -3756,7 +3772,7 @@ fn row_missing(row: &NamedRow, (table, name): &(Arc<Table>, String)) -> SqlError
         table.name
     );
     // The values are those of the row that refers to it.
-    SqlError::new(code::REFERENCE, message).about(&row.with_values_of(&table.name))
+    SqlError::new(code::REFERENCE, message).about(&row.with_values_of(table))
 }
 
 /// Refuses to drop a `UNIQUE` constraint that a foreign key refers to.

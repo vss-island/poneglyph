@@ -893,3 +893,16 @@ RESET ROLE
 
 statement ok
 DROP TABLE public.pg_class
+
+# A wrong name of a right is an error, whatever it is for.
+
+statement error (22023)
+SELECT has_table_privilege(0::oid, 'NONSENSE')
+
+query B
+SELECT has_table_privilege(0::oid, 'SELECT')
+----
+NULL
+
+statement error (55000)
+SELECT set_config('is_superuser', NULL, false)

@@ -242,9 +242,10 @@ impl System {
                 Actor::of(&self.users, role, self.users.name_of(role))
             }
         };
+        // A wrong one is also an error for something that isn't there.
+        let asked = what.read(privilege)?;
         let relation = |oid: &i64| self.relations.get(oid);
         let has = |acl: &Acl, owner| -> Result<bool, SqlError> {
-            let asked = what.read(privilege)?;
             Ok(actor.is_superuser() || has(&asked, acl, owner, &actor.roles))
         };
         let of = |access: &Access, kind| has(&access.acl(kind), Some(access.owner));
@@ -332,7 +333,7 @@ impl System {
             (Privilege::Role, [role]) => {
                 let role = role_of(role)?;
                 let is_in = |via| self.users.roles_of(actor.role, via).contains(&role);
-                let mut asked = what.read(privilege)?.into_iter();
+                let mut asked = asked.iter();
                 actor.is_superuser()
                     || asked.any(|asked| {
                         if asked.option {
