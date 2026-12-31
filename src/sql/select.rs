@@ -738,6 +738,9 @@ fn run_filled(
 /// In the last case, the query was planned for the old one, and only its version makes the shards refuse that. A view that has
 /// changed shows in nothing else. A transaction can read by an older definition on purpose, see [`Table::newer`].
 ///
+/// Nor does it work if somebody has added a column. The columns of the tables after this one, and the posting times, would then
+/// be somewhere else than in the plan.
+///
 /// It doesn't have the indexes that the transaction makes itself. The shards don't have them either, and there somebody
 /// else's index can have the same number.
 fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
@@ -745,9 +748,10 @@ fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
     let newest = catalog.newest(table).filter(|_| !table.is_new)?;
     // It is older if the transaction itself alters the table.
     let is_known = newest.version <= table.version || table.newer == Some(newest.version);
-    // The transaction is just adding a column.
-    let lacks_columns = newest.columns.len() + usize::from(table.shows_time) < table.columns.len();
-    if !is_known || lacks_columns {
+    // The transaction itself can be adding one, too.
+    let has_same_columns =
+        newest.columns.len() + usize::from(table.shows_time) == table.columns.len();
+    if !is_known || !has_same_columns {
         return None;
     }
     Some(match table.shows_time {

@@ -16,7 +16,7 @@ use crate::sql::system::number_of;
 use crate::types::RowRange;
 
 /// A number for a catalog that only this transaction has.
-pub(super) fn next_view() -> u64 {
+pub(in crate::sql) fn next_view() -> u64 {
     static VIEWS: AtomicU64 = AtomicU64::new(1);
     VIEWS.fetch_add(1, Ordering::Relaxed)
 }

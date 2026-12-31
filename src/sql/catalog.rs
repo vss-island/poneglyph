@@ -63,8 +63,8 @@ pub(crate) struct Table {
     #[serde(skip)]
     pub is_new: bool,
     /// The version that others have given it since the transaction that uses it made or altered a table. The transaction goes
-    /// on with the older definition, and reads the rows by that. Its changes of the rows still have the older version, so
-    /// that the shards refuse them.
+    /// on with the older definition, and reads the rows by that, unless they have more columns now. Its changes of the rows
+    /// still have the older version, so that the shards refuse them.
     #[serde(skip)]
     pub newer: Option<Version>,
     /// Whether the last column is the posting time, see [`Self::with_time`].
@@ -1937,8 +1937,8 @@ impl Catalog {
     /// one is of a transaction, and `newest` is the shared one.
     ///
     /// Without this, a transaction that makes a table would keep the rights from when it did. One that has changed something
-    /// older can't go on when this returns something, see [`Self::is_too_old`].
-    pub fn with_rights_of(&self, newest: &Self) -> Option<Self> {
+    /// older can't go on when this returns something, see [`Self::is_too_old`]. `view` must be a number that is only used for this.
+    pub fn with_rights_of(&self, newest: &Self, view: u64) -> Option<Self> {
         if newest.changes == self.rights_as_of {
             return None;
         }
@@ -1947,7 +1947,7 @@ impl Catalog {
         let mut new = self.clone();
         new.rights_as_of = newest.changes;
         // What was planned before doesn't know the newer versions of the tables.
-        new.edition.changes = newest.edition.changes;
+        new.edition.view = view;
         new.system = OnceLock::new();
         let later = newest.users.all().filter(|(_, user)| !is_same(user.number));
         let later: BTreeSet<_> = later.map(|(_, user)| Role::of(user.number)).collect();

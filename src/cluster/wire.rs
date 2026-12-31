@@ -148,6 +148,7 @@ pub(crate) enum MoveResponse {
     Done,
     /// Empty at the end of the log.
     Log {
+        #[serde(with = "crate::at_once")]
         bytes: Vec<u8>,
         /// How long the whole log was at that moment.
         len: u64,
