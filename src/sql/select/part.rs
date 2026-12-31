@@ -309,13 +309,12 @@ impl<S: Deref<Target = Select>> Part<S> {
                 compute_into(keys, row, &mut self.key)?;
                 for (number, set) in grouping.sets.iter().enumerate() {
                     self.steps.next()?;
-                    let value = |(i, value): (usize, &Value)| match set.contains(&i) {
-                        true => value.clone(),
-                        false => Value::Null,
-                    };
+                    // Looking for each key in the set would take the square of the keys' number.
                     self.key_of_set.clear();
-                    let keys = self.key.iter().enumerate().map(value);
-                    self.key_of_set.extend(keys);
+                    self.key_of_set.resize(keys.len(), Value::Null);
+                    for &i in set {
+                        self.key_of_set[i] = self.key[i].clone();
+                    }
                     self.key_of_set.push(Value::Int(number as i64));
                     let totals = match self.groups.entry_ref(&self.key_of_set[..]) {
                         EntryRef::Occupied(e) => e.into_mut(),
