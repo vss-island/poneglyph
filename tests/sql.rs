@@ -1299,9 +1299,13 @@ async fn joins_that_are_too_large_are_refused() {
     assert_eq!(text(&client, sql).await.unwrap(), "2999|0");
     let sql = "SELECT x.a, y.a FROM t x, t y LIMIT 7";
     assert_eq!(text(&client, sql).await.unwrap().split(' ').count(), 7);
-    // The rows of the result need too much memory, and those on the way are too many.
+    // Some rows need too much memory, and others are too many.
     for (sql, state) in [
-        ("SELECT x.a, y.a FROM t x, t y", "53200"),
+        (
+            "SELECT x.*, y.*, x.*, y.*, x.*, y.*, x.*, y.* FROM t x, t y",
+            "53200",
+        ),
+        ("SELECT x.a, y.a FROM t x, t y", "54000"),
         ("SELECT count(*) FROM t x, t y GROUP BY x.a, y.a", "53200"),
         ("SELECT count(*) FROM t x, t y, t z", "54000"),
     ] {

@@ -1,0 +1,7 @@
+/// The theme of Poneglyph: the stone under a red sun.
+/// What a theme can do: https://github.com/vss-island/kozuki/blob/main/docs/write/theme.md
+namespace theme
+
+pub fn theme() -> look.Theme {
+    look.blood().showing(look.stone())
+}

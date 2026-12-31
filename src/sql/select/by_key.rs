@@ -435,7 +435,7 @@ fn look_by_index(
         for (state, confirmed) in states {
             let at = confirmed.unwrap_or_else(|| state.latest_time(None));
             // Old rows are found in another way.
-            let is_now = at == Time::MAX && state.usable(number, at) == Usable::Yes;
+            let is_now = state.is_same_since(at) && state.usable(number, at) == Usable::Yes;
             if !is_now || !is_current(state, table, at) {
                 return None;
             }

@@ -219,6 +219,12 @@ impl Places {
         self.links.iter().find(|link| link.node == node)
     }
 
+    /// Whether this node leads all shards.
+    pub fn are_all_here(&self) -> bool {
+        let is_here = |place: &Place| place.is_running && matches!(place.at, At::Here(_));
+        self.read().iter().all(is_here)
+    }
+
     /// See [`Place::here`].
     fn here(&self, shard: ShardId) -> Option<(Sender<Mail>, Arc<dyn Glass>)> {
         let places = self.read();
@@ -646,13 +652,8 @@ impl Places {
         read: impl FnOnce(&[(&State, Option<Time>)]) -> R,
     ) -> Result<R, CantLook> {
         let places = self.read();
-        let glass = |shard: &ShardId| {
-            let place = places.get(usize::from(shard.0))?;
-            let is_here = place.is_running && matches!(place.at, At::Here(_));
-            place.glass.as_ref().filter(|_| is_here)
-        };
         // First of all, because it's no use to try again if one of them can't be looked at.
-        let glasses = shards.iter().map(|(shard, _)| glass(shard));
+        let glasses = shards.iter().map(|(shard, _)| glass_of(&places, *shard));
         let glasses: Vec<_> = glasses.collect::<Option<_>>().ok_or(CantLook::Ever)?;
         let views = glasses.into_iter().map(|glass| glass.look());
         let views: Vec<_> = views.collect::<Option<_>>().ok_or(CantLook::Now)?;
@@ -670,10 +671,8 @@ impl Places {
         read: impl FnOnce(&State, Option<Time>) -> R,
     ) -> Result<R, CantLook> {
         let places = self.read();
-        let place = places.get(usize::from(shard.0));
-        let place = place.filter(|p| p.is_running && matches!(p.at, At::Here(_)));
-        let glass = place.and_then(|p| p.glass.as_ref());
-        let view = glass.ok_or(CantLook::Ever)?.look().ok_or(CantLook::Now)?;
+        let glass = glass_of(&places, shard).ok_or(CantLook::Ever)?;
+        let view = glass.look().ok_or(CantLook::Now)?;
         let (state, confirmed) = view.settled(scope).ok_or(CantLook::Now)?;
         Ok(read(state, confirmed))
     }
@@ -684,6 +683,11 @@ impl Places {
         let places = self.read();
         let glass = places.get(usize::from(shard.0))?.glass.as_ref()?;
         Some(glass.log_end())
+    }
+
+    /// Looks at the clock of a shard, see [`Shard::seen`]. If that isn't possible, it has to be [asked](Self::clock).
+    pub fn seen(&self, shard: ShardId) -> Option<Time> {
+        glass_of(&self.read(), shard)?.look()?.seen()
     }
 
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
@@ -818,6 +822,13 @@ fn read_input<Q: Ask>(
     }
 }
 
+/// To look at a shard that runs here and has no copies on other nodes.
+fn glass_of(places: &[Place], shard: ShardId) -> Option<&Arc<dyn Glass>> {
+    let place = places.get(usize::from(shard.0))?;
+    let is_here = place.is_running && matches!(place.at, At::Here(_));
+    place.glass.as_ref().filter(|_| is_here)
+}
+
 /// Answers a question of another node. `wrap` makes the answer to `Q` an [`Answer`].
 fn respond_to<Q: Ask>(
     question: Q,
@@ -910,6 +921,9 @@ trait Glass: Send + Sync {
 trait View {
     /// See [`Shard::settled`].
     fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)>;
+
+    /// See [`Shard::seen`].
+    fn seen(&self) -> Option<Time>;
 }
 
 impl<S: Storage + Send + Sync> Glass for Shared<S> {
@@ -1149,6 +1163,10 @@ impl Drop for Nudge {
 impl<S: Storage> View for RwLockReadGuard<'_, Inside<S>> {
     fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)> {
         self.shard.as_ref()?.settled(scope)
+    }
+
+    fn seen(&self) -> Option<Time> {
+        self.shard.as_ref().map(Shard::seen)
     }
 }
 

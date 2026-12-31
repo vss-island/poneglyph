@@ -458,6 +458,10 @@ pub(crate) enum JoinKind {
     Left,
     Right,
     Full,
+    /// Keeps the rows of the left side that have a partner, each of them once. Nobody sees the partners.
+    Semi,
+    /// Keeps those without a partner.
+    Anti,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

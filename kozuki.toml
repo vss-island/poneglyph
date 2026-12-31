@@ -3,6 +3,7 @@ title = "Poneglyph"
 repo = "https://github.com/vss-island/poneglyph"
 source = "docs"
 out = "target/docs"
+theme = "docs/theme.blood"
 base = "/poneglyph/"
 logo = "images/symbol.svg"
 

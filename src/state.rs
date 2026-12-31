@@ -149,6 +149,8 @@ pub(crate) struct State {
     store: Store,
     /// What the last changes of rows replaced.
     old_rows: OldRows,
+    /// Nothing that is there has changed after this time.
+    changed_at: Time,
     /// By their table.
     indexes: BTreeMap<TableNumber, Vec<Index>>,
     /// The numbers of all tables and indexes that were dropped. Nobody can write to them, and
@@ -201,6 +203,7 @@ impl State {
             adding: BTreeSet::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
+            changed_at: last_at,
             indexes: BTreeMap::new(),
             dropped: BTreeSet::new(),
             versions: Versions::new(),
@@ -647,6 +650,11 @@ impl State {
         let others = adders.filter(|a| a.coordinator != self.shard);
         let times = others.filter_map(|a| Some(self.holds.get(&a)?.held_at));
         times.min().unwrap_or(Time::MAX)
+    }
+
+    /// Whether everything is as it was at a time that a read may look at. Then there is no need to look for older rows.
+    pub fn is_same_since(&self, at: Time) -> bool {
+        at >= self.changed_at
     }
 
     /// Whether rows can still be read as they were at a time.
@@ -1405,6 +1413,7 @@ impl State {
 
     /// `now` is the time of the record, and `at` the posting time.
     fn write_all(&mut self, writes: &[LoggedWrite], at: Time, now: Time) -> Result<(), Wrong> {
+        self.changed_at = self.changed_at.max(at);
         for write in writes {
             if write.shard(self.shard_count) != self.shard {
                 return Err(format!("{:?} belongs to another shard", write.key()).into());

@@ -256,3 +256,35 @@ EXPLAIN SELECT * FROM p WHERE (acc, no) IN ((5, 1), (6, 2))
 Index Scan using p_pkey on p
   Index Cond: (acc, no) IN (2 values)
   Shards: 2 of 4
+
+EXPLAIN SELECT max(id), min(id) FROM a
+Aggregate
+  ->  Limit
+        Rows: 1
+        ->  Seq Scan on a
+              Shards: 4 of 4
+  ->  Limit
+        Rows: 1
+        ->  Seq Scan on a
+              Shards: 4 of 4
+
+EXPLAIN SELECT max(no) FROM p WHERE acc = 5
+Aggregate
+  ->  Limit
+        Rows: 1
+        ->  Index Scan using p_pkey on p
+              Index Cond: acc = 5
+              Shards: 1 of 4
+
+EXPLAIN SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM p WHERE acc = a.id AND amount > 5) AND id IN (SELECT no FROM p WHERE acc = a.id)
+Hash Semi Join
+  Hash Cond: a.id = p_1.acc AND a.id = (expression)
+  ->  Hash Anti Join
+        Hash Cond: a.id = p.acc
+        ->  Seq Scan on a
+              Shards: 4 of 4
+        ->  Index Scan using p_pkey on p
+              Index Cond: acc = (each value that is needed)
+              Filter: conditions on amount
+  ->  Index Scan using p_pkey on p p_1
+        Index Cond: acc = (each value that is needed)

@@ -38,18 +38,26 @@ mod access;
 mod by_key;
 mod computed;
 mod dependent;
+mod ends;
 pub(super) mod explain;
+mod list;
 mod operation;
 mod part;
+mod partners;
 mod scan;
 pub(super) mod subquery;
 mod window;
 
 use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, complete_keys, cost};
+pub(super) use dependent::{MAX_FINDING, exist_alone};
+pub(crate) use list::List;
+use list::Taken;
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
-use part::{check_row_size, compare, merge, merge_counted, sort_by};
+use part::{check_row_size, check_values, compare, merge, merge_counted, sort_by};
+#[cfg(test)]
+pub(super) use partners::joined as with_partners;
 use scan::Covering;
 pub(crate) use scan::{ReadAt, Running, Scan};
 pub(super) use subquery::is_of_values;
@@ -144,7 +152,30 @@ pub(crate) async fn run_on_runtime(
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
-    block_in_place(|| try_readings_of(own.as_of.as_deref(), db, first, read))
+    let read = || try_readings_of(own.as_of.as_deref(), db, first, read);
+    match waits_by_itself(select, own) {
+        true => read(),
+        false => block_in_place(read),
+    }
+}
+
+/// Whether this thread is only kept from other clients by those parts of a query that can take long, because these say so
+/// themselves. That is cheaper for a small join.
+fn waits_by_itself(select: &Select, own: &OwnRows) -> bool {
+    let is_table = |relation: &Relation| matches!(relation, Relation::Table(_));
+    let Some(joined) = &select.joined else {
+        return false;
+    };
+    let mut exprs = (select.of_result())
+        .chain(select.of_rows())
+        .chain(joined.conditions());
+    select.tables.iter().all(is_table)
+        && select.subqueries.is_empty()
+        && select.with.is_empty()
+        && !makes_lists(select)
+        && !exprs.any(|e| e.looks_up() || e.can_take_long())
+        && own.len() <= MAX_QUICK_ROWS
+        && own.bytes() <= MAX_QUICK_BYTES
 }
 
 /// Whether it keeps something of every row for `array_agg` or `string_agg`, which has to count as memory.
@@ -212,12 +243,39 @@ async fn run_quickly(
     let Some(bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Quick::Done(Vec::new()));
     };
-    let Relation::Table(table) = &select.tables[0] else {
-        unreachable!("it was one before");
-    };
     if select.must_run_here(db) {
         return Ok(Quick::NotTried);
     }
+    let Some(mut ends) = ends::of(&select) else {
+        return look_quickly(db, select, bounds, own).await;
+    };
+    // Several have to be read at one time.
+    let Some(end) = ends.pop().filter(|_| ends.is_empty()) else {
+        return Ok(Quick::NotTried);
+    };
+    let one = Bounds {
+        offset: 0,
+        limit: Some(1),
+    };
+    Ok(match look_quickly(db, end, one, own).await? {
+        Quick::Done(rows) => {
+            let part = ends::group_of(&mut select, vec![rows], None)?;
+            Quick::Done(bounds.finish(&select, vec![part], None)?.0)
+        }
+        other => other,
+    })
+}
+
+/// The same for a query of one table whose parameters are filled in.
+async fn look_quickly(
+    db: &Database,
+    select: Select,
+    bounds: Bounds,
+    own: &OwnRows,
+) -> Result<Quick, SqlError> {
+    let Relation::Table(table) = &select.tables[0] else {
+        unreachable!("it was one before");
+    };
     let table = &table.clone();
     if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
         return Ok(Quick::NotTried);
@@ -375,14 +433,15 @@ pub(super) fn next_rows(
         filter,
         ..Select::simple(table, output)
     };
+    let select = Arc::new(select);
     let scan = Scan {
-        select: Arc::new(select),
+        select: select.clone(),
         accesses: vec![Access::Rows {
             place: None,
             range: RowRange { start, end: None },
         }],
         needed: Some(count),
-        at: ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+        at: ReadAt::AsOf(db.ledger.time_to_read().map_err(read_error)?),
         is_limited: false,
         memory: None,
         direction: Some(Direction::Ascending),
@@ -391,13 +450,8 @@ pub(super) fn next_rows(
         interrupt: Interrupt::current(),
     };
     let parts = db.ledger.ask_each(vec![(shard, Arc::new(scan))]);
-    let mut rows = Vec::new();
-    for part in parts.map_err(read_error)? {
-        for (_, row) in part?.rows {
-            rows.push(row?);
-        }
-    }
-    Ok(rows)
+    let parts = parts.map_err(read_error)?;
+    merge(&select, parts.into_iter().collect::<Result<_, _>>()?, None)
 }
 
 /// Whether more than one row has these values in these columns now.
@@ -501,7 +555,7 @@ pub(super) enum Reading {
 
 impl Reading {
     fn new(db: &Database, kind: Kind) -> Result<Self, SqlError> {
-        let snapshot = || db.ledger.snapshot().map_err(read_error);
+        let snapshot = || db.ledger.time_to_read().map_err(read_error);
         Ok(match kind {
             Kind::Now => Self::Now,
             Kind::Each => Self::Each,
@@ -558,6 +612,23 @@ fn run_filled(
         reading = reading.at_one_time(db)?;
         answers = answer_alone(db, &mut select, own, reading)?;
     }
+    // Shards on other nodes would have to send all rows, and can tell what is in them without that.
+    if !select.subqueries.is_empty()
+        && db.ledger.places().are_all_here()
+        && let Some(joined) = partners::joined(&select)
+    {
+        let output = run_filled(db, joined, most, memory, own, reading);
+        // What the result depends on isn't only the rows that the statement itself has found.
+        own.keep_looked_at();
+        match output {
+            Ok(output) => return Ok(Output { answers, ..output }),
+            // One row after another can need less, and doesn't look at values that don't matter.
+            Err(e)
+                if is_of_values(&e)
+                    || [code::OUT_OF_MEMORY, code::TOO_LARGE].contains(&&*e.code) => {}
+            Err(e) => return Err(e),
+        }
+    }
     let Some(mut bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Output {
             answers,
@@ -574,10 +645,19 @@ fn run_filled(
         });
     }
     let needed = bounds.needed();
+    if let Some(ends) = ends::of(&select) {
+        let part = ends::run(db, &mut select, ends, memory, own, reading)?;
+        let (rows, memory) = bounds.finish(&select, vec![part], memory)?;
+        return Ok(Output {
+            rows,
+            memory,
+            answers,
+        });
+    }
 
     let parts = match select.joined.take() {
         Some(joined) if select.tables.len() > 1 => {
-            vec![join::run(db, &mut select, joined, needed, own, reading)?]
+            join::run(db, &mut select, joined, needed, own, reading)?
         }
         _ if select.tables.is_empty() => {
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
@@ -592,7 +672,12 @@ fn run_filled(
             parts
         }
     };
-    let (rows, memory) = bounds.finish(&select, parts, memory)?;
+    let count = parts.iter().map(PartResult::len).sum::<usize>();
+    let finish = || bounds.finish(&select, parts, memory);
+    let (rows, memory) = match count > MAX_QUICK_ROWS {
+        true => block_in_place(finish),
+        false => finish(),
+    }?;
     Ok(Output {
         rows,
         memory,
@@ -800,7 +885,7 @@ pub(super) fn fetch(
                 // One shard is at one time anyway.
                 1 => ReadAt::Latest,
                 _ if reading == Reading::Each => ReadAt::Latest,
-                _ => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+                _ => ReadAt::AsOf(db.ledger.time_to_read().map_err(read_error)?),
             }
         }
         Reading::AsOf(at) | Reading::Whole(at) => ReadAt::AsOf(at),
@@ -808,7 +893,7 @@ pub(super) fn fetch(
     for (_, scan) in &mut scans {
         Arc::make_mut(scan).at = read_at;
     }
-    let parts = db.ledger.ask_each(scans).map_err(read_error)?;
+    let parts = db.ledger.scan_each(scans).map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())

@@ -1,0 +1,320 @@
+# Whether a row has a partner: EXISTS, NOT EXISTS and IN with what the row around it says.
+
+statement ok
+CREATE TABLE owners (id bigint PRIMARY KEY, name text, town text, worth numeric(10,2))
+
+statement ok
+CREATE TABLE pets (id bigint PRIMARY KEY, owner bigint, kind text, age int, worth numeric(10,4), town text)
+
+statement ok
+CREATE INDEX pets_owner ON pets (owner, age)
+
+statement ok
+INSERT INTO owners SELECT i, 'n' || i, CASE WHEN i % 7 = 0 THEN NULL ELSE 't' || i % 5 END, i FROM generate_series(1, 300) i
+
+statement ok
+INSERT INTO pets SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE 1 + i * 7 % 200 END, CASE i % 3 WHEN 0 THEN 'cat' WHEN 1 THEN 'dog' END, i % 20, i, 't' || i % 6 FROM generate_series(1, 900) i
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id)
+----
+200 20100
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id)
+----
+100 25050
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT * FROM pets p WHERE p.owner = o.id AND kind = 'cat')
+----
+109 25965
+
+query ?
+SELECT count(*), sum(id) FROM pets p WHERE EXISTS (SELECT 1 FROM owners o WHERE p.owner = o.id AND o.town = 't3')
+----
+140 62025
+
+query ?
+SELECT count(*), sum(id) FROM pets p WHERE NOT EXISTS (SELECT 1 FROM owners o WHERE p.owner = o.id AND o.town = 't3')
+----
+760 343425
+
+# Other conditions beside the same value.
+
+query ?
+SELECT count(*), sum(id) FROM pets p WHERE NOT EXISTS (SELECT 1 FROM pets q WHERE q.owner = p.owner AND q.age > p.age)
+----
+900 405450
+
+query ?
+SELECT count(*), sum(id) FROM pets p WHERE EXISTS (SELECT 1 FROM pets q WHERE q.owner = p.owner AND (q.age > p.age + 10 OR q.kind IS NULL AND p.kind = 'cat'))
+----
+258 116073
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND o.id > 100)
+----
+200 30100
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND o.id > 100 AND o.town IS NULL)
+----
+14 2107
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND false)
+----
+300 45150
+
+# Nulls, and several columns.
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.town = o.town AND p.owner = o.id)
+----
+82 8244
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.town = o.town AND p.owner = o.id)
+----
+218 36906
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.town = o.town)
+----
+42 6321
+
+# Computed values, and numbers of other types.
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner + 1 = o.id * 2)
+----
+100 5050
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.worth = o.worth AND p.age = 3)
+----
+15 2145
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.age = o.worth)
+----
+19 190
+
+# IN with what the row says, also with nulls among the values.
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE id IN (SELECT owner FROM pets p WHERE p.town = o.town)
+----
+82 8244
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE id NOT IN (SELECT owner FROM pets p WHERE p.town = o.town)
+----
+42 6321
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE worth IN (SELECT age FROM pets p WHERE p.town = o.town)
+----
+8 56
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE town IN (SELECT town FROM pets p WHERE p.owner = o.id ORDER BY id LIMIT 1)
+----
+29 2985
+
+# Several of them, with other conditions, groups and an order.
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND kind = 'cat') AND NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND kind = 'dog')
+----
+9 822
+
+query ?
+SELECT id, name FROM owners o WHERE town = 't1' AND EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND age > 17) ORDER BY id DESC LIMIT 5 OFFSET 2
+----
+
+query ?
+SELECT town, count(*) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id) GROUP BY town HAVING count(*) > 3 ORDER BY town
+----
+t0 17
+t1 18
+t2 17
+t3 17
+t4 17
+NULL 14
+
+query ?
+SELECT id, (SELECT count(*) FROM pets p WHERE p.owner = o.id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND age = 19) AND id < 60 ORDER BY id
+----
+14 5
+34 3
+54 4
+
+query ?
+SELECT id, EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND kind = 'cat') FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND age = 19) AND id < 40 ORDER BY id
+----
+14 t
+34 t
+
+query ?
+SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id) OR town IS NULL
+----
+214
+
+# Joins on both sides.
+
+query ?
+SELECT count(*), sum(p.id) FROM owners o JOIN pets p ON p.owner = o.id WHERE NOT EXISTS (SELECT 1 FROM pets q WHERE q.owner = o.id AND q.id > p.id)
+----
+200 156500
+
+query ?
+SELECT count(*), sum(p.id) FROM owners o LEFT JOIN pets p ON p.owner = o.id AND p.age = 4 WHERE EXISTS (SELECT 1 FROM pets q WHERE q.id = p.id AND q.town = o.town)
+----
+12 5148
+
+query ?
+SELECT count(*), count(p.id) FROM owners o LEFT JOIN pets p ON p.owner = o.id AND p.age = 4 WHERE NOT EXISTS (SELECT 1 FROM pets q WHERE q.id = p.id AND q.town = o.town)
+----
+319 29
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p JOIN owners b ON b.town = p.town WHERE p.owner = o.id AND b.id = p.age)
+----
+75 7395
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p LEFT JOIN owners b ON b.id = p.age WHERE p.owner = o.id AND b.id IS NULL)
+----
+290 44240
+
+query ?
+SELECT count(*) FROM (SELECT id FROM owners WHERE town = 't2') o WHERE EXISTS (SELECT 1 FROM (SELECT owner, max(age) AS oldest FROM pets GROUP BY owner) p WHERE p.owner = o.id AND oldest > 15)
+----
+8
+
+# A few rows look for a partner one after another.
+
+query ?
+SELECT id FROM owners o WHERE id IN (3, 4, 250) AND EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id) ORDER BY id
+----
+3
+4
+
+query ?
+SELECT id FROM owners o WHERE id IN (3, 4, 250) AND NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.age > o.id * 4) ORDER BY id
+----
+3
+4
+250
+
+query ?
+SELECT id FROM owners o WHERE id < 30 AND EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.age > o.id AND p.age < 15) ORDER BY id
+----
+2
+3
+4
+5
+12
+
+query ?
+SELECT id FROM owners o WHERE id = 1000 AND NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id)
+----
+
+# An error in a row that doesn't matter.
+
+query ?
+SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.owner > 0 AND 100 / p.owner > 5)
+----
+16
+
+# Changes find their rows in the same way.
+
+statement ok
+UPDATE owners o SET name = 'alone' WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id)
+
+query ?
+SELECT count(*) FROM owners WHERE name = 'alone'
+----
+100
+
+statement ok
+DELETE FROM pets p WHERE EXISTS (SELECT 1 FROM pets q WHERE q.owner = p.owner AND q.id < p.id)
+
+query ?
+SELECT count(*), sum(id) FROM pets
+----
+281 60231
+
+statement ok
+BEGIN
+
+query ? rowsort
+SELECT id FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id) AND id > 295 FOR UPDATE
+----
+296
+297
+298
+299
+300
+
+statement ok
+UPDATE owners o SET worth = 0 WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.kind = 'dog')
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE worth = 0 AND EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id)
+----
+67 6705
+
+statement ok
+COMMIT
+
+# One within another.
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND NOT EXISTS (SELECT 1 FROM pets q WHERE q.age = p.age AND q.id > p.id))
+----
+0 NULL
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND EXISTS (SELECT 1 FROM owners q WHERE q.town = p.town AND q.id = o.id))
+----
+271 42165
+
+query ?
+SELECT count(*), sum(id) FROM owners o WHERE NOT EXISTS (SELECT 1 FROM pets p WHERE p.owner = o.id AND p.town IN (SELECT town FROM owners q WHERE q.id = p.age))
+----
+271 43644
+
+# So many rows with the same key that looking at all pairs would take too long.
+
+statement ok
+CREATE TABLE same (id bigint PRIMARY KEY, k int, v int)
+
+statement ok
+INSERT INTO same SELECT i, 1, i % 2 FROM generate_series(1, 4000) i
+
+query ?
+SELECT count(*) FROM same a WHERE EXISTS (SELECT 1 FROM same b WHERE b.k = a.k AND b.v > a.v)
+----
+2000
+
+# Whoever stops early doesn't know which rows have no partner.
+
+statement ok
+CREATE TABLE lefts (id bigint PRIMARY KEY, x int)
+
+statement ok
+CREATE TABLE rights (id bigint PRIMARY KEY, l bigint, y int)
+
+statement ok
+INSERT INTO lefts VALUES (1, 10)
+
+statement ok
+INSERT INTO rights SELECT i, 1, i FROM generate_series(1, 200) i
+
+query ?
+SELECT count(*) FROM (SELECT a.x, b.y FROM lefts a FULL JOIN rights b ON a.id = b.l GROUP BY a.x, b.y LIMIT 3) q WHERE x IS NULL
+----
+0

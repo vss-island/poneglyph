@@ -141,6 +141,11 @@ pub(super) fn with<T>(
     CURRENT.scope(Some(interrupt), statement)
 }
 
+/// Does a part of a statement on another thread.
+pub(super) fn during<T>(interrupt: Option<Interrupt>, part: impl FnOnce() -> T) -> T {
+    CURRENT.sync_scope(interrupt, part)
+}
+
 /// Runs something to its end, whatever happens to the statement. It puts things in order after an error.
 pub(super) fn to_the_end<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
     CURRENT.scope(None, work)
