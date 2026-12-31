@@ -1,6 +1,7 @@
 //! Running `CREATE USER`, `ALTER USER` and `DROP USER`, and changing who is a member of which group.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{Open, Session, Source};
 use crate::sql::actor::Actor;
@@ -254,7 +255,7 @@ impl Session {
 
 impl Open {
     /// Whom the statement runs for.
-    pub(super) fn actor(&self) -> std::sync::Arc<Actor> {
+    pub(super) fn actor(&self) -> Arc<Actor> {
         let numbers = self.own.numbers.as_ref();
         numbers.map_or_else(|| Actor::first().into(), |numbers| numbers.actor())
     }
@@ -317,7 +318,7 @@ impl Open {
             let options = [(JoinOption::Admin, *is_admin)];
             draft.join((own, name), &member, &options, by)?;
         }
-        self.keep_users(db, draft.changed)?;
+        self.keep_users(db, &catalog, draft.changed)?;
         Ok(())
     }
 
@@ -328,29 +329,33 @@ impl Open {
     }
 
     /// Writes how some users are now. Returns `false` if nothing changes.
+    ///
+    /// `before` must be the catalog that it was worked out with, as for [`Self::change_tables`].
     fn keep_users(
         &mut self,
         db: &Database,
-        changed: BTreeMap<String, User>,
+        before: &Arc<Catalog>,
+        mut changed: BTreeMap<String, User>,
     ) -> Result<bool, SqlError> {
-        let mut is_changed = false;
+        changed.retain(|name, user| before.users.get(name) != Some(&*user));
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        // What follows must not see what somebody else has changed since.
+        self.own.change_tables(self.own.pending(), before.clone());
         let mut pending = Pending::default();
-        let catalog = self.own.catalog(db);
         for (name, user) in &changed {
-            match catalog.users.get(name) {
-                Some(old) if old == user => {}
+            match before.users.get(name) {
                 Some(old) => {
                     let new = (user::entry_name(name), user.encode());
                     pending.redefined.insert(old.number, new);
                 }
-                None => {
-                    self.make_user(db, name, user)?;
-                    is_changed = true;
-                }
+                None => self.make_user(db, name, user)?,
             }
         }
         let catalog = self.own.catalog(db);
-        Ok(self.change_tables(db, &catalog, pending)? || is_changed)
+        self.change_tables(db, &catalog, pending)?;
+        Ok(true)
     }
 
     /// Fails unless the one who runs the statement may change this user.
@@ -431,7 +436,7 @@ impl Open {
                 if users.get(name).is_none() && changed[name] == User::first(None) {
                     return Ok(false);
                 }
-                self.keep_users(db, changed)
+                self.keep_users(db, &catalog, changed)
             }
             UserChange::Name(new) => {
                 self.check_may_change(&catalog, name, "rename")?;
@@ -611,7 +616,7 @@ impl Open {
         if catalog.users.get(USER).is_none() && changed.get(USER) == Some(&User::first(None)) {
             changed.remove(USER);
         }
-        self.keep_users(db, changed)
+        self.keep_users(db, &catalog, changed)
     }
 }
 

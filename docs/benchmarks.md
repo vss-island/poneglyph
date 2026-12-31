@@ -196,15 +196,18 @@ A statement that changes 100,000 rows, in Postgres and in Poneglyph before and a
 | `COPY` | 214 ms | **77 ms** | 87 ms |
 | `INSERT … SELECT` | 237 ms | **106 ms** | 117 ms |
 | the same with random UUIDs | 221 ms | **131 ms** | 249 ms |
-| `UPDATE` of all rows | 287 ms | **240 ms** | 218 ms |
-| `UPDATE` of a tenth of them | 63 ms | **39 ms** | 40 ms |
-| `DELETE` | 227 ms | **207 ms** | 27 ms |
+| `UPDATE` of all rows | 287 ms | **133 ms** | 212 ms |
+| `UPDATE` of a tenth of them | 63 ms | **27 ms** | 39 ms |
+| `DELETE` | 227 ms | **92 ms** | 27 ms |
 
 - **The shards write their parts side by side.** A large transaction that finds all its shards idle commits on all of them at
   once, each on a CPU of its own, with one sync for all.
 - **A statement that only adds rows no longer keeps a second list of them.** It was there to find a key that is given twice. Now the shards
   find it when they commit. That needs a statement by itself, not in a transaction, and a table without `UNIQUE`.
 - **Lines of `COPY` without quotes or backslashes are read in a simpler way.**
+- **`UPDATE` and `DELETE` note less.** A statement by itself no longer keeps its rows for later ones, if the table has no `UNIQUE`, and
+  no foreign key is about what changes. That saved up to 60 ms. Another 40 ms went because the old version of a row, which reads of a moment
+  ago need, is now kept in one sorted map instead of two.
 - **`DELETE` is still far behind.** Postgres only marks each row, and leaves the work to a later `VACUUM`.
 - **`COPY` in a transaction** takes 72 ms and its `COMMIT` 37 ms, 80 ms and 8 ms in Postgres.
 
