@@ -148,9 +148,6 @@ statement error (42809)
 DROP VIEW t
 
 statement error (0A000)
-BEGIN ISOLATION LEVEL SERIALIZABLE
-
-statement error (0A000)
 LOCK TABLE t IN EXCLUSIVE MODE
 
 statement error (0A000)

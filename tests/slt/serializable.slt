@@ -1,0 +1,227 @@
+# Transactions that behave as if they ran one after the other.
+statement ok
+CREATE TABLE s (id integer PRIMARY KEY, day integer, n integer, u integer UNIQUE)
+
+statement ok
+CREATE INDEX s_day ON s (day)
+
+statement ok
+INSERT INTO s VALUES (1, 1, 100, 1), (2, 1, 100, 2), (3, 2, 100, 3)
+
+# Each takes from one of two rows, and only their sum would forbid the second one.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query ?
+SHOW transaction_isolation
+----
+serializable
+
+query ?
+SELECT sum(n) FROM s WHERE day = 1
+----
+200
+
+connection other
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection other
+query ?
+SELECT sum(n) FROM s WHERE day = 1
+----
+200
+
+connection other
+statement ok
+UPDATE s SET n = n - 150 WHERE id = 1
+
+statement ok
+UPDATE s SET n = n - 150 WHERE id = 2
+
+connection other
+statement ok
+COMMIT
+
+statement error (40001)
+COMMIT
+
+query ?
+SELECT id, n FROM s ORDER BY id
+----
+1 -50
+2 100
+3 100
+
+# A row that wasn't there.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query ?
+SELECT count(*) FROM s WHERE day = 5
+----
+0
+
+connection other
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection other
+query ?
+SELECT count(*) FROM s WHERE day = 5
+----
+0
+
+connection other
+statement ok
+INSERT INTO s VALUES (50, 5, 1, 50)
+
+statement ok
+INSERT INTO s VALUES (51, 5, 1, 51)
+
+connection other
+statement ok
+COMMIT
+
+statement error (40001)
+COMMIT
+
+# One that only reads never fails, whatever others do.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY
+
+query ?
+SELECT count(*) FROM s
+----
+4
+
+connection other
+statement ok
+INSERT INTO s VALUES (60, 6, 1, 60)
+
+query ?
+SELECT count(*) FROM s
+----
+4
+
+statement ok
+COMMIT
+
+# What the transaction has not looked at may change.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query ?
+SELECT n FROM s WHERE id = 1
+----
+-50
+
+connection other
+statement ok
+UPDATE s SET n = 7 WHERE id = 3
+
+statement ok
+UPDATE s SET n = 0 WHERE id = 1
+
+statement ok
+COMMIT
+
+# What a transaction changes back or makes itself doesn't stand in its own way.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query ?
+SELECT count(*) FROM s WHERE day = 9
+----
+0
+
+statement ok
+INSERT INTO s VALUES (90, 9, 1, 90)
+
+query ?
+SELECT count(*) FROM s WHERE day = 9
+----
+1
+
+statement ok
+UPDATE s SET day = 8 WHERE day = 9
+
+statement ok
+DELETE FROM s WHERE id = 90
+
+statement ok
+COMMIT
+
+# It has seen no such row, and then doesn't insert its own because of one. Nothing is written that could be checked later.
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I
+SELECT count(*) FROM s WHERE id > 90
+----
+0
+
+connection other
+statement ok
+INSERT INTO s VALUES (91, 1, 1, 91)
+
+statement error (40001)
+INSERT INTO s VALUES (92, 1, 1, 91) ON CONFLICT DO NOTHING
+
+statement ok
+ROLLBACK
+
+statement ok
+DELETE FROM s WHERE id = 91
+
+# A key that is taken stays an error of its own.
+statement error (23505)
+INSERT INTO s VALUES (1, 1, 1, 77)
+
+statement ok
+SET default_transaction_isolation = 'serializable'
+
+query ?
+SELECT n FROM s WHERE id = 1
+----
+0
+
+statement ok
+UPDATE s SET n = n + 1 WHERE id = 1
+
+query ?
+SHOW transaction_isolation
+----
+serializable
+
+statement ok
+RESET default_transaction_isolation
+
+statement ok
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE
+
+query ?
+SELECT n FROM s WHERE id = 1
+----
+1
+
+statement error (25006)
+DELETE FROM s
+
+statement ok
+ROLLBACK
+
+statement ok
+START TRANSACTION NOT DEFERRABLE, DEFERRABLE, ISOLATION LEVEL SERIALIZABLE
+
+statement ok
+SET TRANSACTION READ ONLY, DEFERRABLE, NOT DEFERRABLE
+
+statement error (25006)
+DELETE FROM s
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE s

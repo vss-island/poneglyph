@@ -350,7 +350,8 @@ impl NewNumbers {
                 | Write::Unchanged { key, .. }
                 | Write::Exists { key } => key.table = moved(key.table),
                 Write::CreateTable { number, .. } => *number = number.map(moved),
-                Write::ChangeTables { .. } | Write::BuildIndex { .. } => {}
+                // New tables are empty, so nothing of them was read.
+                Write::ChangeTables { .. } | Write::BuildIndex { .. } | Write::Reread { .. } => {}
             }
         }
         let unreferenced = std::mem::take(&mut transaction.unreferenced).into_iter();

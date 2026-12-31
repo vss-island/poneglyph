@@ -31,6 +31,7 @@ use super::session::next_view;
 use super::undo::Undo;
 use super::value::Value;
 use super::{Database, ledger_error};
+use crate::looks::Looks;
 use crate::numbers::{RowPlace, Time};
 use crate::old_rows::Pin;
 use crate::types::{Reject, RowKey, RowRange};
@@ -446,6 +447,8 @@ pub(crate) struct OwnRows {
     pub(super) numbers: Option<Arc<Numbers>>,
     /// When everything is read as of, with `REPEATABLE READ`.
     pub as_of: Option<Arc<Pin>>,
+    /// Where it has looked for rows as of then, with `SERIALIZABLE`.
+    pub looks: Option<Arc<Looks>>,
     /// Whether it has read system tables with new tables in them. Then its rows can have the numbers of these.
     /// Its copies share this, because statements read from them too.
     has_shown_new: Arc<AtomicBool>,
@@ -479,6 +482,7 @@ impl Clone for OwnRows {
             kept: Mutex::new(copy_of(&self.kept)),
             numbers: self.numbers.clone(),
             as_of: self.as_of.clone(),
+            looks: self.looks.clone(),
             has_shown_new: self.has_shown_new.clone(),
             work: self.work,
             bytes: self.bytes,

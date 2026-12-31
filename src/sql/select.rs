@@ -212,10 +212,6 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
-    // These look at what is there now.
-    if own.as_of.is_some() && !select.tables.is_empty() {
-        return Ok(Quick::NotTried);
-    }
     if let Some(rows) = by_key::look(db, select, params, now, own) {
         return Ok(Quick::Done(rows));
     }
@@ -283,6 +279,11 @@ async fn look_quickly(
         unreachable!("it was one before");
     };
     let table = &table.clone();
+    let as_of = own.as_of.as_deref().map(Pin::time);
+    // The general way says why it can't be read.
+    if as_of.is_some_and(|at| own.catalog(db).is_later(table, at)) {
+        return Ok(Quick::NotTried);
+    }
     if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS
         || in_order::is_worth_it(&select, bounds.offset)
     {
@@ -291,12 +292,20 @@ async fn look_quickly(
     let count = db.ledger.shard_count();
     let select = Arc::new(select);
     let mut places = Places::find(table, &select, bounds.needed(), None, None, own, count)?;
-    let mut scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
+    if as_of.is_some() {
+        places.note_looks(table, own);
+    }
+    let read_at = as_of.map_or(ReadAt::Latest, ReadAt::AsOf);
+    let mut scans = places.scans(&select, bounds.needed(), read_at, None, false);
     let mut parts = vec![places.own_part];
     if !scans.is_empty() {
+        let too_much = match as_of {
+            Some(_) => Quick::NotTried,
+            None => Quick::NeedsPause,
+        };
         let place = large::place_of(table, &scans);
         if place.is_some_and(|place| db.large_places.has(place)) {
-            return Ok(Quick::NeedsPause);
+            return Ok(too_much);
         }
         let mut look = db.ledger.look(&scans);
         for _ in 0..MAX_LOOKS {
@@ -321,7 +330,7 @@ async fn look_quickly(
                 if let Some(place) = place {
                     db.large_places.set(place, true);
                 }
-                return Ok(Quick::NeedsPause);
+                return Ok(too_much);
             }
             found => parts.extend(found?),
         }
@@ -972,6 +981,11 @@ fn fetch_after(
 
     let count = db.ledger.shard_count();
     let mut places = Places::find(table, select, needed, lookup, memory, own, count)?;
+    if let Some(pin) = &own.as_of
+        && reading == Reading::AsOf(pin.time())
+    {
+        places.note_looks(table, own);
+    }
     if places.shards.is_empty() {
         return Ok(vec![places.own_part]);
     }
@@ -1204,6 +1218,17 @@ impl Places {
             shards,
             hidden,
         })
+    }
+
+    /// With `SERIALIZABLE`, the commit will check that all of this is still the same.
+    fn note_looks(&self, table: &Table, own: &OwnRows) {
+        let Some(looks) = &own.looks else {
+            return;
+        };
+        for (shard, accesses) in &self.shards {
+            let accesses = accesses.iter();
+            looks.add(*shard, accesses.map(|access| access.look(table.number)));
+        }
     }
 
     /// What to ask each shard.

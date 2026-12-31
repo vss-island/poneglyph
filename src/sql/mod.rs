@@ -356,7 +356,9 @@ fn ledger_error(e: Error) -> SqlError {
     let code = match &e {
         Error::Rejected(reject) => match reject {
             Reject::AlreadyExists(_) => code::UNIQUE,
-            Reject::RowChanged(_) | Reject::Referenced(_) => code::SERIALIZATION,
+            Reject::RowChanged(_) | Reject::ReadChanged(_) | Reject::Referenced(_) => {
+                code::SERIALIZATION
+            }
             Reject::Missing(_) => code::REFERENCE,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,

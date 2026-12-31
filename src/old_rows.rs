@@ -319,6 +319,21 @@ impl OldRows {
         Some(row_key(key))
     }
 
+    /// Whether one of the rows that were there at a time in a range of a table was replaced or deleted since.
+    pub fn had_others(&self, table: TableNumber, range: &RowRange, at: Time) -> bool {
+        if let Some(changes) = self.since(at, table, range, Direction::Ascending) {
+            return changes.iter().any(|(_, row)| row.is_some());
+        }
+        let mut rest = range.clone();
+        while let Some(key) = self.next_key(at, table, &rest, Direction::Ascending) {
+            if self.row_at(&key, at).is_some() {
+                return true;
+            }
+            rest = rest.beyond(&key.key, Direction::Ascending);
+        }
+        false
+    }
+
     /// The row that was there at a time, if it has changed since.
     pub fn row_at(&self, key: &RowKey, at: Time) -> Option<&Row> {
         let from = (in_store(key), at.checked_next()?);
