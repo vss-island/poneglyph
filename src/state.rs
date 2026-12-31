@@ -623,6 +623,20 @@ impl State {
             .transpose()
     }
 
+    /// Gives `take` a row that is there now, without a copy.
+    pub fn look_at_row<R>(
+        &self,
+        table: TableNumber,
+        key: &[u8],
+        take: impl FnOnce(Time, &[u8]) -> R,
+    ) -> Result<Option<R>, StorageError> {
+        let take = |value: &[u8]| entry::decode_row(value).map(|(at, row)| take(at, row));
+        let found = self.store.look(&entry::row_key_in(table, key), take)?;
+        found
+            .map(|taken| taken.ok_or_else(|| unreadable("a row")))
+            .transpose()
+    }
+
     /// When a row was posted, if there is one.
     fn posted_at(&self, key: &RowKey) -> Result<Option<Time>, StorageError> {
         let time = |value: &[u8]| entry::decode_row(value).map(|(at, _)| at);

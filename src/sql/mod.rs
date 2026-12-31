@@ -88,6 +88,7 @@ pub struct Database {
     has_other_nodes: bool,
     /// What the joins that are running use.
     join_memory: memory::Meter,
+    large_tables: select::LargeTables,
     templates: templates::Templates,
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
@@ -168,6 +169,7 @@ impl Database {
             catalog: RwLock::new(Arc::new(catalog)),
             has_other_nodes,
             join_memory: memory::Meter::default(),
+            large_tables: select::LargeTables::default(),
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
             clients: clients::Clients::default(),

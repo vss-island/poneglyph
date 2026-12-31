@@ -38,8 +38,11 @@ mod access;
 mod by_key;
 mod computed;
 mod dependent;
+mod distinct;
 mod ends;
 pub(super) mod explain;
+mod in_order;
+mod large;
 mod list;
 mod operation;
 mod part;
@@ -51,6 +54,9 @@ mod window;
 use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, complete_keys, cost};
 pub(super) use dependent::{MAX_FINDING, exist_alone};
+use distinct::Distinct;
+pub(super) use large::LargeTables;
+use large::reads_everything;
 pub(crate) use list::List;
 use list::Taken;
 pub(crate) use part::PartResult;
@@ -277,7 +283,9 @@ async fn look_quickly(
         unreachable!("it was one before");
     };
     let table = &table.clone();
-    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
+    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS
+        || in_order::is_worth_it(&select, bounds.offset)
+    {
         return Ok(Quick::NotTried);
     }
     let count = db.ledger.shard_count();
@@ -286,6 +294,10 @@ async fn look_quickly(
     let mut scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
     let mut parts = vec![places.own_part];
     if !scans.is_empty() {
+        let is_whole_table = reads_everything(&scans);
+        if is_whole_table && db.large_tables.has(table.number) {
+            return Ok(Quick::NeedsPause);
+        }
         let mut look = db.ledger.look(&scans);
         for _ in 0..MAX_LOOKS {
             if !matches!(look, Err(CantLook::Now)) {
@@ -305,7 +317,12 @@ async fn look_quickly(
             }
         };
         match found {
-            Err(e) if e.code == code::SERIALIZATION => return Ok(Quick::NeedsPause),
+            Err(e) if e.code == code::SERIALIZATION => {
+                if is_whole_table {
+                    db.large_tables.set(table.number, true);
+                }
+                return Ok(Quick::NeedsPause);
+            }
             found => parts.extend(found?),
         }
         if parts
@@ -667,7 +684,8 @@ fn run_filled(
         }
         _ => {
             let shared = Arc::new(select);
-            let parts = fetch(db, &shared, needed, None, memory, own, reading)?;
+            let offset = &mut bounds.offset;
+            let parts = fetch_after(db, &shared, needed, offset, None, memory, own, reading)?;
             select = Arc::unwrap_or_clone(shared);
             parts
         }
@@ -784,6 +802,22 @@ pub(super) fn fetch(
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
+    fetch_after(db, select, needed, &mut 0, lookup, memory, own, reading)
+}
+
+/// The same without the first `offset` rows, which are among those `needed`. Afterwards, `offset` is the number of those
+/// that are still in the result.
+#[expect(clippy::too_many_arguments)]
+fn fetch_after(
+    db: &Database,
+    select: &Arc<Select>,
+    needed: Option<usize>,
+    offset: &mut usize,
+    lookup: Option<&Lookup>,
+    memory: Option<&Meter>,
+    own: &OwnRows,
+    mut reading: Reading,
+) -> Result<Vec<PartResult>, SqlError> {
     // A check of a foreign key looks at the present rows, also in such a table.
     if let (Some(pin), Relation::Table(table)) = (&own.as_of, &select.tables[0])
         && reading == Reading::AsOf(pin.time())
@@ -808,7 +842,7 @@ pub(super) fn fetch(
                 _ => system(db, Some(own))?.rows(table),
             };
             for row in rows {
-                if part.add(&|i: usize| row[i].clone())?.is_full() {
+                if part.add(&&row[..])?.is_full() {
                     break;
                 }
             }
@@ -831,7 +865,7 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in output.rows {
-                if part.add(&|i: usize| row[i].clone())?.is_full() {
+                if part.add(&&row[..])?.is_full() {
                     break;
                 }
             }
@@ -842,7 +876,7 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in kept.rows.as_ref().map_err(SqlError::clone)? {
-                if part.add(&|i: usize| row[i].clone())?.is_full() {
+                if part.add(&&row[..])?.is_full() {
                     break;
                 }
             }
@@ -874,6 +908,19 @@ pub(super) fn fetch(
     }
     let is_whole = matches!(reading, Reading::Whole(_));
     let mut scans = places.scans(select, needed, ReadAt::Latest, memory, is_whole);
+    let has_own = places.own_part.len() > 0 || !places.hidden.is_empty();
+    let mut has_skipped = false;
+    if !is_whole && !has_own && in_order::is_worth_it(select, *offset) {
+        let at = match reading {
+            Reading::AsOf(at) => at,
+            _ => db.ledger.time_to_read().map_err(read_error)?,
+        };
+        if let Some(skipped) = in_order::skip(db, select, &mut scans, *offset, at)? {
+            *offset -= skipped;
+            reading = Reading::AsOf(at);
+            has_skipped = true;
+        }
+    }
     let read_at = match reading {
         Reading::Now | Reading::Each => {
             if let Ok(parts) = db.ledger.look(&scans) {
@@ -893,7 +940,15 @@ pub(super) fn fetch(
     for (_, scan) in &mut scans {
         Arc::make_mut(scan).at = read_at;
     }
-    let parts = db.ledger.scan_each(scans).map_err(read_error)?;
+    if has_skipped && let Ok(Ok(parts)) = db.ledger.look(&scans) {
+        // What is left is often only a page.
+        return Ok(std::iter::once(places.own_part).chain(parts).collect());
+    }
+    let is_whole_table = reads_everything(&scans);
+    let (parts, was_quick) = db.ledger.scan_each(scans).map_err(read_error)?;
+    if is_whole_table && was_quick {
+        db.large_tables.set(table.number, false);
+    }
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())

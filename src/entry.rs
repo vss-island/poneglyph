@@ -29,8 +29,14 @@ fn key<const N: usize>(tag: u8, id: [u8; N]) -> Vec<u8> {
 }
 
 pub(crate) fn row_key(row: &RowKey) -> Vec<u8> {
-    let mut out = key(ROW, row.table.get().to_be_bytes());
-    out.extend(&*row.key);
+    row_key_in(row.table, &row.key)
+}
+
+pub(crate) fn row_key_in(table: TableNumber, row: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + row.len());
+    out.push(ROW);
+    out.extend(table.get().to_be_bytes());
+    out.extend(row);
     out
 }
 
