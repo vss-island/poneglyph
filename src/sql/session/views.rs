@@ -1,6 +1,8 @@
 //! Running `CREATE VIEW`, and what becomes of views when their tables change.
 
-use super::{KnownTable, Open, Source, table_exists};
+use super::new_tables::next_view;
+use super::{KnownTable, Open, Source, ledger_error, table_exists};
+use crate::numbers::TableNumber;
 use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Pending, Table};
 use crate::sql::error::{SqlError, code};
@@ -161,6 +163,33 @@ pub(super) fn check_views(
         }
     }
     Ok(())
+}
+
+/// The views that would not work any more because a change drops columns, and those that read them.
+pub(super) fn views_without_columns(
+    before: &Catalog,
+    change: &Pending,
+) -> Result<Vec<TableNumber>, SqlError> {
+    if before.all_views().next().is_none() {
+        return Ok(Vec::new());
+    }
+    let after = before.after(change, next_view()).map_err(ledger_error)?;
+    let mut lost = Vec::new();
+    for number in change.redefined.keys() {
+        let (Some(old), Some(new)) = (before.table_with(*number), after.table_with(*number)) else {
+            continue;
+        };
+        if different_columns(old, new).0.is_empty() {
+            continue;
+        }
+        let views = after.views_of(&[&new.name]).into_iter();
+        let views = views.filter(|view| check_view(view, &after, None).is_err());
+        lost.extend(views.map(|view| view.name.clone()));
+    }
+    let names: Vec<_> = lost.iter().collect();
+    let readers = before.views_of(&names).into_iter();
+    let all = lost.iter().filter_map(|name| before.view(name));
+    Ok(all.chain(readers).map(|view| view.number).collect())
 }
 
 /// The names of the columns that are gone, and the places of those that have another type.

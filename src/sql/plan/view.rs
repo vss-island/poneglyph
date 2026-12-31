@@ -15,7 +15,7 @@ use super::parse::{parse, size_of};
 use super::schema::{with_schemas_in_quotes, with_schemas_of_tables, with_schemas_of_types};
 use super::with::Tables;
 use super::with_changes::has_changes;
-use super::{Derived, Plan, new_name, plan_subquery, unsupported_clause};
+use super::{Derived, Plan, new_name_of, plan_subquery, unsupported_clause};
 use crate::sql::bind::name_of;
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
@@ -85,21 +85,28 @@ pub(super) fn plan_create_view(
     if create.materialized {
         return Err(SqlError::unsupported("CREATE MATERIALIZED VIEW"));
     }
-    if create.temporary {
-        return Err(SqlError::unsupported("CREATE TEMPORARY VIEW"));
-    }
+    blank.temporary = create.temporary;
     if blank != *create || create.columns.iter().any(has_options) {
         return Err(unsupported_clause(sql));
     }
-    let name = new_name(&create.name, catalog)?;
+    let name = new_name_of(&create.name, create.temporary, catalog)?;
     let columns: Vec<_> = create.columns.iter().map(|c| name_of(&c.name)).collect();
     columns.iter().try_for_each(|name| check_name(name))?;
-    Ok(Plan::CreateView(ViewPlan {
+    let mut plan = ViewPlan {
         name,
         columns,
         query: create.query.clone(),
         or_replace: create.or_replace,
-    }))
+    };
+    // One that reads temporary tables is temporary too. If something is wrong with it, running the statement says so.
+    if catalog.path.temporary().is_some()
+        && !plan.name.is_temporary()
+        && let Ok(view) = plan.resolve(catalog)
+        && view.reads.iter().any(|read| read.table.is_temporary())
+    {
+        plan.name = new_name_of(&create.name, true, catalog)?;
+    }
+    Ok(Plan::CreateView(plan))
 }
 
 impl ViewPlan {

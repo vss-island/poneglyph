@@ -4,7 +4,7 @@ use sqlparser::ast::{ObjectName, SequenceOptions};
 
 use super::create_table::plan_numbers;
 use super::parse::ALTERED;
-use super::{Plan, new_name, relation_named};
+use super::{Plan, new_name_of, relation_named};
 use crate::sql::bind::{name_of, stored_type};
 use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
@@ -37,6 +37,7 @@ pub(crate) enum Restart {
 
 pub(super) fn plan_sequence(
     name: &ObjectName,
+    is_temporary: bool,
     is_lenient: bool,
     options: &[SequenceOptions],
     catalog: &Catalog,
@@ -58,7 +59,7 @@ pub(super) fn plan_sequence(
     }
     let name = match alter {
         Some(_) => relation_named(&name, catalog)?,
-        None => new_name(&name, catalog)?,
+        None => new_name_of(&name, is_temporary, catalog)?,
     };
     let (mut ty, mut owner) = (None, None);
     let mut others = Vec::new();

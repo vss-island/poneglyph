@@ -1,6 +1,7 @@
 //! `information_schema`, the system tables that the SQL standard describes. Their columns are those of Postgres 16.
 
 use super::*;
+use crate::sql::name::is_temporary;
 use crate::sql::rights::Role;
 
 const GRANTS_ON_TABLES: &str = "grantor text, grantee text, table_catalog text, table_schema text, \
@@ -371,7 +372,11 @@ impl System {
     fn tables_and_views(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.tables_by_name().into_iter().map(|listed| {
             let is_view = matches!(listed, Listed::View(_));
-            let kind = if is_view { "VIEW" } else { "BASE TABLE" };
+            let kind = match is_view {
+                true => "VIEW",
+                false if is_temporary(listed.schema()) => "LOCAL TEMPORARY",
+                false => "BASE TABLE",
+            };
             table.information_row(
                 listed.schema(),
                 [

@@ -130,7 +130,8 @@ struct Holder {
 pub(crate) struct State {
     shard: ShardId,
     shard_count: ShardCount,
-    tables: Vec<Table>,
+    /// Shared with everybody who has asked for them.
+    tables: Arc<Vec<Table>>,
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write, except for those that they only add to or watch.
     held_keys: KeyMap<Key, Holder>,
@@ -190,7 +191,7 @@ impl State {
         let mut state = Self {
             shard: identity.shard,
             shard_count: identity.shard_count,
-            tables: Vec::new(),
+            tables: Arc::default(),
             holds: HashMap::new(),
             held_keys: KeyMap::new(),
             adders: KeyMap::new(),
@@ -273,7 +274,7 @@ impl State {
         out.extend(self.ceiling.to_le_bytes());
         out.extend(self.attempts.to_le_bytes());
         out.extend((self.tables.len() as u32).to_le_bytes());
-        for table in &self.tables {
+        for table in &*self.tables {
             put_bytes(&mut out, table.name.as_bytes());
             put_bytes(&mut out, &table.definition);
             out.extend(table.posted_at.to_le_bytes());
@@ -299,7 +300,7 @@ impl State {
         self.ceiling = Time::from_le_bytes(take(input)?);
         self.attempts = AttemptNumber::from_le_bytes(take(input)?);
         for _ in 0..u32::from_le_bytes(take(input)?) {
-            self.tables.push(Table {
+            Arc::make_mut(&mut self.tables).push(Table {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
                 definition: take_bytes(input)?.into(),
                 posted_at: Time::from_le_bytes(take(input)?),
@@ -348,7 +349,9 @@ impl State {
                 let version = Version::from_le_bytes(take(input)?);
                 self.versions.insert(number, version);
                 if self.shard == TABLES_SHARD {
-                    self.tables.get_mut(number.get() as usize)?.version = version;
+                    Arc::make_mut(&mut self.tables)
+                        .get_mut(number.get() as usize)?
+                        .version = version;
                 }
             }
         }
@@ -397,8 +400,7 @@ impl State {
 
     /// The keys of everything that was dropped.
     fn garbage(&self) -> Vec<Keys> {
-        let numbers = self.dropped.iter();
-        numbers.flat_map(|n| entry::all_keys(*n)).collect()
+        entry::all_keys(self.dropped.iter().copied())
     }
 
     /// Whether an index lacks entries, and the store has room for them.
@@ -810,7 +812,7 @@ impl State {
     }
 
     /// All tables, on shard 0. Other shards have none.
-    pub fn tables(&self) -> &[Table] {
+    pub fn tables(&self) -> &Arc<Vec<Table>> {
         &self.tables
     }
 
@@ -1453,7 +1455,7 @@ impl State {
                 LoggedWrite::CreateTable { name, definition } => {
                     let known = self.table_with_name(name).is_some();
                     let number = TableNumber::new(self.tables.len() as u32);
-                    self.tables.push(Table {
+                    Arc::make_mut(&mut self.tables).push(Table {
                         name: name.clone(),
                         definition: definition.clone(),
                         posted_at: at,
@@ -1514,7 +1516,7 @@ impl State {
                 return Err(format!("table {number} was dropped twice").into());
             }
             if self.shard == TABLES_SHARD {
-                let table = self.tables.get_mut(number.get() as usize);
+                let table = Arc::make_mut(&mut self.tables).get_mut(number.get() as usize);
                 let table = table.ok_or_else(|| format!("there is no table {number} to drop"))?;
                 table.name = "".into();
                 table.definition = [].into();
@@ -1542,7 +1544,7 @@ impl State {
             let version = self.versions.entry(*number).or_insert(0);
             *version += 1;
             if self.shard == TABLES_SHARD {
-                let table = self.tables.get_mut(number.get() as usize);
+                let table = Arc::make_mut(&mut self.tables).get_mut(number.get() as usize);
                 let table =
                     table.ok_or_else(|| format!("there is no table {number} to redefine"))?;
                 table.name = name.clone();

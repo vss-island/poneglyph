@@ -885,7 +885,7 @@ fn fetch_for_names(
 fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
     if parts.iter().any(|part| part.lacks_index) {
         // Another node can have dropped the index.
-        if db.has_other_nodes {
+        if db.has_other_nodes() {
             let _ = db.reload_catalog();
         }
         if let Some(newest) = db.catalog().newest(table) {
@@ -898,7 +898,7 @@ fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
         let newest = catalog.newest(table);
         newest.is_none_or(|newest| newest.indexes.len() <= table.indexes.len())
     };
-    if db.has_other_nodes && parts.iter().any(|part| part.has_new_index) && is_newest() {
+    if db.has_other_nodes() && parts.iter().any(|part| part.has_new_index) && is_newest() {
         // The answer is right without the index, also if the shard with the tables is away.
         let _ = db.reload_catalog();
     }
@@ -1086,7 +1086,7 @@ impl Select {
     /// Whether the shards can't do it. Those of other nodes don't get what is known about all tables. And whoever takes
     /// a number from a sequence can have to wait for a commit, which a shard can't do while it reads.
     fn must_run_here(&self, db: &Database) -> bool {
-        let is_for_here = |e: &Expr| match db.has_other_nodes {
+        let is_for_here = |e: &Expr| match db.has_other_nodes() {
             true => e.looks_up(),
             false => e.uses_session(),
         };
@@ -1130,7 +1130,7 @@ pub(super) fn know(db: &Database, own: Option<&OwnRows>, function: CatalogFuncti
 
 /// What a transaction sees in the system tables, also of what other nodes did before now.
 pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>, SqlError> {
-    if db.has_other_nodes {
+    if db.has_other_nodes() {
         block_in_place(|| db.reload_catalog()).map_err(read_error)?;
     }
     let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));

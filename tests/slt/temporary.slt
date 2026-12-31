@@ -1,0 +1,451 @@
+# Temporary tables, views, sequences and types.
+
+statement ok
+create table t (id int primary key, x text)
+
+statement ok
+insert into t values (1, 'lasting')
+
+statement ok
+create temp table t (id int primary key, x text, n serial)
+
+query ?
+insert into t (id, x) values (1, 'temp'), (2, 'more') returning *
+----
+1 temp 1
+2 more 2
+
+query ?
+select * from t order by id
+----
+1 temp 1
+2 more 2
+
+query ?
+select * from pg_temp.t order by id
+----
+1 temp 1
+2 more 2
+
+statement ok
+create temporary table if not exists t (a int)
+
+statement error (42P07)
+create temp table t (a int)
+
+statement ok
+create temp table pg_temp.zz (a int)
+
+statement ok
+create table pg_temp.yy (a int)
+
+statement ok
+create local temp table ll (a int)
+
+statement ok
+create index on t (x)
+
+statement ok
+create unique index tu on t (x)
+
+statement error (23505)
+insert into t (id, x) values (3, 'more')
+
+statement ok
+alter table t add column extra int default 5
+
+query ?
+select * from t order by id
+----
+1 temp 1 5
+2 more 2 5
+
+statement ok
+alter table t rename to u
+
+query ?
+select * from t
+----
+1 lasting
+
+query ?
+select extra from u order by id
+----
+5
+5
+
+statement ok
+alter table u rename to t
+
+statement error (42P16)
+create table r (t int references t)
+
+statement ok
+create temp table r (t int references t)
+
+statement ok
+insert into r values (1)
+
+statement error (23503)
+insert into r values (9)
+
+query ?
+select relname, relpersistence, relnamespace = pg_my_temp_schema() as mine from pg_class where relname in ('t', 'r', 'zz') and relkind = 'r' and relnamespace in (pg_my_temp_schema(), (select oid from pg_namespace where nspname = current_schema())) order by 1, 2
+----
+r t t
+t p f
+t t t
+zz t t
+
+query ?
+select table_type, count(*) from information_schema.tables where table_name in ('t','r') and (table_schema = current_schema() or table_schema like 'pg_temp%') group by 1 order by 1
+----
+"BASE TABLE" 1
+"LOCAL TEMPORARY" 2
+
+statement ok
+create table lasting (a int)
+
+statement ok
+create view v as select * from t
+
+query ?
+select relpersistence from pg_class where relname = 'v' and pg_table_is_visible(oid)
+----
+t
+
+statement ok
+create or replace temp view v as select *, 5 as five from t
+
+query ?
+select * from v order by id
+----
+1 temp 1 5 5
+2 more 2 5 5
+
+statement ok
+create temp view w as select 1 as one
+
+query ?
+select * from w
+----
+1
+
+statement ok
+create temp sequence sq start 7
+
+query ?
+select nextval('sq'), nextval('pg_temp.sq')
+----
+7 8
+
+statement ok
+create temp table made as select id, x from t
+
+query ?
+select * from made order by 1
+----
+1 temp
+2 more
+
+statement ok
+create temp table made2 on commit drop as select id, x from t
+
+query error (42P01)
+select * from made2
+
+statement ok
+create temp table keeps (a int) on commit preserve rows
+
+statement ok
+insert into keeps values (1)
+
+query ?
+select * from keeps
+----
+1
+
+statement ok
+create temp table dels (a int) on commit delete rows
+
+statement ok
+insert into dels values (1)
+
+query ?
+select * from dels
+----
+
+statement ok
+begin
+
+statement ok
+insert into dels values (1), (2)
+
+query ?
+select * from dels order by 1
+----
+1
+2
+
+statement ok
+commit
+
+query ?
+select * from dels
+----
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int) on commit drop
+
+statement ok
+insert into inner_t select generate_series(1, 5)
+
+query ?
+select sum(a) from inner_t
+----
+15
+
+statement ok
+insert into dels select a from inner_t
+
+query ?
+select count(*) from dels
+----
+5
+
+statement ok
+commit
+
+query error (42P01)
+select * from inner_t
+
+query ?
+select count(*) from dels
+----
+0
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int) on commit drop
+
+statement ok
+insert into inner_t select generate_series(1, 5)
+
+statement ok
+rollback
+
+query error (42P01)
+select * from inner_t
+
+statement ok
+begin
+
+statement ok
+create temp table inner_t (a int primary key)
+
+statement ok
+savepoint s
+
+statement ok
+insert into inner_t values (1), (2)
+
+statement ok
+rollback to s
+
+statement ok
+insert into inner_t values (3)
+
+statement ok
+commit
+
+query ?
+select * from inner_t
+----
+3
+
+statement error (42P16)
+create table oc (a int) on commit drop
+
+statement ok
+begin read only
+
+statement ok
+insert into t (id, x) values (50, 'ro')
+
+statement ok
+update t set x = 'ro2' where id = 50
+
+statement ok
+rollback
+
+statement ok
+begin read only
+
+statement error (25006)
+create temp table ro (a int)
+
+statement ok
+rollback
+
+statement ok
+drop table t cascade
+
+query ?
+select * from t
+----
+1 lasting
+
+statement ok
+drop table t
+
+statement ok
+create table in_temp (a int)
+
+query ?
+select relpersistence from pg_class where relname = 'in_temp'
+----
+p
+
+statement ok
+create table t (id int primary key, x text)
+
+statement ok
+create temp table t (id int primary key, x text)
+
+query ?
+select * from t
+----
+
+query ?
+select * from t
+----
+
+statement ok
+create type pg_temp.mood as enum ('a', 'b')
+
+statement ok
+create temp table tm (m mood)
+
+statement ok
+insert into tm values ('b')
+
+query ?
+select * from tm
+----
+b
+
+statement ok
+truncate t
+
+statement ok
+truncate made
+
+query ?
+select * from made
+----
+
+statement ok
+drop table made
+
+statement ok
+comment on table tm is 'hello'
+
+query ?
+select obj_description('tm'::regclass)
+----
+hello
+
+statement ok
+discard temp
+
+query error (42P01)
+select * from tm
+
+statement ok
+create temp table tm (a int)
+
+query ?
+select * from tm
+----
+
+query ?
+select * from tm
+----
+
+statement ok
+begin
+
+statement error (42P07)
+create temp table tm (a int)
+
+statement error (25P02)
+discard temp
+
+statement ok
+rollback
+
+statement ok
+create temp table a (id int generated always as identity primary key, b int unique, check (b > 0))
+
+query ?
+insert into a (b) values (1), (2) returning *
+----
+1 1
+2 2
+
+query ?
+insert into a (b) values (2) on conflict (b) do update set b = a.b + 5 returning *
+----
+2 7
+
+statement error (23514)
+insert into a (b) values (0)
+
+query ?
+select conname from pg_constraint where conrelid = 'a'::regclass order by 1
+----
+a_b_check
+a_b_key
+a_pkey
+
+statement ok
+analyze a
+
+statement error (25P01)
+lock table a in access share mode
+
+query ?
+with ins as (insert into a (b) values (33) returning b) select * from ins
+----
+33
+
+statement ok
+delete from a where b = 33
+
+query ?
+update a set b = b * 2 where id = 1 returning *
+----
+1 2
+
+query ?
+select nspname ~ '^pg_temp_[0-9]+$' from pg_namespace where oid = pg_my_temp_schema()
+----
+t
+
+query ?
+select pg_is_other_temp_schema(pg_my_temp_schema()), pg_is_other_temp_schema(2200)
+----
+f f
+
+query ?
+select has_table_privilege('a', 'select')
+----
+t
+
+statement ok
+discard temp

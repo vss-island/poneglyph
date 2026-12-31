@@ -2478,6 +2478,10 @@ impl<'a> Binder<'a> {
             }
             ("to_regtype", 1) => (Call::Of(F::TypeOrNull), &[TEXT][..], TYPE),
             ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
+            ("pg_my_temp_schema", 0) => (Call::Of(F::OwnTemporary), &[][..], Type::Oid),
+            ("pg_is_other_temp_schema", 1) => {
+                (Call::Of(F::IsOtherTemporary), &[OID][..], Type::Bool)
+            }
             ("pg_table_is_visible", 1) => (Call::Of(F::IsVisible), &[OID][..], Type::Bool),
             ("pg_type_is_visible", 1) => (Call::Of(F::TypeIsVisible), &[OID][..], Type::Bool),
             ("pg_function_is_visible" | "pg_collation_is_visible" | "pg_opclass_is_visible", 1) => {

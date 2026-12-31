@@ -44,7 +44,7 @@ RESET ROLE;
 | Single columns | `INSERT (a, b)`, `UPDATE (a)`, `REFERENCES (a)` |
 | Sequences | `USAGE`, `SELECT`, `UPDATE`. A `serial` column needs `USAGE` on its sequence, and an identity column needs nothing |
 | [Schemas](schemas.md) | `USAGE`, which everybody has on `public` at first, and `CREATE`, which only the owner and superusers have at first |
-| `DATABASE poneglyph` | `CONNECT`, which everybody has at first, `CREATE` and `TEMPORARY` |
+| `DATABASE poneglyph` | `CONNECT` and `TEMPORARY`, which everybody has at first, and `CREATE` |
 
 - `UPDATE … WHERE` and `DELETE … WHERE` also need `SELECT`, because they read, and so does `RETURNING`.
 - A view reads its tables with the rights of the view's owner. So whoever may only read some columns or rows gets a view, and no right on

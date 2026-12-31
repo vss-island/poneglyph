@@ -48,13 +48,13 @@ As in Postgres:
 - `SELECT *` stands for the columns that were there when the view was made. It doesn't get new ones.
 - A table can't be dropped as long as a view reads it, unless with `CASCADE`, which drops the view too. The same goes for a view that
   another one reads.
-- A column that a view uses can't be dropped and can't get another type. Drop the view first, and make it again in the same
-  transaction. Here, `DROP COLUMN … CASCADE` doesn't drop the view for you.
+- A column that a view uses can't be dropped, unless with `CASCADE`, and can't get another type. Drop the view first, and make it again in
+  the same transaction.
 
 ## What is not supported
 
 - `INSERT`, `UPDATE` and `DELETE` on a view. Change the tables.
-- Materialized and temporary views, and `WITH CHECK OPTION`
+- Materialized views, and `WITH CHECK OPTION`
 - Views of system tables, such as `pg_class`
 - The columns of a view have no lengths and digits in `information_schema.columns` and `\d`: one of type `varchar(5)` is shown as `text`.
 - `pg_get_viewdef` shows the query as it was written, where Postgres shows `*` as single columns. If a table or column has a new name since

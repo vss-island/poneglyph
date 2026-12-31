@@ -1054,14 +1054,15 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
         (&one, "CREATE TABLE early (id text PRIMARY KEY)", ""),
         (&one, "INSERT INTO early VALUES ('a'), ('b')", ""),
         (&two, "SELECT count(*) FROM late", "4"),
+        // Its number was taken meanwhile, so it gets another one.
+        (&two, "COMMIT", ""),
+        (&one, "SELECT sum(id) FROM late", "10"),
     ] {
         assert_eq!(text(node, sql).await.unwrap(), expected, "{sql}");
     }
-    let error = text(&two, "COMMIT").await.unwrap_err();
-    assert_eq!(error.code().unwrap().code(), "40001");
     let sql = "SELECT id FROM early ORDER BY id";
     assert_eq!(text(&two, sql).await.unwrap(), "a b");
-    text(&two, "DROP TABLE early, made").await.unwrap();
+    text(&two, "DROP TABLE early, made, late").await.unwrap();
     let sql = "SELECT note FROM notes ORDER BY id";
     assert_eq!(text(&two, sql).await.unwrap(), "one two three");
 
@@ -1423,6 +1424,68 @@ async fn schemas_are_there_on_all_nodes() {
         let e = e.unwrap_err();
         assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
     }
+}
+
+/// Each client has temporary tables of its own, whichever node it uses. They go when it leaves, and also when its node
+/// is killed.
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_tables_belong_to_one_client() {
+    let servers = Servers::start(3).await;
+    let left = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg\\_temp%'";
+    let mut nodes = Vec::new();
+    for node in 0..6 {
+        nodes.push(servers.connect(node % 3).await);
+    }
+    text(&nodes[0], "CREATE TABLE t (id int PRIMARY KEY)")
+        .await
+        .unwrap();
+    let work = nodes.iter().enumerate().map(async |(n, client)| {
+        for round in 0..5 {
+            let sql = format!(
+                "CREATE TEMPORARY TABLE t (id int PRIMARY KEY, n int UNIQUE, at serial);
+                 INSERT INTO t (id, n) SELECT i, ({n} + 1) * i FROM generate_series(1, {n} + {round} + 1) i"
+            );
+            loop {
+                match text(client, &sql).await {
+                    Ok(_) => break,
+                    // The others make tables at the same time.
+                    Err(e) => assert_eq!(e.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE)),
+                }
+            }
+            let sum = "SELECT sum(n) || ' ' || max(at) FROM t";
+            let last = n + round + 1;
+            let expected = format!("{} {last}", (n + 1) * last * (last + 1) / 2);
+            assert_eq!(text(client, sum).await.unwrap(), expected);
+            assert_eq!(
+                text(client, "SELECT count(*) FROM public.t").await.unwrap(),
+                "0"
+            );
+            text(client, "DROP TABLE t").await.unwrap();
+        }
+        text(client, "CREATE TEMPORARY TABLE t (id int)")
+            .await
+            .unwrap();
+    });
+    futures::future::join_all(work).await;
+    assert_eq!(text(&nodes[0], left).await.unwrap(), "6");
+    let count = async |client: &Client, wanted: &str| {
+        let start = Instant::now();
+        while text(client, left).await.ok().as_deref() != Some(wanted) {
+            assert!(start.elapsed() < PATIENCE);
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    // Those that stay are on the first node and the last one.
+    for leaves in [4, 3, 1] {
+        drop(nodes.remove(leaves));
+    }
+    count(&nodes[0], "3").await;
+    servers.kill(2);
+    nodes.truncate(1);
+    assert_eq!(text(&nodes[0], left).await.unwrap(), "3");
+    servers.launch(2, &[]);
+    count(&nodes[0], "1").await;
+    wait_for(&nodes[0], "INSERT INTO public.t VALUES (1)").await;
 }
 
 /// A node that hasn't heard that a table is gone mustn't use what it knows of it.

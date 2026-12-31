@@ -12,6 +12,7 @@ impl Session {
         &mut self,
         plan: &CreateTableAs,
     ) -> Result<Outcome, SqlError> {
+        self.temporary.keep(&plan.table.name, plan.on_commit);
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {

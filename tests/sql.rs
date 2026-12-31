@@ -501,7 +501,6 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) MATCH FULL)",
-        "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
         "CREATE UNIQUE INDEX i ON t (b) WHERE b > 1",
         "SELECT varchar(1) 'abc'",
@@ -634,7 +633,7 @@ async fn tables_can_be_made_in_a_transaction() {
 }
 
 #[tokio::test]
-async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
+async fn a_table_with_rows_never_takes_the_number_of_another_one() {
     let server = Server::start(3);
     let (a, b) = (server.connect().await, server.connect().await);
     let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
@@ -652,7 +651,7 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
     .await;
     run(&b, "INSERT INTO b2 VALUES (1, 5)").await;
 
-    // With rows they do, and nobody ever sees the rows of the other one.
+    // With rows they do, but nobody ever sees the rows of the other one.
     for (sql, rows) in [
         (
             "CREATE TABLE b3 (id text PRIMARY KEY)",
@@ -681,8 +680,14 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
             text(&a, "SELECT id FROM a3 WHERE n = 7").await.unwrap(),
             "7"
         );
-        assert_eq!(failure(&a, "COMMIT").await.0, "40001");
-        assert_eq!(failure(&a, "SELECT * FROM a3").await.0, "42P01");
+        // It gets the next number, and so do its rows.
+        run(&a, "COMMIT").await;
+        for client in [&a, &b] {
+            assert_eq!(text(client, sum).await.unwrap(), "13");
+            let one = "SELECT id FROM a3 WHERE n = 3";
+            assert_eq!(text(client, one).await.unwrap(), "3");
+        }
+        run(&a, "INSERT INTO a3 VALUES (8, 8); DROP TABLE a3").await;
     }
     assert_eq!(text(&b, "SELECT id FROM b3").await.unwrap(), "b");
     assert_eq!(
@@ -864,6 +869,7 @@ async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {
     let (a, b) = (server.connect().await, server.connect().await);
     let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
     run(&a, "CREATE TABLE old (id int PRIMARY KEY)").await;
+    run(&a, "CREATE TABLE other (id int PRIMARY KEY)").await;
     for i in 0..16 {
         // The shard of the first write decides, so it may hear of the rows before the first shard has looked at the
         // numbers.
@@ -875,7 +881,15 @@ async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {
             );
             run(client, &sql).await;
         }
-        assert_eq!(failure(&a, "COMMIT").await.0, "40001", "{i}");
+        // Then the tables of the first client get other numbers, unless it has changed old tables as well.
+        if i % 2 == 0 {
+            run(&a, "COMMIT").await;
+            let sum = format!("SELECT sum(a.n * b.id) FROM a{i} a JOIN b{i} b USING (n)");
+            assert_eq!(text(&b, &sum).await.unwrap(), "14");
+        } else {
+            run(&a, "COMMENT ON TABLE other IS 'changed'").await;
+            assert_eq!(failure(&a, "COMMIT").await.0, "40001", "{i}");
+        }
     }
 }
 

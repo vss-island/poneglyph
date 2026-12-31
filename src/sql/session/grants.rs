@@ -9,9 +9,9 @@ use super::{Open, Source, article};
 use crate::sql::Database;
 use crate::sql::about::About;
 use crate::sql::actor::Actor;
-use crate::sql::catalog::{Catalog, Column, Pending, Table};
+use crate::sql::catalog::{Catalog, Column, DATABASE_NAME, Pending, Table};
 use crate::sql::error::{SqlError, code};
-use crate::sql::name::Name;
+use crate::sql::name::{Name, is_temporary};
 use crate::sql::needs::{self, Need};
 use crate::sql::plan::{GrantOn, GrantPlan, Only, RightsChange, RoleName, check_kind};
 use crate::sql::rights::{Access, Acl, Common, Kind, Rights, Role, denied, grantor};
@@ -405,6 +405,12 @@ impl Open {
     /// Fails unless the one who runs the statement may make something in this schema.
     pub(super) fn check_may_make(&self, catalog: &Catalog, schema: &str) -> Result<(), SqlError> {
         let access = catalog.schema(schema)?;
+        if is_temporary(schema) {
+            let (kind, right) = (Kind::Database, Rights::TEMPORARY);
+            let database = &catalog.common.database;
+            let actor = self.actor();
+            return actor.check(database, kind, right, "database", DATABASE_NAME);
+        }
         self.actor()
             .check(access, Kind::Schema, Rights::CREATE, "schema", schema)
     }

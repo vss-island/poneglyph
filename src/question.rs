@@ -49,7 +49,7 @@ pub(crate) struct Tables {
 }
 
 impl Ask for Tables {
-    type Answer = Vec<Table>;
+    type Answer = Arc<Vec<Table>>;
 
     fn scope(&self) -> Scope {
         self.until.map_or(Scope::All, Scope::Snapshot)
@@ -61,7 +61,7 @@ impl Ask for Tables {
     ) -> ReadFn {
         Box::new(move |state, _| {
             on_answer(match state {
-                Ok(state) => Ok(state.tables().to_vec()),
+                Ok(state) => Ok(state.tables().clone()),
                 Err(stopped) => Err(ReadFailure::Stopped(stopped)),
             });
             None
@@ -200,7 +200,7 @@ pub(crate) enum Question {
 /// Each variant answers the question with the same name.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Answer {
-    Tables(Vec<Table>),
+    Tables(Arc<Vec<Table>>),
     Scan(Result<PartResult, SqlError>),
     HoldsHaveEnded,
     EndsBefore,
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn an_answer_to_another_question_is_none() {
-        let tables = || Answer::Tables(Vec::new());
+        let tables = || Answer::Tables(Arc::default());
         let failed = || Answer::Scan(Err(SqlError::new("22012", "division by zero")));
         assert!(Tables::from_answer(tables()).is_some());
         assert!(Tables::from_answer(failed()).is_none());

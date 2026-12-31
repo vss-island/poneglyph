@@ -462,7 +462,8 @@ impl Types {
     /// Finds the type that a statement calls this.
     pub fn find(&self, schema: Option<&str>, name: &str) -> Option<&Made> {
         match (schema, &self.path) {
-            (Some(schema), _) => self.get(&Name::new(schema, name)),
+            (Some(schema), Some(path)) => self.get(&Name::new(path.meant(schema), name)),
+            (Some(schema), None) => self.get(&Name::new(schema, name)),
             (None, Some(path)) => {
                 let mut names = path.iter().map(|schema| Name::new(schema, name));
                 names.find_map(|name| self.get(&name))
@@ -495,7 +496,10 @@ impl Types {
     pub fn resolve(&self, schema: Option<&str>, name: &str) -> Name {
         match (self.find(schema, name), schema) {
             (Some(made), _) => made.ty.0.name.clone(),
-            (None, Some(schema)) => Name::new(schema, name),
+            (None, Some(schema)) => {
+                let meant = self.path.as_ref().map(|path| path.meant(schema));
+                Name::new(meant.unwrap_or(schema), name)
+            }
             (None, None) => nowhere(name),
         }
     }

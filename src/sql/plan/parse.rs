@@ -15,6 +15,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
+use super::like::with_likes;
 use super::{with_cursors, with_table_queries};
 use crate::sql::error::{SqlError, code};
 
@@ -123,7 +124,7 @@ fn parse_with<T: VisitMut>(
     let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
     let tokens = with_conflicts(with_operators(with_signs(with_cursors(tokens))));
-    let tokens = with_patterns(with_whole_tables(tokens));
+    let tokens = with_likes(with_patterns(with_whole_tables(tokens)));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let has_pattern = tokens.iter().any(|t| is_pattern_operator(&t.token));
@@ -832,7 +833,7 @@ fn with_operators(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// The token's keyword, if it isn't a name in quotes.
-fn keyword(token: &Token) -> Keyword {
+pub(super) fn keyword(token: &Token) -> Keyword {
     match token {
         Token::Word(w) if w.quote_style.is_none() => w.keyword,
         _ => Keyword::NoKeyword,

@@ -9,7 +9,7 @@ use crate::sql::catalog::{Catalog, DATABASE_NAME, Pending};
 use crate::sql::enums::no_type;
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
-use crate::sql::name::{Name, PUBLIC};
+use crate::sql::name::{Name, PUBLIC, TEMPORARY, is_temporary};
 use crate::sql::plan::{DropKind, DropPlan, Only, SchemaPlan, check_new_schema, names_in_quotes};
 use crate::sql::rights::{Access, Common, Kind, Rights};
 use crate::sql::schema::{Schema, no_schema};
@@ -66,7 +66,7 @@ impl Session {
     }
 }
 
-fn exists(catalog: &Catalog, name: &str) -> bool {
+pub(super) fn exists(catalog: &Catalog, name: &str) -> bool {
     SchemaTable::is_schema(name) || catalog.schema(name).is_ok()
 }
 
@@ -94,7 +94,12 @@ impl Open {
             .check(access, kind, right, "database", DATABASE_NAME)
     }
 
-    fn make_schema(&mut self, db: &Database, name: &str, about: &About) -> Result<(), SqlError> {
+    pub(super) fn make_schema(
+        &mut self,
+        db: &Database,
+        name: &str,
+        about: &About,
+    ) -> Result<(), SqlError> {
         if name == PUBLIC {
             let catalog = self.own.catalog(db);
             let mut common = catalog.common.clone();
@@ -136,6 +141,10 @@ impl Open {
     fn rename_schema(&mut self, db: &Database, name: &str, to: &str) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
         let access = own_schema(&catalog, name)?;
+        if is_temporary(name) {
+            let message = format!("permission denied: \"{name}\" has temporary tables");
+            return Err(SqlError::new(code::DENIED, message));
+        }
         if exists(&catalog, to) {
             return Err(schema_exists(to));
         }
@@ -211,6 +220,25 @@ impl Open {
             }
             dropped.insert(name.as_str());
         }
+        self.drop_named_schemas(db, &dropped, if_exists, cascade)
+    }
+
+    /// Drops everything in a schema, and the schema too.
+    pub(super) fn drop_all_in(&mut self, db: &Database, name: &str) -> Result<bool, SqlError> {
+        match self.own.catalog(db).schemas.contains_key(name) {
+            true => self.drop_named_schemas(db, &BTreeSet::from([name]), true, true),
+            false => Ok(false),
+        }
+    }
+
+    fn drop_named_schemas(
+        &mut self,
+        db: &Database,
+        dropped: &BTreeSet<&str>,
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<bool, SqlError> {
+        let catalog = self.own.catalog(db);
         let is_there = |name: &Name| dropped.contains(name.schema());
         if !cascade {
             let relations = catalog.names_of_relations().map(|name| ("relation", name));
@@ -259,9 +287,9 @@ impl Open {
         let types = types.map(|made| made.ty.definition().name.clone());
         let types: Vec<_> = types.filter(is_there).collect();
         if !types.is_empty() {
-            self.drop_types(db, &types, false, true)?;
+            self.drop_types(db, &types, false, cascade, true)?;
         }
-        for name in &dropped {
+        for name in dropped {
             self.forget_schema(db, name)?;
         }
         Ok(!dropped.is_empty())
@@ -321,6 +349,10 @@ impl Open {
         }
         if SchemaTable::is_schema(schema) {
             let message = format!("cannot move objects into the system schema {schema}");
+            return Err(SqlError::new(code::UNSUPPORTED, message));
+        }
+        if is_temporary(name.schema()) != is_temporary(schema) || schema == TEMPORARY {
+            let message = "cannot move objects into or out of temporary schemas";
             return Err(SqlError::new(code::UNSUPPORTED, message));
         }
         self.check_may_make(&catalog, schema)?;

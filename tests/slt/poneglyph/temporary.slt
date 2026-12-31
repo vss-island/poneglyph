@@ -1,0 +1,187 @@
+# Temporary tables next to lasting ones, and what differs from Postgres. Postgres 16 accepts a lasting table with a temporary type.
+
+statement ok
+create table t (id int primary key, x text)
+
+statement ok
+insert into t values (1, 'lasting')
+
+statement ok
+create temp table t (id int primary key, x text)
+
+statement ok
+insert into t values (1, 'temporary'), (2, 'more')
+
+query ?
+select * from t order by id
+----
+1 temporary
+2 more
+
+query ?
+select * from public.t
+----
+1 lasting
+
+query ?
+select count(*) from t, public.t p where t.id = p.id
+----
+1
+
+statement error (42P16)
+create temp table public.zz (a int)
+
+statement error (42P16)
+create table pg_temp_999.yy (a int)
+
+statement error (42P16)
+create temp table r2 (t int references public.t)
+
+statement error (42P16)
+create table r2 (t int references pg_temp.t)
+
+query ?
+select 't'::regclass, 'public.t'::regclass
+----
+t public.t
+
+query ?
+select pg_table_is_visible('public.t'::regclass), pg_table_is_visible('t'::regclass)
+----
+f t
+
+query ?
+select current_schema(), current_schemas(false)
+----
+public {public}
+
+statement error (42P16)
+create view public.v as select * from t
+
+statement ok
+create view v as select * from t
+
+query ?
+select * from v order by id
+----
+1 temporary
+2 more
+
+statement error (42P16)
+create or replace temp view v as select id from public.t
+
+query ?
+select definition ~ 'FROM\s+pg_temp_\d+\.t;$' from pg_views where viewname = 'v'
+----
+t
+
+statement error (0A000)
+alter table t set schema public
+
+statement ok
+create table lasting (a int)
+
+statement error (0A000)
+alter table lasting set schema pg_temp
+
+statement ok
+begin read only
+
+statement ok
+insert into t values (50, 'fine')
+
+statement error (25006)
+insert into public.t values (50, 'not fine')
+
+statement ok
+rollback
+
+statement ok
+begin read only
+
+statement error (25006)
+create temp table u (a int)
+
+statement ok
+rollback
+
+statement ok
+set search_path = pg_temp, public
+
+statement ok
+create table in_temp (a int)
+
+query ?
+select relpersistence from pg_class where relname = 'in_temp'
+----
+t
+
+query ?
+select current_schema() ~ '^pg_temp_[0-9]+$'
+----
+t
+
+statement ok
+set search_path = public, pg_temp
+
+query ?
+select * from t
+----
+1 lasting
+
+statement ok
+reset search_path
+
+query ?
+select * from t order by id
+----
+1 temporary
+2 more
+
+statement ok
+create type pg_temp.mood as enum ('a', 'b')
+
+statement error (0A000)
+create table tl (m mood)
+
+statement ok
+create temp table tl (m mood)
+
+statement error (42P16)
+create table on_commit (a int) on commit drop
+
+statement ok
+create temp table kept (a int) on commit drop
+
+statement error (42P01)
+select * from kept
+
+statement ok
+create temp table src (like public.t including all, batch int)
+
+query ?
+insert into src values (1, 'a', 2) returning *
+----
+1 a 2
+
+statement error (3F000)
+drop schema pg_temp
+
+statement ok
+discard all
+
+query ?
+select * from t
+----
+1 lasting
+
+statement error (42P01)
+select * from tl
+
+query ?
+select count(*) from pg_namespace where nspname ~ '^pg_temp'
+----
+0
+
+statement ok
+alter table t drop column x

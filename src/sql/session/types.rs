@@ -9,7 +9,9 @@ use crate::sql::enums::{self, Definition, Enum, Id, label_exists, no_type, type_
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
 use crate::sql::name::Name;
-use crate::sql::plan::{DropKind, DropPlan, TypeChange, TypePlan, check_view};
+use crate::sql::plan::{
+    AlterPlan, DropKind, DropPlan, TableChange, TypeChange, TypePlan, check_view,
+};
 use crate::sql::rights::Kind;
 use crate::sql::system::type_named;
 use crate::sql::view::NewView;
@@ -19,7 +21,11 @@ impl Session {
         self.change_tables(plan.tag(), |open, db| match plan {
             TypePlan::Create { name, labels } => open.make_type(db, name, labels),
             TypePlan::Alter { name, change } => open.alter_type(db, name, change),
-            TypePlan::Drop { names, if_exists } => open.drop_types(db, names, *if_exists, false),
+            TypePlan::Drop {
+                names,
+                if_exists,
+                cascade,
+            } => open.drop_types(db, names, *if_exists, *cascade, false),
         })
         .await
     }
@@ -132,8 +138,12 @@ impl Open {
         db: &Database,
         names: &[Name],
         if_exists: bool,
+        cascade: bool,
         with_schema: bool,
     ) -> Result<bool, SqlError> {
+        if cascade {
+            self.drop_users_of(db, names, !with_schema)?;
+        }
         let catalog = self.own.catalog(db);
         let mut pending = Pending::default();
         for name in names {
@@ -159,23 +169,68 @@ impl Open {
         if pending.dropped.is_empty() {
             return Ok(false);
         }
-        if with_schema {
-            let names = broken_views(&catalog, &pending)?;
-            if !names.is_empty() {
-                let drop = DropPlan {
-                    kind: DropKind::View,
-                    names,
-                    if_exists,
-                    cascade: true,
-                };
-                self.drop_tables(db, &drop, false)?;
-            }
-            let catalog = self.own.catalog(db);
-            return self.change_tables(db, &catalog, pending);
-        }
         let names: Vec<_> = names.iter().map(Name::plain).collect();
         self.check_all_views(&catalog, &pending, &names.join(", "))?;
         self.change_tables(db, &catalog, pending)
+    }
+
+    /// Drops the columns with these types, and the views that name one of them.
+    fn drop_users_of(
+        &mut self,
+        db: &Database,
+        names: &[Name],
+        must_own: bool,
+    ) -> Result<(), SqlError> {
+        let catalog = self.own.catalog(db);
+        let made = names.iter().filter_map(|name| catalog.types.get(name));
+        let made: Vec<_> = made.collect();
+        for made in made.iter().filter(|_| must_own) {
+            let access = &made.about.access;
+            let name = &made.ty.definition().name;
+            self.actor().check_owner(access, "type", name)?;
+        }
+        for table in catalog.all_tables() {
+            let is_used = |column: &Column| {
+                let own = column.ty.enumeration();
+                !column.is_dropped() && made.iter().any(|made| own == Some(made.ty))
+            };
+            let columns = table.columns.iter().filter(|column| is_used(column));
+            let drop = |column: &Column| TableChange::DropColumn {
+                name: column.name.clone(),
+                if_exists: false,
+                cascade: true,
+            };
+            let changes: Vec<_> = columns.map(drop).collect();
+            if !changes.is_empty() {
+                let alter = AlterPlan::Table {
+                    name: table.name.clone(),
+                    only: None,
+                    if_exists: false,
+                    changes,
+                };
+                self.alter_table(db, &alter)?;
+            }
+        }
+        // One of them can read another one, which is then gone already.
+        loop {
+            let catalog = self.own.catalog(db);
+            let made = names.iter().filter_map(|name| catalog.types.get(name));
+            let pending = Pending {
+                dropped: made.map(|made| made.entry.0).collect(),
+                ..Pending::default()
+            };
+            let views = broken_views(&catalog, &pending)?;
+            if views.is_empty() {
+                return Ok(());
+            }
+            let drop = DropPlan {
+                kind: DropKind::View,
+                names: views,
+                if_exists: true,
+                cascade: true,
+            };
+            self.drop_tables(db, &drop, false)?;
+        }
     }
 
     /// Fails if a view would not work any more. Which types its query names isn't known, so this looks at all of them.

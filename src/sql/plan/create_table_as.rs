@@ -6,7 +6,7 @@ use sqlparser::ast::{self, DataType, Statement as Sql};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use super::create_table::{check_column_count, check_name, plan_create_table};
+use super::create_table::{OnCommit, check_column_count, check_name, plan_create_table};
 use super::parse::parse;
 use super::query::{Untyped, plan_query};
 use super::with::Tables;
@@ -25,6 +25,8 @@ const NO_TYPE: &str = "\0none";
 pub(crate) struct CreateTableAs {
     pub table: Arc<Table>,
     pub if_not_exists: bool,
+    /// Only for a temporary table.
+    pub on_commit: Option<OnCommit>,
     /// The `INSERT` that fills the table, unless it stays empty. It can only be planned once the table is there.
     fill: Option<Box<Sql>>,
 }
@@ -64,7 +66,12 @@ pub(super) fn plan_create_table_as(
     // See [`with_table_queries`].
     plain.transient = false;
     plain.columns.clear();
-    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain, catalog)? else {
+    let Plan::CreateTable {
+        mut table,
+        on_commit,
+        ..
+    } = plan_create_table(&plain, catalog)?
+    else {
         unreachable!("it makes a table");
     };
     let has_no_type = |c: &ast::ColumnDef| matches!(&c.data_type, DataType::Custom(name, _) if name.to_string().contains(NO_TYPE));
@@ -113,6 +120,7 @@ pub(super) fn plan_create_table_as(
     Ok(Plan::CreateTableAs(Arc::new(CreateTableAs {
         table,
         if_not_exists: create.if_not_exists,
+        on_commit,
         fill: (!create.transient).then(|| Box::new(Sql::Insert(fill))),
     })))
 }
