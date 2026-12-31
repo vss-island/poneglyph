@@ -44,10 +44,11 @@ pub(crate) struct Hold {
     pub participants: Vec<ShardId>,
     /// When the coordinator started the attempt, by its clock.
     pub prepared_at: Time,
-    /// The same for this shard's hold. The transaction can only be posted later.
+    /// The same for this shard's hold. The transaction can only be posted later. Once a job makes the writes of a transaction that
+    /// this shard coordinates, it is the time just before they are posted.
     pub held_at: Time,
     pub writes: Vec<LoggedWrite>,
-    /// Whether the log has this hold. If not, this shard coordinates, and a restart calls it off.
+    /// Whether the log has this hold. If not, this shard coordinates or is still checking its part, and a restart calls it off.
     pub is_logged: bool,
     /// Once a job has begun to make the writes: their posting time, and how many are made. See `src/shard/job.rs`.
     pub posting: Option<(Time, usize)>,
@@ -1261,6 +1262,24 @@ impl State {
         Ok(Ok(()))
     }
 
+    /// Does what [`Self::check_tables`] does for all of these writes, which are about rows.
+    pub fn check_all_tables(
+        &self,
+        part: &[(usize, Write)],
+        versions: &Versions,
+    ) -> Result<(), Problem> {
+        let table = |(_, write): &(usize, Write)| write.row_key().map(|key| key.table);
+        let mut of_same_table = part.chunk_by(|a, b| {
+            let is_same_kind =
+                matches!(a.1, Write::Exists { .. }) == matches!(b.1, Write::Exists { .. });
+            is_same_kind && table(a) == table(b)
+        });
+        of_same_table.try_for_each(|writes| {
+            let (index, write) = &writes[0];
+            self.check_tables(*index, write, versions)
+        })
+    }
+
     /// Checks that the tables of a write are still there, and as the client knows them.
     ///
     /// A client can know of a change before this shard does. So whatever uses a table that is about to be dropped or
@@ -1610,6 +1629,11 @@ impl State {
             _ => unreachable!("no other record posts a hold"),
         };
         let hold = self.holds.get_mut(&attempt).expect("it is open");
+        if attempt.coordinator == self.shard {
+            // Nobody had to wait for it until now. Others can have been confirmed since it was held, but nothing that is there
+            // has a later time than this, and none of its writes is there as of this time.
+            hold.held_at = Time::new(at.get() - 1);
+        }
         hold.posting = Some((at, 0));
         self.posting = Some(attempt);
         // Until the end, what is there now can have some of the writes without the others.
@@ -2596,10 +2620,11 @@ mod tests {
         (state.apply_without_writes(&Entry { at, record })).unwrap();
         let attempt = state.own(number);
         for made in 0..3 {
-            assert_eq!(state.latest_time(None), held_at);
+            let before = Time::new(at.get() - 1);
+            assert_eq!(state.latest_time(None), before);
             assert!(state.is_held_by_others() && state.is_posting());
             for n in 1..=3 {
-                assert_eq!(state.row_at(&key(n), held_at).unwrap(), None);
+                assert_eq!(state.row_at(&key(n), before).unwrap(), None);
                 let is_made = n <= made;
                 assert_eq!(state.row(&key(n)).unwrap().is_some(), is_made);
                 assert_eq!(state.holders(&Key::Row(key(n))).is_empty(), is_made);

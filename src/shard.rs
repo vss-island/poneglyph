@@ -748,11 +748,8 @@ impl<S: Storage, T> Shard<S, T> {
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
                 continue;
             }
-            // A job has none.
-            let Some(pending) = self.pending.get(&hold) else {
-                continue;
-            };
             let prepared_at = self.state.hold(attempt).expect("undecided").prepared_at;
+            let pending = &self.pending[&hold];
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
             let prepared = parts.into_iter().map(|(shard, part)| {

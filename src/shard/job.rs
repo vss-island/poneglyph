@@ -289,11 +289,11 @@ impl<S: Storage, T> Shard<S, T> {
                     });
                     return posted.map(|_| ());
                 }
-                self.wake(attempt, Some(at))?;
+                // First of all, so that its client also hears of a failure only after the actor.
                 if let Some(pending) = pending {
                     self.finish(*pending, Ok(Some(at)));
                 }
-                Ok(())
+                self.wake(attempt, Some(at))
             }
         }
     }
@@ -312,10 +312,13 @@ impl<S: Storage, T> Shard<S, T> {
             ..
         } = checking;
         let result = found.and_then(|()| {
-            check.is_small_enough(match &of {
-                Of::Own { own, .. } => own,
-                Of::Other(prepared) => &prepared.part,
-            })
+            let (part, versions) = match &of {
+                Of::Own { own, pending, .. } => (own, &pending.versions),
+                Of::Other(prepared) => (&prepared.part, &prepared.versions),
+            };
+            // The tables of the first rows can have changed since these were checked.
+            self.state.check_all_tables(part, versions)?;
+            check.is_small_enough(part)
         });
         let is_stopped = |shard: &ShardId| self.stopped_peers.contains(shard);
         let is_good = result.is_ok()
@@ -329,6 +332,10 @@ impl<S: Storage, T> Shard<S, T> {
         }
         // Either way, what follows makes a hold of its own, or none.
         self.state.end_beginning(attempt, &check, is_good);
+        if !is_good {
+            // Before it can start again as a later attempt, as in `Self::decide`.
+            self.wake(attempt, None)?;
+        }
         let result = result.map(|()| check.end());
         match of {
             Of::Other(prepared) => self.hold_checked(attempt, prepared, result)?,
@@ -346,9 +353,6 @@ impl<S: Storage, T> Shard<S, T> {
                 result => self.own_checked(*pending, others, result)?,
             },
         }
-        if !is_good {
-            self.wake(attempt, None)?;
-        }
         Ok(())
     }
 
@@ -360,11 +364,15 @@ impl<S: Storage, T> Shard<S, T> {
         let attempt = job.attempt();
         let is_in_the_way = match input {
             Input::Peer { from, message, .. } => {
-                let of_sender = Attempt {
-                    coordinator: *from,
-                    number: message.hold(),
+                let coordinator = match message {
+                    PeerMessage::Prepare { .. } | PeerMessage::Resolve { .. } => *from,
+                    PeerMessage::Vote { .. } | PeerMessage::Query { .. } => self.id,
                 };
-                attempt == of_sender || attempt == self.own(message.hold())
+                attempt
+                    == Attempt {
+                        coordinator,
+                        number: message.hold(),
+                    }
             }
             Input::PeerStopped(_) | Input::PeerStarted(_) | Input::End { .. } => true,
             Input::Commit { .. } | Input::Read { .. } | Input::Clock(_) => false,

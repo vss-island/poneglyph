@@ -11,6 +11,7 @@ mod cuts;
 mod disk;
 mod drops;
 mod faults;
+mod jobs;
 mod network;
 mod references;
 mod rows;
