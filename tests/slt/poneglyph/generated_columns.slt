@@ -36,14 +36,17 @@ alter table s1 add column e7 int generated always as (a) stored unique
 statement error (0A000)
 alter table s1 add column e7 int generated always as (a) stored check (e7 > 5)
 
-statement error (0A000)
+statement ok
 create index on s1 (e5)
 
-statement error (0A000)
+statement ok
 create unique index on s1 (e5)
 
-statement error (0A000)
+statement ok
 alter table s1 add unique (e5)
+
+statement error (23505)
+insert into s1 values (5)
 
 statement error (0A000)
 alter table s1 alter column e5 type text
@@ -156,6 +159,12 @@ alter table moods drop column t
 
 statement ok
 alter type mood rename value 'sad' to 'blue'
+
+statement ok
+create index on moods ((m::text))
+
+statement error (0A000)
+alter type mood rename value 'blue' to 'sad'
 
 # Only the types of the table's own columns are known when its definition is read again.
 statement error (0A000)

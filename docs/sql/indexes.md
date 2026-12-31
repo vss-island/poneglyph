@@ -20,10 +20,63 @@ It also makes `ORDER BY … LIMIT` read only the first rows, in both directions,
 - **Don't index a balance.** Many transactions can't add to a row at once if the column that they change is in an index.
 - **It always has the order of the bytes.** So `varchar_pattern_ops` and `text_pattern_ops` are accepted and change nothing.
 - **`CREATE UNIQUE INDEX`** does the same as a [`UNIQUE` constraint](constraints.md#unique), and takes as long. The word `CONCURRENTLY` only
-  means that it can't be in a transaction with `BEGIN`, because no index keeps anybody from writing. Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions
-  don't exist either.
+  means that it can't be in a transaction with `BEGIN`, because no index keeps anybody from writing.
+- `INCLUDE`, `DESC` and other kinds than `btree` don't exist.
 
 [The benchmarks](../benchmarks.md#indexes) show what an index costs and saves.
+
+## Expressions
+
+An index can also have what is worked out from the columns of a row. This one finds an email address however it is written, and as it is
+`UNIQUE`, nobody can take the same address twice:
+
+```sql
+CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL, deleted_at timestamptz);
+CREATE UNIQUE INDEX users_by_email ON users (lower(email));
+INSERT INTO users VALUES (1, 'Alice@example.com');
+SELECT id FROM users WHERE lower(email) = 'alice@example.com';
+```
+
+```text
+ id
+----
+  1
+```
+
+The query must have the same expression. Unless it is only a function, it needs parentheses of its own in `CREATE INDEX`, as in `((amount * count))`.
+`ON CONFLICT (lower(email))` names such an index.
+
+## Only some of the rows
+
+With `WHERE`, an index leaves out all rows that don't meet the condition. That makes it small if only a few do, and with `UNIQUE` only these
+rows must have different values:
+
+```sql
+CREATE TABLE jobs (id bigint PRIMARY KEY, owner bigint, state text NOT NULL);
+CREATE INDEX open_jobs ON jobs (id) WHERE state = 'open';
+CREATE UNIQUE INDEX one_running_job ON jobs (owner) WHERE state = 'running';
+INSERT INTO jobs VALUES (1, 7, 'done'), (2, 7, 'running'), (3, 7, 'open');
+SELECT id FROM jobs WHERE state = 'open' ORDER BY id LIMIT 10;
+```
+
+```text
+ id
+----
+  3
+```
+
+- **A query uses it if its own condition says the same or more.** So `amount > 10` uses an index with `WHERE amount > 5` or `WHERE amount IS NOT NULL`,
+  and `state IN ('a', 'b')` one with `WHERE state IN ('a', 'b', 'c')`. It must be written with the same columns and expressions.
+- `ON CONFLICT (owner) WHERE state = 'running'` names such an index.
+- A foreign key can't refer to one, and neither to one with expressions.
+
+Both kinds have these limits:
+
+- The time, random values, subqueries and generated columns can't be in there.
+- A column that is used there can't get another type. Drop the index first, and make it again.
+- The names of an enum's values can't change while such an index uses a column with it.
+- The table can't be used any more in the transaction that makes the index, unless that has made the table too.
+- Joins look up rows by columns only, and not by expressions. So for `ON lower(a.email) = lower(b.email)`, both tables are read.
 
 ## Old tables
 

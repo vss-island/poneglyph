@@ -321,7 +321,12 @@ impl<'a> Place<'a> {
     fn choose(select: &Select, table: &'a Table, wanted: &Wanted) -> Option<Self> {
         let is_known = |i: &&usize| !wanted.values[**i].is_null();
         let known = |index: &TableIndex| index.columns.iter().take_while(is_known).count();
-        let known = table.indexes.iter().map(|index| (index, known(index)));
+        let mut indexes = table.indexes.iter();
+        let filter = select.filter.as_ref();
+        let known = indexes
+            .by_ref()
+            .filter(|index| index.has_all(table, filter))
+            .map(|index| (index, known(index)));
         // If more is known, there is less to read.
         let mut best: Option<Self> = None;
         for (index, known) in known.filter(|(_, known)| *known > 0) {

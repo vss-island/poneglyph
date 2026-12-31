@@ -210,7 +210,17 @@ impl Like {
 
     /// The columns with their old positions, and how each counts if it is an identity column.
     pub fn columns(&self) -> impl Iterator<Item = (usize, Column, Option<Options>)> {
-        self.table.visible_columns().map(|(index, old)| {
+        let computed = self.table.computed().filter(|_| self.has("indexes"));
+        let computed = computed.map(|(index, generated)| {
+            let new = Generated::unresolved(generated.sql.clone());
+            let column = Column {
+                default: Some(Default::Generated(new)),
+                missing: None,
+                ..self.table.columns[index].clone()
+            };
+            (index, column, None)
+        });
+        let visible = self.table.visible_columns().map(|(index, old)| {
             let mut column = Column {
                 default: None,
                 missing: None,
@@ -246,7 +256,8 @@ impl Like {
                 _ => {}
             }
             (index, column, numbers)
-        })
+        });
+        visible.chain(computed)
     }
 
     /// The primary key, also if old rows of the table may still break it. The new table has none.
@@ -262,6 +273,7 @@ impl Like {
             (kind != Some(UniqueKind::PrimaryKey)).then(|| NewUnique {
                 name: None,
                 columns: index.columns.clone(),
+                only: index.only,
                 kind,
             })
         })

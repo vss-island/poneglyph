@@ -16,6 +16,12 @@ const NAMES: usize = 20;
 const TABLES: &str = "
     CREATE TABLE users (id int PRIMARY KEY, name text UNIQUE, a int, n int NOT NULL, UNIQUE (n, a))";
 
+/// Indexes that keep the same rows apart.
+const WITH_EXPRESSIONS: &str = "
+    CREATE TABLE users (id int PRIMARY KEY, name text, a int, n int NOT NULL);
+    CREATE UNIQUE INDEX ON users (lower(name));
+    CREATE UNIQUE INDEX ON users ((n + 1), a) WHERE a IS NOT NULL";
+
 fn name(rng: &mut Rng) -> String {
     match rng.below(NAMES + 2) {
         n if n < NAMES => format!("'n{n}'"),
@@ -23,8 +29,8 @@ fn name(rng: &mut Rng) -> String {
     }
 }
 
-/// One statement or a transaction of several. Returns whether it changed anything.
-fn change(connection: &mut Connection, rng: &mut Rng) -> bool {
+/// One statement or a transaction of several. `by_name` is the target of `ON CONFLICT` for names. Returns whether it changed anything.
+fn change(connection: &mut Connection, rng: &mut Rng, by_name: &str) -> bool {
     let count = if rng.one_in(3) { 1 + rng.below(3) } else { 0 };
     let mut statements = Vec::new();
     for _ in 0..count.max(1) {
@@ -32,11 +38,11 @@ fn change(connection: &mut Connection, rng: &mut Rng) -> bool {
         let (name, new) = (name(rng), name(rng));
         let (a, n) = (rng.below(4), rng.below(6));
         let row = format!("({id}, {name}, {a}, {n})");
-        let conflict = "ON CONFLICT (name) DO UPDATE SET";
+        let conflict = format!("ON CONFLICT ({by_name}) DO UPDATE SET");
         statements.push(match rng.below(11) {
             0 | 1 => format!("INSERT INTO users VALUES {row}"),
             2 => format!("INSERT INTO users VALUES {row} ON CONFLICT DO NOTHING"),
-            3 => format!("INSERT INTO users VALUES {row} ON CONFLICT (name) DO NOTHING"),
+            3 => format!("INSERT INTO users VALUES {row} ON CONFLICT ({by_name}) DO NOTHING"),
             4 => format!("INSERT INTO users VALUES {row} {conflict} n = excluded.n"),
             5 => format!("INSERT INTO users VALUES {row} {conflict} name = {new}, a = NULL"),
             6 => format!("UPDATE users SET name = {new} WHERE id IN ({id}, {other})"),
@@ -101,6 +107,15 @@ fn check(connection: &mut Connection) -> usize {
 
 #[test]
 fn values_stay_unique_whatever_happens() {
+    values_stay_unique(TABLES, "name");
+}
+
+#[test]
+fn values_of_expressions_stay_unique_too() {
+    values_stay_unique(WITH_EXPRESSIONS, "lower(name)");
+}
+
+fn values_stay_unique(tables: &str, by_name: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     drop(Database::create(&path, 4).unwrap());
@@ -110,7 +125,7 @@ fn values_stay_unique_whatever_happens() {
         let database = Arc::new(database);
         let mut connection = database.connect().unwrap();
         if round == 0 {
-            connection.run(TABLES).unwrap();
+            connection.run(tables).unwrap();
         }
         check(&mut connection);
         let is_over = AtomicBool::new(false);
@@ -121,7 +136,7 @@ fn values_stay_unique_whatever_happens() {
                 scope.spawn(move || {
                     let mut rng = Rng(round * 10 + client);
                     while !is_over.load(Ordering::Relaxed) {
-                        let changed = change(&mut connection, &mut rng);
+                        let changed = change(&mut connection, &mut rng, by_name);
                         changes.fetch_add(changed.into(), Ordering::Relaxed);
                     }
                 });

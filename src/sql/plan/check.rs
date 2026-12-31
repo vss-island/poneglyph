@@ -103,6 +103,37 @@ pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, Sql
     bind_check(table, &condition, &Types::of(&table.columns))
 }
 
+/// Puts together the name before the `[` in `t.a[1]`.
+fn join_names(condition: &mut Ast) {
+    // What is in an expression is visited before the expression.
+    let _ = ast::visit_expressions_mut(condition, |e| {
+        if let Ast::CompoundFieldAccess { root, access_chain } = e {
+            let is_dot = |part: &&AccessExpr| matches!(part, AccessExpr::Dot(_));
+            let dots = access_chain.iter().take_while(is_dot).count();
+            if let Some(name) = name_with_dots(root, &access_chain[..dots]).filter(|_| dots > 0) {
+                **root = Ast::CompoundIdentifier(name);
+                access_chain.drain(..dots);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// The text of an expression without the name of the table before those of its columns.
+pub(in crate::sql) fn without_table(sql: &str) -> Result<String, SqlError> {
+    let mut e = parse_expression(sql)?;
+    join_names(&mut e);
+    let _ = ast::visit_expressions_mut(&mut e, |e| {
+        if let Ast::CompoundIdentifier(names) = e
+            && let Some(column) = names.pop()
+        {
+            *e = Ast::Identifier(column);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(e.to_string())
+}
+
 /// The text of a condition after a column or its table got another name.
 pub(in crate::sql) fn renamed_condition(
     sql: &str,
@@ -118,18 +149,7 @@ pub(in crate::sql) fn renamed_condition(
             *ident = new(to);
         }
     };
-    // Puts together the name before the `[` in `t.a[1]` first. What is in an expression is visited before the expression.
-    let _ = ast::visit_expressions_mut(&mut condition, |e| {
-        if let Ast::CompoundFieldAccess { root, access_chain } = e {
-            let is_dot = |part: &&AccessExpr| matches!(part, AccessExpr::Dot(_));
-            let dots = access_chain.iter().take_while(is_dot).count();
-            if let Some(name) = name_with_dots(root, &access_chain[..dots]).filter(|_| dots > 0) {
-                **root = Ast::CompoundIdentifier(name);
-                access_chain.drain(..dots);
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    join_names(&mut condition);
     let _ = ast::visit_expressions_mut(&mut condition, |e| {
         match e {
             Ast::Identifier(name) => rename(name),

@@ -1508,7 +1508,7 @@ impl Session {
                     let message = "CREATE INDEX CONCURRENTLY cannot run inside a transaction block";
                     return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
                 }
-                match index.is_unique {
+                match index.changes_table() {
                     // It has to be compared with the rows that are there, like a constraint.
                     true => self.alter(&index.as_change(), "CREATE INDEX").await?,
                     false => self.create_index(index).await?,
@@ -1787,7 +1787,7 @@ impl Session {
             let new: Vec<_> = match reference.table == *name {
                 true => uniques
                     .iter()
-                    .filter(|unique| unique.kind.is_some())
+                    .filter(|unique| unique.kind.is_some() && unique.only.is_none())
                     .map(|unique| unique.columns.clone())
                     .collect(),
                 false => Vec::new(),
@@ -1829,6 +1829,7 @@ impl Session {
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
+                only: unique.only,
                 unique: unique.kind,
                 is_filled: true,
             };
@@ -2889,7 +2890,9 @@ impl Open {
                     let view = view.expect("it was found");
                     numbers.insert(view.number);
                 }
-                (_, _, Some((table, index))) if index.unique.is_none() => {
+                (_, _, Some((table, index)))
+                    if index.unique.is_none() && !table.computed().any(|(i, _)| index.needs(i)) =>
+                {
                     numbers.insert(index.number);
                     if table.about.has(name.plain()) {
                         let new = || Table::clone(table);
@@ -2920,6 +2923,13 @@ impl Open {
             for name in drop.names.iter().filter(is_of_it) {
                 Arc::make_mut(&mut table.about).forget(name.plain());
             }
+            let left = table
+                .indexes
+                .iter()
+                .filter(|i| !numbers.contains(&i.number));
+            let used = left.flat_map(|i| i.columns.iter().copied().chain(i.only));
+            let used: Vec<usize> = used.collect();
+            table.keep_computed(|index| used.contains(&index));
             let new = ((&table.name).into(), table.encode());
             change.redefined.insert(table.number, new);
         }
@@ -2994,10 +3004,7 @@ impl Open {
                     (catalog.path).check_own(name, "alter temporary tables")?;
                 }
                 let makes = |c: &TableChange| {
-                    matches!(
-                        c,
-                        TableChange::Rename { .. } | TableChange::AddUniqueIndex(_)
-                    )
+                    matches!(c, TableChange::Rename { .. } | TableChange::AddIndex(_))
                 };
                 if exists && changes.iter().any(makes) {
                     self.check_may_make(&catalog, name.schema())?;
@@ -3116,8 +3123,11 @@ impl Open {
         if found.rows.is_empty() {
             return Ok(());
         }
-        let name = &table.columns[column].name;
-        let message = format!("a value of the new column \"{name}\" is too large for its type");
+        let name = match table.columns[column].is_dropped() {
+            true => "of the index".into(),
+            false => format!("of the new column \"{}\"", table.columns[column].name),
+        };
+        let message = format!("a value {name} is too large for its type");
         Err(SqlError::new(code::OUT_OF_RANGE, message))
     }
 

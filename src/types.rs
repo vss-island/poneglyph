@@ -131,7 +131,7 @@ pub(crate) enum Write {
         table: TableNumber,
         /// Their positions.
         columns: Arc<[u16]>,
-        /// See [`missing_values`](crate::indexes::missing_values).
+        /// See [`Known`](crate::indexes::Known).
         missing: Arc<[u8]>,
     },
 }

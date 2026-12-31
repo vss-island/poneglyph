@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::indexes::Known;
 use crate::looks::{Look, put_looks, take_looks};
 use crate::numbers::{AttemptNumber, RowPlace, ShardCount, TableNumber, Time};
 use crate::sql::addition::Addition;
@@ -732,6 +733,8 @@ pub(crate) fn take_numbers(input: &mut &[u8]) -> Option<Vec<TableNumber>> {
 
 /// Added to the number of columns of an index if values follow for rows that lack some of them.
 const HAS_MISSING: u16 = 1 << 15;
+/// The same if these bytes have more than values, which older versions can't read. See [`Known`].
+const HAS_MORE: u16 = 1 << 14;
 
 pub(crate) fn put_index(
     out: &mut Vec<u8>,
@@ -742,7 +745,11 @@ pub(crate) fn put_index(
 ) {
     out.extend(index.to_le_bytes());
     out.extend(table.to_le_bytes());
-    let flag = if missing.is_empty() { 0 } else { HAS_MISSING };
+    let flag = match missing {
+        [] => 0,
+        _ if Known::has_more(missing) => HAS_MORE,
+        _ => HAS_MISSING,
+    };
     out.extend((columns.len() as u16 | flag).to_le_bytes());
     out.extend(columns.iter().flat_map(|c| c.to_le_bytes()));
     if !missing.is_empty() {
@@ -757,9 +764,10 @@ pub(crate) fn take_index(input: &mut &[u8]) -> Option<StoredIndex> {
     let index = TableNumber::from_le_bytes(take(input)?);
     let table = TableNumber::from_le_bytes(take(input)?);
     let count = u16::from_le_bytes(take(input)?);
-    let columns = (0..count & !HAS_MISSING).map(|_| Some(u16::from_le_bytes(take(input)?)));
+    let columns =
+        (0..count & !(HAS_MISSING | HAS_MORE)).map(|_| Some(u16::from_le_bytes(take(input)?)));
     let columns = columns.collect::<Option<_>>()?;
-    let missing = match count & HAS_MISSING {
+    let missing = match count & (HAS_MISSING | HAS_MORE) {
         0 => [].into(),
         _ => take_bytes(input)?.into(),
     };

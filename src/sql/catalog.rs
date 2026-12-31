@@ -99,6 +99,8 @@ pub(crate) struct TableIndex {
     /// Shard 0 numbers it like a table.
     pub number: TableNumber,
     pub columns: Vec<usize>,
+    /// The column that says which rows are in it, for an index with `WHERE`. See `src/sql/plan/computed_index.rs`.
+    pub only: Option<usize>,
     /// Not there on the shards, which don't need it.
     #[serde(skip)]
     pub unique: Option<Arc<Unique>>,
@@ -129,6 +131,11 @@ pub(crate) enum UniqueKind {
     Index,
 }
 
+impl UniqueKind {
+    /// In the order of their numbers in stored definitions.
+    const ALL: [Self; 3] = [Self::PrimaryKey, Self::Constraint, Self::Index];
+}
+
 impl TableIndex {
     /// `None` if it can't be an index of this table.
     fn of(
@@ -137,13 +144,23 @@ impl TableIndex {
         table: &Table,
         index: &NewIndex,
     ) -> Option<Self> {
-        let is_there = |i: &usize| table.columns.get(*i).is_some_and(|c| !c.is_dropped());
+        let is_there = |i: &usize| {
+            let column = table.columns.get(*i);
+            column.is_some_and(|c| !c.is_dropped() || c.generated().is_some())
+        };
         let unique = |kind| Arc::new(Unique::new(name, number, table, index, kind));
-        index.columns.iter().all(is_there).then(|| Self {
+        let mut needed = index.columns.iter().chain(&index.only);
+        needed.all(is_there).then(|| Self {
             number: number.0,
             columns: index.columns.clone(),
+            only: index.only,
             unique: index.unique.map(unique),
         })
+    }
+
+    /// Whether it depends on a column.
+    pub fn needs(&self, column: usize) -> bool {
+        self.columns.contains(&column) || self.only == Some(column)
     }
 
     /// Whether it is that of a constraint.
@@ -161,9 +178,12 @@ impl TableIndex {
     }
 
     /// The row that a row of the table has in [`Unique::entries`], and its key. There is none if one of the
-    /// values is null, because null isn't the same as anything.
+    /// values is null, because null isn't the same as anything, or if the index leaves the row out.
     pub fn unique_entry(&self, table: &Table, row: &[Value]) -> Option<(RowKey, Vec<Value>)> {
         let unique = self.unique.as_ref()?;
+        if self.only.is_some_and(|only| row[only] != Value::Bool(true)) {
+            return None;
+        }
         let columns = self.columns.iter().chain(&table.key);
         let entry: Vec<_> = columns.map(|index| row[*index].clone()).collect();
         if entry[..self.columns.len()].iter().any(Value::is_null) {
@@ -186,6 +206,7 @@ impl Unique {
             default: None,
             not_null: true,
             missing: None,
+            name: table.columns[*index].shown().into(),
             ..table.columns[*index].clone()
         });
         let key: Vec<_> = (0..columns.len()).collect();
@@ -220,6 +241,8 @@ pub(crate) struct NewIndex {
     /// The name of the table.
     pub table: Name,
     pub columns: Vec<usize>,
+    /// See [`TableIndex::only`].
+    pub only: Option<usize>,
     /// Set if it keeps values apart.
     pub unique: Option<UniqueKind>,
     /// See [`Unique::is_filled`]. True for other indexes.
@@ -282,7 +305,8 @@ impl Listing {
         let Value::Int(version) = version else {
             return None;
         };
-        let is_index = version == INDEX_VERSION || UNIQUE_VERSIONS.iter().any(|v| v.0 == version);
+        let is_index = [INDEX_VERSION, PARTIAL_VERSION].contains(&version)
+            || UNIQUE_VERSIONS.iter().any(|v| v.0 == version);
         Some(if is_index {
             let index = NewIndex::decode(definition)?;
             Self::Index((number, redefined), name.into(), index)
@@ -297,6 +321,8 @@ impl Listing {
 
 /// Says that a definition is one of an index. Those of tables have lower ones.
 const INDEX_VERSION: i64 = 5;
+/// The same for those with `WHERE`.
+const PARTIAL_VERSION: i64 = 31;
 /// The same for those that keep values apart, and whether each is filled.
 const UNIQUE_VERSIONS: [(i64, UniqueKind, bool); 6] = [
     (6, UniqueKind::Constraint, true),
@@ -314,12 +340,27 @@ impl NewIndex {
         Self {
             table: table.name.clone(),
             columns: index.columns.clone(),
+            only: index.only,
             unique: unique.map(|unique| unique.kind),
             is_filled: unique.is_none_or(|unique| unique.is_filled),
         }
     }
 
     pub fn encode(&self) -> Arc<[u8]> {
+        if let Some(only) = self.only {
+            let kind = self
+                .unique
+                .map_or(Value::Null, |kind| Value::Int(kind as i64));
+            let start = [
+                Value::Int(PARTIAL_VERSION),
+                Value::Text(self.table.key().into()),
+                kind,
+                Value::Bool(self.is_filled),
+                Value::Int(only as i64),
+            ];
+            let columns = self.columns.iter().map(|index| Value::Int(*index as i64));
+            return encode_row(&start.into_iter().chain(columns).collect::<Vec<_>>());
+        }
         let mut versions = UNIQUE_VERSIONS.iter();
         let version = match versions.find(|v| (Some(v.1), v.2) == (self.unique, self.is_filled)) {
             Some((version, ..)) => *version,
@@ -336,6 +377,35 @@ impl NewIndex {
 
     fn decode(definition: &[u8]) -> Option<Self> {
         let values = load_row(definition)?;
+        let positions = |columns: &[Value]| {
+            let columns = columns.iter().map(|value| match value {
+                Value::Int(index) => usize::try_from(*index).ok(),
+                _ => None,
+            });
+            columns.collect::<Option<Vec<_>>>()
+        };
+        if let [
+            Value::Int(PARTIAL_VERSION),
+            Value::Text(table),
+            kind,
+            Value::Bool(is_filled),
+            only @ Value::Int(_),
+            columns @ ..,
+        ] = &*values
+        {
+            let unique = match kind {
+                Value::Null => None,
+                Value::Int(kind) => Some(*UniqueKind::ALL.get(usize::try_from(*kind).ok()?)?),
+                _ => return None,
+            };
+            return (!columns.is_empty()).then_some(Self {
+                table: table.as_str().into(),
+                columns: positions(columns)?,
+                only: positions(std::slice::from_ref(only))?.pop(),
+                unique,
+                is_filled: *is_filled,
+            });
+        }
         let [
             Value::Int(version),
             Value::Text(table),
@@ -345,16 +415,13 @@ impl NewIndex {
         else {
             return None;
         };
-        let columns = columns.iter().map(|value| match value {
-            Value::Int(index) => usize::try_from(*index).ok(),
-            _ => None,
-        });
-        let columns = columns.collect::<Option<Vec<_>>>()?;
+        let columns = positions(columns)?;
         let mut versions = UNIQUE_VERSIONS.iter();
         let unique = versions.find(|v| v.0 == *version);
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
             table: table.as_str().into(),
             columns,
+            only: None,
             unique: unique.map(|v| v.1),
             is_filled: unique.is_none_or(|v| v.2),
         })
@@ -644,12 +711,28 @@ impl Column {
         self.name == DROPPED
     }
 
+    /// One that nobody can see.
+    pub fn hidden(ty: Type) -> Self {
+        Self {
+            not_null: false,
+            ..Self::new(DROPPED, ty)
+        }
+    }
+
     /// What a table without a primary key has instead. Nobody can see it, but it tells equal rows apart. As its last bits
     /// are random, the rows spread over the shards.
     pub fn row_id() -> Self {
         Self {
             default: Some(Default::UuidV7),
             ..Self::new(DROPPED, Type::Uuid)
+        }
+    }
+
+    /// Its name, or the expression of a hidden one.
+    pub fn shown(&self) -> &str {
+        match self.generated().filter(|_| self.is_dropped()) {
+            Some(generated) => &generated.sql,
+            None => &self.name,
         }
     }
 
@@ -1040,7 +1123,7 @@ impl Table {
         let mut generated = self.generated_from(column);
         self.key.contains(&column)
             || references.any(|r| r.columns.contains(&column))
-            || uniques.any(|(index, _)| index.columns.contains(&column))
+            || uniques.any(|(index, _)| index.needs(column))
             || generated.any(|(index, _)| self.is_special(index))
     }
 
@@ -2348,6 +2431,7 @@ mod tests {
             let index = NewIndex {
                 table: "orders".into(),
                 columns: vec![4, 1],
+                only: None,
                 unique: kind,
                 is_filled,
             };
@@ -2395,6 +2479,7 @@ mod tests {
 
     fn index_of_nothing() -> NewIndex {
         NewIndex {
+            only: None,
             table: "nothing".into(),
             columns: vec![0],
             unique: None,

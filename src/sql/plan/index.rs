@@ -5,6 +5,7 @@ use sqlparser::ast::{self, Expr as Ast, IndexType};
 use super::alter::{AlterPlan, TableChange};
 use super::check::constraint_name;
 use super::create_table::check_name;
+use super::parse::parse_expression;
 use super::{NewUnique, Plan, relation_named};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Catalog, NewIndex, Table, UniqueKind};
@@ -41,9 +42,6 @@ pub(super) fn plan_create_index(
     if !matches!(using, None | Some(IndexType::BTree)) {
         return no("an index that is not a btree");
     }
-    if predicate.is_some() {
-        return no("an index with WHERE");
-    }
     let has_more = *r#async
         || !include.is_empty()
         || nulls_distinct.is_some()
@@ -70,12 +68,10 @@ pub(super) fn plan_create_index(
         None => None,
     };
     let table = relation_named(table_name, catalog)?;
-    let mut names = Vec::new();
+    let mut keys = Vec::new();
     let mut texts = Vec::new();
     for column in columns {
-        let Ast::Identifier(name) = &column.column.expr else {
-            return no("an index on an expression");
-        };
+        let key = IndexKey::of(&column.column.expr);
         let ast::OrderByOptions { sort, nulls_first } = &column.column.options;
         // This is the order that it has.
         let is_plain =
@@ -94,21 +90,24 @@ pub(super) fn plan_create_index(
         if let Some(class) = &column.operator_class {
             match split_name(class)? {
                 (None, class) if ["text_pattern_ops", "varchar_pattern_ops"].contains(&&*class) => {
-                    texts.push((name_of(name), class));
+                    if let IndexKey::Column(name) = &key {
+                        texts.push((name.clone(), class));
+                    }
                 }
                 _ => return Err(super::unsupported_clause(create)),
             }
         }
-        names.push(name_of(name));
+        keys.push(key);
     }
-    if names.len() > MAX_INDEX_COLUMNS {
+    if keys.len() > MAX_INDEX_COLUMNS {
         let message = format!("cannot use more than {MAX_INDEX_COLUMNS} columns in an index");
         return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
     }
     Ok(Plan::CreateIndex(IndexPlan {
         name,
         table,
-        columns: names,
+        keys,
+        only: predicate.clone().map(Box::new),
         texts,
         if_not_exists: *if_not_exists,
         is_unique: *unique,
@@ -129,12 +128,7 @@ impl NewUnique {
                 }
             };
         }
-        let columns: Vec<_> = self
-            .columns
-            .iter()
-            .map(|index| &*table.columns[*index].name)
-            .collect();
-        let columns = columns.join("_");
+        let columns = key_names(table, &self.columns).join("_");
         let table = &table.name;
         let what = match self.kind {
             None | Some(UniqueKind::Index) => "idx",
@@ -156,12 +150,42 @@ impl NewSequence {
     }
 }
 
+/// What the rows are found by.
+#[derive(Clone, Debug)]
+pub(crate) enum IndexKey {
+    Column(String),
+    Expression(Box<Ast>),
+}
+
+impl IndexKey {
+    pub fn of(e: &Ast) -> Self {
+        match without_parentheses(e) {
+            Ast::Identifier(name) => Self::Column(name_of(name)),
+            e => Self::Expression(Box::new(e.clone())),
+        }
+    }
+}
+
+/// Whether an expression is written as a call, which needs no parentheses.
+pub(crate) fn is_call(sql: &str) -> bool {
+    parse_expression(sql).is_ok_and(|e| matches!(e, Ast::Function(_)))
+}
+
+fn without_parentheses(e: &Ast) -> &Ast {
+    match e {
+        Ast::Nested(e) => without_parentheses(e),
+        e => e,
+    }
+}
+
 /// An index whose table isn't known yet, because it can be one that the same transaction makes.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexPlan {
     pub name: Option<String>,
     pub table: Name,
-    pub columns: Vec<String>,
+    pub keys: Vec<IndexKey>,
+    /// The condition of `WHERE`.
+    pub only: Option<Box<Ast>>,
     /// Those that have to be texts, each with the operator class that says so.
     texts: Vec<(String, String)>,
     pub if_not_exists: bool,
@@ -177,51 +201,112 @@ impl IndexPlan {
             name: self.table.clone(),
             only: None,
             if_exists: false,
-            changes: vec![TableChange::AddUniqueIndex(self.clone())],
+            changes: vec![TableChange::AddIndex(self.clone())],
         }
     }
 
-    /// The index and its name. Without a name, it gets the same as in Postgres.
+    /// Whether the table has to change for it, or its rows have to be compared.
+    pub fn changes_table(&self) -> bool {
+        let is_column = |key: &IndexKey| matches!(key, IndexKey::Column(_));
+        self.is_unique || self.only.is_some() || !self.keys.iter().all(is_column)
+    }
+
+    /// Its name. Without one, it gets the same as in Postgres.
+    pub fn name(&self, table: &Table, is_taken: impl Fn(&Name) -> bool) -> Name {
+        if let Some(name) = &self.name {
+            return table.name.beside(name);
+        }
+        let names = self.keys.iter().map(|key| match key {
+            IndexKey::Column(name) => name.clone(),
+            IndexKey::Expression(e) => name_of_expression(e),
+        });
+        let columns = different_names(names).join("_");
+        let is_taken = |name: &str| is_taken(&table.name.beside(name));
+        let name = constraint_name(table.name.plain(), Some(&columns), "idx", is_taken);
+        table.name.beside(&name)
+    }
+
+    /// The place of a column that it can have.
+    pub fn column(&self, table: &Table, name: &str) -> Result<usize, SqlError> {
+        let index = table.column(name).ok_or_else(|| {
+            let message = format!("column \"{name}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        let ty = table.columns[index].ty;
+        let class = self.texts.iter().find(|(column, _)| column == name);
+        if let Some((_, class)) = class.filter(|_| ty != Type::Text) {
+            let message = format!(
+                "operator class \"{class}\" does not accept data type {}",
+                ty.name()
+            );
+            return Err(SqlError::new(code::TYPE_MISMATCH, message));
+        }
+        super::create_table::check_key_type(ty)?;
+        Ok(index)
+    }
+
+    /// The index and its name, if it doesn't [change the table](Self::changes_table).
     pub fn resolve(
         &self,
         table: &Table,
         is_taken: impl Fn(&Name) -> bool,
     ) -> Result<(Name, NewIndex), SqlError> {
-        let columns = self.columns.iter().map(|name| {
-            table.column(name).ok_or_else(|| {
-                let message = format!("column \"{name}\" does not exist");
-                SqlError::new(code::NO_COLUMN, message)
-            })
+        let columns = self.keys.iter().map(|key| match key {
+            IndexKey::Column(name) => self.column(table, name),
+            IndexKey::Expression(_) => unreachable!("it changes the table"),
         });
-        let columns = columns.collect::<Result<Vec<_>, _>>()?;
-        for (name, class) in &self.texts {
-            let ty = table.column(name).map(|index| table.columns[index].ty);
-            if let Some(ty) = ty.filter(|ty| *ty != Type::Text) {
-                let message = format!(
-                    "operator class \"{class}\" does not accept data type {}",
-                    ty.name()
-                );
-                return Err(SqlError::new(code::TYPE_MISMATCH, message));
-            }
-        }
-        for index in &columns {
-            super::create_table::check_key_type(table.columns[*index].ty)?;
-            table.check_can_have_index(*index)?;
-        }
         let index = NewIndex {
             table: table.name.clone(),
-            columns,
-            unique: self.is_unique.then_some(UniqueKind::Index),
+            columns: columns.collect::<Result<_, _>>()?,
+            only: None,
+            unique: None,
             is_filled: true,
         };
-        let name = match &self.name {
-            Some(name) => name.clone(),
-            None => {
-                let columns = self.columns.join("_");
-                let is_taken = |name: &str| is_taken(&table.name.beside(name));
-                constraint_name(table.name.plain(), Some(&columns), "idx", is_taken)
+        Ok((self.name(table, is_taken), index))
+    }
+}
+
+/// The names that the columns of an index have themselves.
+pub(crate) fn key_names(table: &Table, columns: &[usize]) -> Vec<String> {
+    different_names(columns.iter().map(|index| {
+        let column = &table.columns[*index];
+        match column.generated().filter(|_| column.is_dropped()) {
+            None => column.name.clone(),
+            Some(generated) => {
+                let e = parse_expression(&generated.sql);
+                e.map_or("expr".into(), |e| name_of_expression(&e))
             }
+        }
+    }))
+}
+
+/// Puts numbers behind names that are there already.
+fn different_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut different: Vec<String> = Vec::new();
+    for name in names {
+        let mut numbered = (1..).map(|n| format!("{name}{n}"));
+        let is_there = |name: &String| different.contains(name);
+        let name = match is_there(&name) {
+            true => numbered.find(|name| !is_there(name)).expect("endless"),
+            false => name,
         };
-        Ok((table.name.beside(&name), index))
+        different.push(name);
+    }
+    different
+}
+
+/// What the name of an index says about an expression.
+fn name_of_expression(e: &Ast) -> String {
+    match e {
+        Ast::Nested(e) => name_of_expression(e),
+        Ast::Function(function) => {
+            let name = function.name.0.last().and_then(|part| part.as_ident());
+            name.map_or("expr".into(), name_of)
+        }
+        Ast::Cast { expr, .. } => match without_parentheses(expr) {
+            Ast::Identifier(name) => name_of(name),
+            e => name_of_expression(e),
+        },
+        _ => "expr".into(),
     }
 }

@@ -1,0 +1,46 @@
+# How indexes on expressions and with WHERE are shown, and what they can't have
+
+statement ok
+create table t (id int primary key, email text, state text, n int, twice int generated always as (n * 2) stored)
+
+statement ok
+create index on t (lower(email))
+
+statement ok
+create index on t (n) where state = 'open'
+
+statement ok
+create index on t ((n + 1), id) where n > 5 and state <> 'x'
+
+statement ok
+create index on t ((n::text), lower(email), (lower(email)))
+
+query ?
+select indexdef from pg_indexes where tablename = 't' order by indexname
+----
+"CREATE INDEX t_expr_id_idx ON public.t USING btree ((n + 1), id) WHERE (n > 5 AND state <> 'x')"
+"CREATE INDEX t_lower_idx ON public.t USING btree (lower(email))"
+"CREATE INDEX t_n_idx ON public.t USING btree (n) WHERE (state = 'open')"
+"CREATE INDEX t_n_lower_lower1_idx ON public.t USING btree ((n::TEXT), lower(email), lower(email))"
+"CREATE UNIQUE INDEX t_pkey ON public.t USING btree (id)"
+
+statement ok
+alter table t rename column email to mail
+
+query ?
+select pg_get_indexdef('t_lower_idx'::regclass)
+----
+"CREATE INDEX t_lower_idx ON public.t USING btree (lower(\"mail\"))"
+
+statement error (0A000)
+alter table t alter column mail type varchar(40)
+
+statement error (0A000)
+create index on t (random())
+
+statement error (0A000)
+create index on t (n) where now() > '2020-01-01'
+
+statement error (0A000)
+create index on t ((twice + 1))
+

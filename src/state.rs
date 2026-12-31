@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adders::{Adders, fits};
 use crate::entry;
-use crate::indexes::{Index, IndexEntry, Progress, Usable};
+use crate::indexes::{Index, IndexEntry, Known, Progress, Usable};
 use crate::keyed::{KeyMap, KeySet};
 use crate::log::{LogIdentity, LogPosition, Replay};
 use crate::looks::{LastChanges, Look, Lookers};
@@ -317,7 +317,7 @@ impl State {
                     index.number,
                     index.table,
                     &index.columns,
-                    &index.missing,
+                    index.known.bytes(),
                 );
                 out.extend(index.usable_from.to_le_bytes());
                 match &index.progress {
@@ -408,7 +408,7 @@ impl State {
                     number,
                     table,
                     columns,
-                    missing,
+                    known: Known::from_bytes(missing),
                     usable_from,
                     progress,
                 });
@@ -526,7 +526,7 @@ impl State {
             let (key, row) = found?;
             size += 100 + key.len() + row.value.len();
             let entry = index.entry(&key, &row.value);
-            entries.push(entry.ok_or_else(|| unreadable("a row"))?);
+            entries.extend(entry.ok_or_else(|| unreadable("a row"))?);
             if size >= BUILD_STEP {
                 progress = Progress::Building([&key, &[0][..]].concat());
                 break;
@@ -556,8 +556,8 @@ impl State {
                 let entry = index.entry(&key.key, row);
                 entry.ok_or_else(|| format!("{key:?} has a value that can't be read"))
             };
-            let old = old.map(entry).transpose()?;
-            let new = new.map(entry).transpose()?;
+            let old = old.map(entry).transpose()?.flatten();
+            let new = new.map(entry).transpose()?.flatten();
             if old == new {
                 continue;
             }
@@ -959,9 +959,9 @@ impl State {
             }
             let all = RowRange::default();
             let rows = self.rows(index.table, &all, Direction::Ascending).unwrap();
-            let expected = rows.map(|row| {
+            let expected = rows.filter_map(|row| {
                 let (key, row) = row.unwrap();
-                index.entry(&key, &row.value).unwrap().key
+                Some(index.entry(&key, &row.value).unwrap()?.key)
             });
             let expected: BTreeSet<Vec<u8>> = expected.collect();
             let keys = entry::index_keys(index.number, &all);
@@ -1425,7 +1425,7 @@ impl State {
             let additions = additions(steps.clone(), &row)?;
             // These are posted in any order, but the entries of an index need one.
             let mut indexes = self.indexes.get(&key.table).into_iter().flatten();
-            let is_in = |i: &Index| additions.iter().any(|a| i.columns.contains(&a.column));
+            let is_in = |i: &Index| additions.iter().any(|a| i.reads(a.column));
             if indexes.any(is_in) {
                 return None;
             }
@@ -1556,14 +1556,14 @@ impl State {
         // What can't be read counts too.
         let is_in = |row: &[u8]| {
             let entry = index.entry(&key.key, row);
-            entry.is_none_or(|entry| range.contains(&entry.key))
+            entry.is_none_or(|entry| entry.is_some_and(|entry| range.contains(&entry.key)))
         };
         let new = match write {
             LoggedWrite::InsertRow { value, .. } => Some(value),
             LoggedWrite::ChangeRow { value, .. } => value.as_ref(),
             // An index on a column with a balance is rare.
             LoggedWrite::Add { additions, .. } => {
-                if additions.iter().any(|a| index.columns.contains(&a.column)) {
+                if additions.iter().any(|a| index.reads(a.column)) {
                     return Ok(true);
                 }
                 None
@@ -1940,7 +1940,7 @@ impl State {
                         number: *number,
                         table: *table,
                         columns: columns.clone(),
-                        missing: missing.clone(),
+                        known: Known::from_bytes(missing.clone()),
                         usable_from: now,
                         progress: Progress::Building(Vec::new()),
                     });
@@ -2038,7 +2038,7 @@ impl State {
         };
         self.index(key, Some(&before), Some(&new.value), at)?;
         for index in self.indexes.get_mut(&key.table).into_iter().flatten() {
-            if additions.iter().any(|a| index.columns.contains(&a.column)) {
+            if additions.iter().any(|a| index.reads(a.column)) {
                 index.usable_from = index.usable_from.max(new.posted_at);
             }
         }

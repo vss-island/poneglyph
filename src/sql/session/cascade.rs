@@ -64,9 +64,17 @@ pub(super) fn gone_from_uniques(table: &Arc<Table>, found: &[Found]) -> Vec<Gone
                 continue;
             };
             values.truncate(index.columns.len());
+            // One with WHERE can leave the row out although the values are still the same.
+            let stays = |new: &Vec<Value>| {
+                index
+                    .unique_entry(table, new)
+                    .is_some_and(|(other, _)| other == key)
+            };
+            if new.as_ref().is_some_and(stays) {
+                continue;
+            }
             let new = new.as_ref().map(|new| values_of(&index.columns, new));
             match new {
-                Some(new) if new == values => continue,
                 Some(new) => gone.moved.push((values.clone(), new)),
                 None => gone.deleted.push(values.clone()),
             }

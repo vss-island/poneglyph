@@ -299,6 +299,7 @@ pub(super) fn plan_body(
     } else if is_distinct {
         planned = planned.distinct_groups()?;
     }
+    planned.use_computed();
     Ok(planned)
 }
 

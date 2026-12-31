@@ -13,7 +13,7 @@ use sqlparser::ast::{self, SetExpr, Statement as Sql};
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Only, TableChange, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
-pub(super) use check::renamed_condition;
+pub(super) use check::{renamed_condition, without_table};
 use comment::plan_comment;
 pub(crate) use comment::{CommentPlan, Commented};
 pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
@@ -34,6 +34,7 @@ pub(crate) use grant::{GrantOn, GrantPlan, RightsChange, check_kind};
 use grant::{plan_default_rights, plan_grant, plan_revoke};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
+pub(crate) use index::{IndexKey, is_call, key_names};
 use merge::plan_merge;
 pub(crate) use operation::{Operation, OperationKind, are_the_first_columns};
 pub(super) use parse::parse_expression;
@@ -89,6 +90,7 @@ mod alter;
 mod check;
 mod comment;
 mod computed;
+mod computed_index;
 mod copy;
 mod create_table;
 mod create_table_as;
@@ -582,6 +584,8 @@ pub(crate) enum Conflict {
 pub(crate) struct NewUnique {
     pub name: Option<String>,
     pub columns: Vec<usize>,
+    /// See [`TableIndex::only`](super::catalog::TableIndex::only).
+    pub only: Option<usize>,
     /// `None` for an index that keeps no values apart.
     pub kind: Option<UniqueKind>,
 }

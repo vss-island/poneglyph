@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{Column, Default, Table};
+use super::catalog::{Column, Default, Table, TableIndex};
 use super::error::SqlError;
 use super::expr::Expr;
-use super::plan::Select;
+use super::plan::{Select, without_table};
 use super::value::Value;
+use crate::indexes::Known;
 
 /// How the value of a column is made from others.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,13 +67,45 @@ impl Table {
         column.missing.is_some() && column.generated().is_some()
     }
 
-    /// Fails for a column that old rows don't have, because the shards only see what is stored.
-    pub fn check_can_have_index(&self, column: usize) -> Result<(), SqlError> {
-        if !self.is_added_later(column) {
-            return Ok(());
+    /// The hidden columns that indexes need, see `src/sql/plan/computed_index.rs`.
+    pub fn computed(&self) -> impl Iterator<Item = (usize, &Generated)> {
+        self.generated()
+            .filter(|(index, _)| self.columns[*index].is_dropped())
+    }
+
+    /// Drops the others of these columns.
+    pub fn keep_computed(&mut self, is_used: impl Fn(usize) -> bool) {
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            if column.is_dropped() && column.generated().is_some() && !is_used(index) {
+                column.drop();
+            }
         }
-        let what = "an index of a generated column that was added to the table later";
-        Err(SqlError::unsupported(what).hint("Make the column together with the table."))
+    }
+
+    /// What a shard has to know for an index.
+    pub fn known_by(&self, index: &TableIndex) -> Known {
+        let only = index.only.map(|column| column as u16);
+        let mut needed = index.columns.iter().chain(&index.only);
+        if !needed.any(|column| self.is_added_later(*column)) {
+            let missing = index.columns.iter().filter_map(|column| {
+                let missing = self.columns[*column].missing.as_ref()?;
+                Some((*column as u16, missing))
+            });
+            return Known::new(only, missing);
+        }
+        // Only what says how to work out the values.
+        let mut table = Self {
+            checks: Vec::new(),
+            references: Vec::new(),
+            about: Arc::default(),
+            ..self.clone()
+        };
+        for column in &mut table.columns {
+            // A shard doesn't know what the table is called.
+            let sql = column.generated().and_then(|g| without_table(&g.sql).ok());
+            column.default = sql.map(|sql| Default::Generated(Generated::unresolved(sql)));
+        }
+        Known::with_table(only, &table.encode())
     }
 
     /// The rows from before a column was added whose value doesn't fit into it.

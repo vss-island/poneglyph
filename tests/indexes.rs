@@ -34,7 +34,11 @@ fn run_until_slow_enough(connection: &mut Connection, sql: &str) -> Vec<Vec<Valu
 /// statement, so they are as of one time. Returns how many there were.
 fn check(connection: &mut Connection, rng: &mut Rng) -> i64 {
     let (one, two) = (rng.below(OWNERS), rng.below(OWNERS));
-    let filter = match rng.below(4) {
+    let filter = match rng.below(7) {
+        // Those of the indexes on expressions and with WHERE.
+        4 => format!("@owner + 1 = {one} AND @n < 7"),
+        5 => format!("@n > 3 AND @owner = {one}"),
+        6 => format!("@n > 6 AND @owner >= {one}"),
         0 => format!("@owner = {one}"),
         1 => format!("@owner IN ({one}, {two}) AND @n > 3"),
         2 => format!("@owner > {one} AND @owner <= {}", one + 2),
@@ -136,7 +140,15 @@ fn indexes_have_all_rows_while_these_change() {
             match round {
                 1 => drop(connection.run("CREATE INDEX ON items (owner, n)").unwrap()),
                 // The database stops at once.
-                3 => drop(connection.run("CREATE INDEX ON items (n)").unwrap()),
+                3 => {
+                    let new = "CREATE INDEX ON items (n); CREATE INDEX ON items ((owner + 1), n)";
+                    connection.run(new).unwrap();
+                }
+                4 => drop(
+                    connection
+                        .run("CREATE INDEX partial ON items (owner) WHERE n > 3")
+                        .unwrap(),
+                ),
                 _ => {}
             }
             if round != 3 {

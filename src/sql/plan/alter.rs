@@ -29,7 +29,7 @@ use super::parse::{IN_SCHEMA, ONLY_SEQUENCE, ONLY_TYPE, ONLY_VIEW};
 use super::reference::plan_references;
 use super::user::RoleName;
 use super::write::default_value;
-use super::{IndexPlan, NewUnique, Plan, relation_named, type_named};
+use super::{IndexKey, IndexPlan, NewUnique, Plan, relation_named, type_named};
 use crate::numbers::TableNumber;
 use crate::sql::about::Part;
 use crate::sql::bind::{name_of, split_name, stored_type};
@@ -107,7 +107,7 @@ pub(crate) enum TableChange {
         is_unchecked: bool,
     },
     /// `CREATE UNIQUE INDEX`
-    AddUniqueIndex(IndexPlan),
+    AddIndex(IndexPlan),
     ValidateConstraint {
         name: String,
     },
@@ -375,19 +375,19 @@ fn plan_change(operation: &Operation, catalog: &Catalog) -> Result<TableChange, 
 type Know<'a> = &'a dyn Fn(CatalogFunction) -> Known;
 
 /// A table on its way to a new definition.
-struct Draft<'a> {
-    catalog: &'a Catalog,
+pub(super) struct Draft<'a> {
+    pub(super) catalog: &'a Catalog,
     /// What its columns and constraints are now. The indexes are below.
-    table: Arc<Table>,
+    pub(super) table: Arc<Table>,
     /// Its indexes, with their names.
-    indexes: Vec<(Name, TableIndex)>,
+    pub(super) indexes: Vec<(Name, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
     know: Know<'a>,
     /// How many columns the table had before.
     old_columns: usize,
     /// The new indexes that keep values apart, with their names.
-    uniques: Vec<(Name, NewIndex)>,
+    pub(super) uniques: Vec<(Name, NewIndex)>,
     /// Those of columns that didn't number their rows before, with their names.
     sequences: Vec<(Name, NewSequence)>,
     /// The constraints that the old rows have to be checked for, and whether they are new.
@@ -554,6 +554,10 @@ impl Constraint {
                     change.redefined.insert(index.number, new);
                 } else {
                     change.dropped.insert(index.number);
+                    let others = table.indexes.iter().filter(|i| i.number != index.number);
+                    let used = others.flat_map(|i| i.columns.iter().copied().chain(i.only));
+                    let used: Vec<usize> = used.collect();
+                    table.keep_computed(|index| used.contains(&index));
                 }
             }
         }
@@ -780,13 +784,10 @@ impl AlterPlan {
             draft.change(change)?;
         }
         let is_constraint = |change: &TableChange| {
-            use TableChange::{AddConstraint, AddUniqueIndex, SetNotNull, ValidateConstraint};
+            use TableChange::{AddConstraint, AddIndex, SetNotNull, ValidateConstraint};
             matches!(
                 change,
-                AddUniqueIndex(_)
-                    | AddConstraint { .. }
-                    | SetNotNull { .. }
-                    | ValidateConstraint { .. }
+                AddIndex(_) | AddConstraint { .. } | SetNotNull { .. } | ValidateConstraint { .. }
             )
         };
         if !table.is_new && !draft.unchecked.is_empty() && !changes.iter().all(is_constraint) {
@@ -881,7 +882,7 @@ impl<'a> Draft<'a> {
         }
     }
 
-    fn table(&mut self) -> &mut Table {
+    pub(super) fn table(&mut self) -> &mut Table {
         Arc::make_mut(&mut self.table)
     }
 
@@ -961,17 +962,7 @@ impl<'a> Draft<'a> {
                 constraint,
                 is_unchecked,
             } => self.add_constraint(constraint, *is_unchecked),
-            TableChange::AddUniqueIndex(plan) => {
-                let is_taken = |name: &Name| self.is_taken(name.plain());
-                let (name, index) = plan.resolve(&self.table, is_taken)?;
-                let name = name.plain();
-                if !self.is_taken(name) {
-                    self.add_unique_index(name.into(), index.columns, UniqueKind::Index);
-                } else if !plan.if_not_exists {
-                    self.check_new_name(name)?;
-                }
-                Ok(())
-            }
+            TableChange::AddIndex(plan) => self.add_index(plan),
             TableChange::ValidateConstraint { name } => {
                 let of_reference = Constraint::Reference(name.clone());
                 let of_check = Constraint::Check(name.clone());
@@ -1028,7 +1019,13 @@ impl<'a> Draft<'a> {
             } => self.add_numbers(column, *kind, options),
             TableChange::SetType { column, ty, limit } => {
                 let index = self.column(column)?;
-                if self.table.generated_from(index).next().is_some() {
+                if let Some((other, _)) = self.table.generated_from(index).next() {
+                    if self.table.columns[other].is_dropped() {
+                        let what =
+                            "another type for a column in an expression or in WHERE of an index";
+                        return Err(SqlError::unsupported(what)
+                            .hint("Drop the index, and make it again afterwards."));
+                    }
                     let message = "cannot alter type of a column used by a generated column";
                     return Err(SqlError::new(code::UNSUPPORTED, message));
                 }
@@ -1169,6 +1166,17 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
+    /// Fails if the table can't have another column.
+    pub(super) fn check_room(&self) -> Result<(), SqlError> {
+        let hidden = usize::from(self.table.has_hidden_key());
+        if self.table.columns.len() - hidden >= MAX_COLUMNS {
+            let message = format!("a table can have at most {MAX_COLUMNS} columns");
+            let hint = "Those that were dropped count too.";
+            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message).hint(hint));
+        }
+        Ok(())
+    }
+
     fn add_column(&mut self, new: NewColumn) -> Result<(), SqlError> {
         let NewColumn {
             mut column,
@@ -1192,12 +1200,7 @@ impl<'a> Draft<'a> {
             self.check_new_constraint(&name_of(name))?;
         }
         // The hidden key of a table without one doesn't count.
-        let hidden = usize::from(self.table.has_hidden_key());
-        if self.table.columns.len() - hidden >= MAX_COLUMNS {
-            let message = format!("a table can have at most {MAX_COLUMNS} columns");
-            let hint = "Those that were dropped count too.";
-            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message).hint(hint));
-        }
+        self.check_room()?;
         if is_key {
             self.check_no_key()?;
             column.not_null = true;
@@ -1275,6 +1278,7 @@ impl<'a> Draft<'a> {
             self.add_key(NewUnique {
                 name: key_name,
                 columns: vec![index],
+                only: None,
                 kind: Some(UniqueKind::PrimaryKey),
             })?;
         }
@@ -1286,6 +1290,7 @@ impl<'a> Draft<'a> {
             false => self.add_unique(NewUnique {
                 name,
                 columns,
+                only: None,
                 kind: Some(UniqueKind::Constraint),
             }),
         }
@@ -1312,7 +1317,6 @@ impl<'a> Draft<'a> {
         new.check()?;
         for index in &new.columns {
             check_key_type(self.table.columns[*index].ty)?;
-            self.table.check_can_have_index(*index)?;
         }
         for index in &new.columns {
             self.set_not_null(*index);
@@ -1327,7 +1331,42 @@ impl<'a> Draft<'a> {
                 self.is_taken(name) || self.has_constraint(name)
             }),
         };
-        self.add_unique_index(name, new.columns, UniqueKind::PrimaryKey);
+        self.add_unique_index(name, new.columns, None, UniqueKind::PrimaryKey);
+        Ok(())
+    }
+
+    /// `CREATE INDEX`
+    fn add_index(&mut self, plan: &IndexPlan) -> Result<(), SqlError> {
+        let name = plan.name(&self.table, |name| self.is_taken(name.plain()));
+        let name = name.plain();
+        if self.is_taken(name) {
+            return match plan.if_not_exists {
+                true => Ok(()),
+                false => self.check_new_name(name),
+            };
+        }
+        let mut columns = Vec::new();
+        for key in &plan.keys {
+            columns.push(match key {
+                IndexKey::Column(column) => plan.column(&self.table, column)?,
+                IndexKey::Expression(e) => self.computed_column(e, false)?,
+            });
+        }
+        let only = plan.only.as_ref();
+        let only = only.map(|e| self.computed_column(e, true)).transpose()?;
+        match plan.is_unique {
+            true => self.add_unique_index(name.into(), columns, only, UniqueKind::Index),
+            false => {
+                let index = NewIndex {
+                    table: self.table.name.clone(),
+                    columns,
+                    only,
+                    unique: None,
+                    is_filled: true,
+                };
+                self.uniques.push((self.table.name.beside(name), index));
+            }
+        }
         Ok(())
     }
 
@@ -1344,7 +1383,6 @@ impl<'a> Draft<'a> {
         new.check()?;
         for index in &new.columns {
             check_key_type(self.table.columns[*index].ty)?;
-            self.table.check_can_have_index(*index)?;
         }
         let has_name = new.name.is_some();
         let name = new.name(&self.table, |name| {
@@ -1352,16 +1390,28 @@ impl<'a> Draft<'a> {
             self.is_taken(name) || (!has_name && self.has_constraint(name))
         })?;
         self.check_new_constraint(name.plain())?;
-        self.add_unique_index(name.plain().into(), new.columns, UniqueKind::Constraint);
+        self.add_unique_index(
+            name.plain().into(),
+            new.columns,
+            None,
+            UniqueKind::Constraint,
+        );
         Ok(())
     }
 
     /// Adds an index that keeps the values of these columns apart. Its name must be free.
-    fn add_unique_index(&mut self, name: String, columns: Vec<usize>, kind: UniqueKind) {
+    fn add_unique_index(
+        &mut self,
+        name: String,
+        columns: Vec<usize>,
+        only: Option<usize>,
+        kind: UniqueKind,
+    ) {
         // Rows without a value have no entry.
         let has_none = |index: &usize| {
             let is_new = *index >= self.old_columns;
-            is_new && self.table.columns[*index].missing == Some(Value::Null)
+            let column = &self.table.columns[*index];
+            is_new && column.missing == Some(Value::Null) && column.generated().is_none()
         };
         let is_filled = columns.iter().any(has_none);
         if !is_filled {
@@ -1374,6 +1424,7 @@ impl<'a> Draft<'a> {
         let index = NewIndex {
             table: self.table.name.clone(),
             columns,
+            only,
             unique: Some(kind),
             is_filled,
         };
@@ -1522,7 +1573,14 @@ impl<'a> Draft<'a> {
 
     fn drop_column(&mut self, name: &str, cascade: bool) -> Result<(), SqlError> {
         let index = self.column(name)?;
+        // An index is dropped with any of the columns that it needs.
+        let computed = self.table.generated_from(index).map(|(other, _)| other);
+        let is_hidden = |other: &usize| self.table.columns[*other].is_dropped();
+        let gone: Vec<usize> = computed.filter(is_hidden).chain([index]).collect();
+        self.indexes
+            .retain(|(_, i)| !gone.iter().any(|column| i.needs(*column)));
         let from_it = self.table.generated_from(index);
+        let from_it = from_it.filter(|(other, _)| !self.table.columns[*other].is_dropped());
         let from_it: Vec<_> = from_it
             .map(|(other, _)| self.table.columns[other].name.clone())
             .collect();
@@ -1542,7 +1600,7 @@ impl<'a> Draft<'a> {
             let what = "dropping a column of the primary key";
             return Err(SqlError::unsupported(what));
         }
-        self.indexes.retain(|(_, i)| !i.columns.contains(&index));
+        self.forget_computed();
         let table = self.table();
         table.references.retain(|r| !r.columns.contains(&index));
         table.sequences.retain(|sequence| {
@@ -1636,6 +1694,7 @@ impl<'a> Draft<'a> {
 
     /// Compares it with the table as it was.
     fn finish(mut self, old: &Arc<Table>) -> Result<Altered, SqlError> {
+        self.forget_computed();
         self.forget_comments();
         if self
             .table
@@ -1694,7 +1753,8 @@ impl<'a> Draft<'a> {
         if definition != old.encode() || is_renamed || has_other_indexes {
             // The conditions of its CHECKs have to mean something with the new names and types.
             if Table::decode(table.number, table.name.key(), &definition).is_none() {
-                let message = "a CHECK or a generated column of the table doesn't fit the change";
+                let message =
+                    "a CHECK, a generated column or an index of the table doesn't fit the change";
                 return Err(SqlError::unsupported(message));
             }
             let new = ((&table.name).into(), definition);

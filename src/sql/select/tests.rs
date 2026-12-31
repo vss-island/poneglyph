@@ -303,11 +303,11 @@ fn no_row_that_matches_is_left_out() {
                             number: *number,
                             table: table.number,
                             columns: columns.collect(),
-                            missing: [].into(),
+                            known: crate::indexes::Known::from_bytes([].into()),
                             usable_from: Time::ZERO,
                             progress: indexes::Progress::Ready,
                         };
-                        let entry = index.entry(&key.key, &encode_row(row)).unwrap();
+                        let entry = index.entry(&key.key, &encode_row(row)).unwrap().unwrap();
                         place.is_none_or(|p| p == key.place) && range.contains(&entry.key)
                     }
                 });
@@ -855,6 +855,7 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
     let sql = format!("CREATE TABLE t (id int PRIMARY KEY, a int); INSERT INTO t VALUES {rows}");
     connection.run(&sql).unwrap();
     let index = NewIndex {
+        only: None,
         table: "t".into(),
         columns: vec![1],
         unique: None,
@@ -1425,5 +1426,44 @@ fn putting_many_groups_together_can_be_ended() {
         let canceled = Interrupt::new(None, Some(interrupt::Reason::Canceled));
         let ended = block_on(interrupt::with(canceled, async { code_of(other) }));
         assert_eq!(ended, code::CANCELED, "{groups}");
+    }
+}
+
+/// Somebody else can add a column to a table after a query was planned, also a hidden one for an index. Then the
+/// query has to be planned again.
+#[test]
+fn a_query_never_mixes_up_the_columns_of_an_older_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
+    let mut connection = db.connect().unwrap();
+    let tables = "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 7), (2, 8)";
+    connection.run(tables).unwrap();
+    let old = db.catalog();
+    let queries = [
+        "SELECT a.n, b.n FROM t a JOIN t b ON a.id = b.id AND b.n = 8",
+        "SELECT * FROM t WHERE n = 8",
+        "SELECT a.*, b.* FROM t a LEFT JOIN t b ON a.n + 1 = b.n ORDER BY a.id",
+    ];
+    let run_old = |sql| {
+        let query = select(sql, &old);
+        run(&db, &query, &[], &Value::Null, &OwnRows::default())
+    };
+    let before = queries.map(|sql| run_old(sql).unwrap());
+    for change in [
+        "ALTER TABLE t ADD COLUMN more bool DEFAULT true",
+        "CREATE INDEX ON t ((n + 1))",
+        "CREATE INDEX ON t (n) WHERE n > 7",
+        "INSERT INTO t VALUES (3, 1, false)",
+        "DELETE FROM t WHERE id = 3",
+    ] {
+        connection.run(change).unwrap();
+        if !change.starts_with("INSERT") {
+            for (sql, before) in queries.iter().zip(&before) {
+                match run_old(sql) {
+                    Ok(rows) => assert_eq!(rows, *before, "{change}: {sql}"),
+                    Err(e) => assert_eq!(e.code, code::NO_TABLE, "{change}: {sql}"),
+                }
+            }
+        }
     }
 }

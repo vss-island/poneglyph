@@ -160,9 +160,8 @@ pub(super) fn choose_places(
     if own == [Access::Everything]
         && lookup.is_none()
         && !has_order(None)
-        && let Some(index) = table
-            .indexes
-            .iter()
+        && let Some(index) = known
+            .indexes(table)
             .find(|index| has_order(Some(index)) && known.is_all_of(index, select.filter.as_ref()))
     {
         let everything = || Access::Index {
@@ -234,12 +233,12 @@ pub(super) fn describe(
     let mut is_given = false;
     for column in columns.iter().filter(|_| !is_everything) {
         used.push(*column);
-        let name = &table.columns[*column].name;
+        let name = table.columns[*column].shown();
         if let Some((given, count)) = &choice.together
             && given.contains(column)
         {
             if !is_given {
-                let names = given.iter().map(|i| &*table.columns[*i].name);
+                let names = given.iter().map(|i| table.columns[*i].shown());
                 let names = names.collect::<Vec<_>>().join(", ");
                 conditions.push(format!("({names}) IN ({count} values)"));
             }
@@ -283,7 +282,7 @@ pub(super) fn describe(
                     .copied()
                     .collect::<Vec<_>>(),
             );
-            let names = compared.iter().map(|i| &*table.columns[*i].name);
+            let names = compared.iter().map(|i| table.columns[*i].shown());
             let names = names.collect::<Vec<_>>().join(", ");
             let values = values.iter().map(show_value).collect::<Vec<_>>().join(", ");
             conditions.push(match compared {
@@ -378,7 +377,7 @@ pub(in crate::sql) fn can_look_up(
                 let mut found = key.iter().take_while(|i| is_known(i));
                 found.any(|i| columns.contains(i))
             };
-            if table.indexes.iter().any(|i| leads_there(&i.columns)) {
+            if known.indexes(table).any(|i| leads_there(&i.columns)) {
                 return true;
             }
             match &table.placed_by {
@@ -405,7 +404,7 @@ pub(super) fn key_cells(table: &Table, filter: Option<&Expr>) -> usize {
         choices.fold(1, |keys: usize, c| keys.saturating_mul(c.len()))
     };
     let together = rows_asked_for(filter);
-    let of_indexes = table.indexes.iter().map(|i| keys(&i.columns));
+    let of_indexes = known.indexes(table).map(|i| keys(&i.columns));
     let most = of_indexes.fold(keys(&table.key), usize::max);
     most.max(together).saturating_mul(table.columns.len())
 }
@@ -457,6 +456,8 @@ struct KnownValues {
     /// The columns that must not be null.
     not_null: Vec<usize>,
     rows: Vec<RowBound>,
+    /// The indexes with `WHERE` that don't have all rows that can match.
+    lacking: Vec<TableNumber>,
 }
 
 /// A comparison such as `(a, b) > (1, 2)`.
@@ -476,7 +477,10 @@ impl KnownValues {
             high: vec![None; count],
             not_null: Vec::new(),
             rows: Vec::new(),
+            lacking: Vec::new(),
         };
+        let lacking = table.indexes.iter().filter(|i| !i.has_all(table, filter));
+        known.lacking.extend(lacking.map(|index| index.number));
         let mut conditions: Vec<&Expr> = filter.into_iter().collect();
         while let Some(condition) = conditions.pop() {
             match condition {
@@ -517,6 +521,12 @@ impl KnownValues {
             }
         }
         known
+    }
+
+    /// The indexes that have all rows that can match.
+    fn indexes<'t>(&self, table: &'t Table) -> impl Iterator<Item = &'t TableIndex> {
+        let indexes = table.indexes.iter();
+        indexes.filter(|index| !self.lacking.contains(&index.number))
     }
 
     /// Whether nearly all rows match the filter, as far as an index can tell: if it only leaves out the null values of its
@@ -643,8 +653,10 @@ impl KnownValues {
         };
         let mut best = (own, has_order(None));
         let mut chosen = None;
-        for index in &table.indexes {
-            let reach = reach(&index.columns);
+        for index in self.indexes(table) {
+            let mut reach = reach(&index.columns);
+            // One with WHERE leaves out rows by itself.
+            reach.1 |= index.only.is_some();
             let this = (reach, has_order(Some(index)));
             if reach != (0, false) && this > best {
                 best = this;
@@ -734,7 +746,8 @@ impl KnownValues {
             None => none,
         };
         let not_null = (rest.first()).is_some_and(|next| self.not_null.contains(next));
-        if known.is_empty() && (low, high) == none && !not_null {
+        let leaves_out = not_null || index.only.is_some();
+        if known.is_empty() && (low, high) == none && !leaves_out {
             return None;
         }
         // The columns that decide about the shard can also be known without being in the index.

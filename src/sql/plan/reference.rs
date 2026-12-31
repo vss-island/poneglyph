@@ -207,7 +207,9 @@ impl NewReference {
         let to = match fits(&other.key) {
             true => None,
             false => {
-                let filled = other.uniques().filter(|(_, unique)| unique.is_filled);
+                let filled = other
+                    .uniques()
+                    .filter(|(index, unique)| unique.is_filled && index.only.is_none());
                 let mut uniques = filled.map(|(index, _)| &index.columns).chain(new_uniques);
                 let found = uniques.find(|columns| fits(columns)).ok_or_else(|| {
                     let message = format!(

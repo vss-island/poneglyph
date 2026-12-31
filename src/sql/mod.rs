@@ -60,7 +60,6 @@ use tokio::task::block_in_place;
 use crate::actor::STACK_SIZE;
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
-use crate::indexes::missing_values;
 use crate::ledger::Ledger;
 use crate::numbers::Time;
 use crate::record::TABLES_SHARD;
@@ -245,17 +244,14 @@ impl Database {
     /// Each shard has a transaction of its own, so that one that is away doesn't keep the others from the index.
     fn build_index(&self, table: &Table, index: &TableIndex) {
         let columns: Arc<[u16]> = index.columns.iter().map(|i| *i as u16).collect();
-        let missing = index.columns.iter();
-        let missing =
-            missing.filter_map(|i| Some((*i as u16, table.columns[*i].missing.as_ref()?)));
-        let missing = missing_values(missing);
+        let known = table.known_by(index);
         for shard in self.ledger.shard_count().shards() {
             let write = Write::BuildIndex {
                 shard,
                 index: index.number,
                 table: table.number,
                 columns: columns.clone(),
-                missing: missing.clone(),
+                missing: known.bytes().clone(),
             };
             self.ledger.commit_unseen(Transaction {
                 writes: vec![write],

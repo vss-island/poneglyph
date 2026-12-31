@@ -1,0 +1,211 @@
+# Indexes on expressions and with WHERE. That they change no answer is what these are about.
+
+statement ok
+create table t (id int primary key, email text, state text, n int)
+
+statement ok
+insert into t select i, 'User' || i, case when i % 50 = 0 then 'open' else 'done' end, i % 7 from generate_series(1, 300) i
+
+statement ok
+create index on t (lower(email))
+
+statement ok
+create index on t (n) where state = 'open'
+
+statement ok
+create index on t ((n + 1), id) where n > 5 and state <> 'x'
+
+statement ok
+create index on t ((n::text), lower(email), (lower(email)))
+
+query ?
+select id from t where lower(email) = 'user5'
+----
+5
+
+query ?
+select id from t where state = 'open' and n = 1
+----
+50
+
+query ?
+select id from t where n = 1 and (state = 'open' or id = 1) order by id
+----
+1
+50
+
+query ?
+select id, n from t where state = 'open' order by n, id
+----
+50 1
+100 2
+150 3
+200 4
+250 5
+300 6
+
+# Changes move the entries.
+statement ok
+update t set email = 'NEW', state = 'open' where lower(email) = 'user8'
+
+query ?
+select id from t where lower(email) in ('new', 'user8')
+----
+8
+
+query ?
+select id from t where state = 'open' and n = 1 order by id
+----
+8
+50
+
+statement ok
+update t set state = 'done' where id = 8
+
+query ?
+select id from t where state = 'open' and n = 1
+----
+50
+
+# UNIQUE
+statement ok
+create unique index u on t (lower(email))
+
+statement error (23505)
+insert into t values (1000, 'uSER7')
+
+statement error (23505)
+create unique index v on t (n) where id < 9
+
+statement ok
+create unique index v on t (n) where id < 8
+
+# It leaves nothing behind.
+query ?
+select count(*) from pg_attribute where attrelid = 't'::regclass and attnum > 0 and not attisdropped
+----
+4
+
+statement ok
+insert into t values (1000, 'a', 'x', 1)
+
+statement error (23505)
+update t set id = 0 where id = 1000
+
+query ?
+insert into t values (1001, 'USER7', 'new', 1) on conflict (lower(email)) do update set state = excluded.state returning id, email, state
+----
+7 User7 new
+
+query ?
+insert into t values (0, 'b', 'new', 1) on conflict (n) where id < 8 do update set state = 'again' returning id, state
+----
+1 again
+
+statement error (42P10)
+insert into t values (0, 'b', 'new', 1) on conflict (n) do nothing
+
+statement error (42P10)
+insert into t values (0, 'b', 'new', 1) on conflict (upper(email)) do nothing
+
+# The row stays, but not in the index.
+query ?
+insert into t values (-1, 'c', 'new', 1) on conflict (n) where id < 8 do update set id = 2000 returning id
+----
+2000
+
+statement ok
+insert into t values (-1, 'c', 'new', 1)
+
+statement error (42830)
+create table f (n int references t (n))
+
+# Other definitions
+statement ok
+create table l (like t including indexes, z int)
+
+statement ok
+insert into l values (1, 'A', 's', 1, 2)
+
+statement error (23505)
+insert into l values (2, 'a', 's', 2, 2)
+
+statement ok
+alter table t rename column email to mail
+
+query ?
+select id from t where lower(mail) = 'user9'
+----
+9
+
+statement ok
+alter table t drop column mail
+
+query ?
+select indexname from pg_indexes where tablename = 't' and schemaname = current_schema() order by indexname
+----
+t_expr_id_idx
+t_n_idx
+t_pkey
+v
+
+statement ok
+drop index t_n_idx, v, t_expr_id_idx
+
+query ?
+select * from t where id = 9
+----
+9 done 2
+
+# A column that rows from before don't have
+statement ok
+alter table t add column late text default 'Late'
+
+statement ok
+create index on t (upper(late)) where late is not null
+
+query ?
+select count(*) from t where upper(late) = 'LATE'
+----
+302
+
+statement ok
+alter table t add column twice int generated always as (n * 2) stored
+
+statement ok
+create index on t (twice)
+
+query ?
+select count(*) from t where twice = 6 and id <= 300
+----
+43
+
+# In the transaction that makes the table
+statement ok
+begin
+
+statement ok
+create table made (id int primary key, a text)
+
+statement ok
+create unique index on made (lower(a)) where id > 1
+
+statement ok
+insert into made values (1, 'X'), (2, 'x')
+
+query ?
+select id from made where lower(a) = 'x' and id > 1
+----
+2
+
+statement ok
+commit
+
+statement error (23505)
+insert into made values (3, 'X')
+
+statement error (42804)
+create index on t (n) where n
+
+statement error (42703)
+create index on t (lower(nothing))

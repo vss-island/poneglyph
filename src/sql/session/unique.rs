@@ -586,10 +586,10 @@ impl Session {
         let first = index.columns.len();
         let columns = [&index.columns[..], &table.key].concat();
         let is_twice = |values: &[Value]| {
-            block_in_place(|| select::is_there_twice(&self.db, &table, &index.columns, values))
+            block_in_place(|| select::is_there_twice(&self.db, &table, index, values))
         };
         let (rows, there) = block_in_place(|| {
-            let rows = select::next_rows(&self.db, &table, place, (&columns, first), count)?;
+            let rows = select::next_rows(&self.db, &table, place, (&columns, index), count)?;
             let values = rows.iter().map(|row| row[..first].to_vec());
             let there = find_entries(&self.db, unique, values)?;
             Ok::<_, SqlError>((rows, there))
@@ -621,7 +621,7 @@ impl Session {
                 Write::Unchanged { key, version }
             } else {
                 // Others can add to the row all the time, which doesn't matter here.
-                let step = Step::nothing_if(&table, &index.columns, &entry[..first]);
+                let step = Step::nothing_if(&table, index, &entry[..first]);
                 let number = open.next_step();
                 open.writes.steps.insert(number, Arc::new(step));
                 Write::Update {

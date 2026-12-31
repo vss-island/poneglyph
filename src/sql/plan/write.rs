@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
+use super::computed_index::index_with;
 use super::from::{plan_from_and, plan_table};
-use super::parse::{PUT, parse};
+use super::parse::{PUT, conflict_target, parse};
 use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
-    Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
-    Select, SortKey, Tables, blank_query, unsupported_clause,
+    Change, Conflict, Derived, IndexKey, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn,
+    Returning, Select, SortKey, Tables, blank_query, unsupported_clause,
 };
 use crate::numbers::TableNumber;
 use crate::sql::bind::{
@@ -167,28 +168,29 @@ pub(super) fn plan_insert(
                         .hint("For example, ON CONFLICT (id) DO UPDATE."));
                 }
                 None => Conflict::Any,
-                Some(ast::ConflictTarget::Columns {
-                    columns,
-                    predicate: None,
-                }) => {
-                    let mut named: Vec<_> =
-                        columns.iter().map(|c| table.column(&name_of(c))).collect();
-                    named.sort();
-                    named.dedup();
-                    let is_same = |columns: &[usize]| {
-                        let mut columns: Vec<_> = columns.iter().map(|i| Some(*i)).collect();
-                        columns.sort();
-                        columns == named
-                    };
-                    // Until then, it isn't there yet.
-                    let mut uniques = table.uniques().filter(|(_, unique)| unique.is_filled);
-                    if is_same(&table.key) {
+                Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+                    let (keys, condition) = conflict_target(columns, predicate.as_ref());
+                    let named: Option<Vec<usize>> = keys
+                        .iter()
+                        .map(|key| match IndexKey::of(key) {
+                            IndexKey::Column(name) => table.column(&name),
+                            IndexKey::Expression(_) => None,
+                        })
+                        .collect();
+                    let is_key = named.is_some_and(|named| {
+                        table.key.iter().all(|index| named.contains(index))
+                            && named.iter().all(|index| table.key.contains(index))
+                    });
+                    let types = binder.types;
+                    if is_key {
                         Conflict::Key
-                    } else if let Some((index, _)) = uniques.find(|(i, _)| is_same(&i.columns)) {
+                    } else if let Some(index) = index_with(&table, &keys, condition, types)? {
                         Conflict::Unique(index.number)
                     } else {
-                        let message = "ON CONFLICT must name the columns of the primary key or of a UNIQUE constraint";
-                        return Err(SqlError::new(code::BAD_REFERENCE, message));
+                        let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+                        return Err(SqlError::new(code::BAD_REFERENCE, message).hint(
+                            "It must have the columns, the expressions and the condition of the primary key, of a UNIQUE constraint or of a UNIQUE index.",
+                        ));
                     }
                 }
                 Some(_) => return Err(unsupported_clause(insert)),
@@ -653,13 +655,15 @@ fn plan_change(
     {
         needs::note(Need::of(&table.name, Rights::SELECT));
     }
+    let mut rows = Select {
+        output,
+        filter,
+        subqueries: binder.subqueries,
+        ..rows
+    };
+    rows.use_computed();
     Ok(Change {
-        rows: Select {
-            output,
-            filter,
-            subqueries: binder.subqueries,
-            ..rows
-        },
+        rows,
         table,
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
