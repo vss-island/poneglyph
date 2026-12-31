@@ -23,6 +23,7 @@ pub struct ShardId(pub u16);
 pub(crate) struct RowKey {
     pub table: TableNumber,
     pub place: RowPlace,
+    #[serde(with = "crate::at_once")]
     pub key: Arc<[u8]>,
 }
 
@@ -58,6 +59,7 @@ impl RowRange {
 pub(crate) enum Write {
     InsertRow {
         key: RowKey,
+        #[serde(with = "crate::at_once")]
         value: Arc<[u8]>,
     },
     /// Replaces a row, deletes it, or makes a new one. Fails if the row is not as expected any more.
@@ -66,6 +68,7 @@ pub(crate) enum Write {
         /// The posting time of the row that is there now, or `None` if there is no row.
         expected: Option<Time>,
         /// `None` if there is no row afterwards.
+        #[serde(with = "crate::at_once::optional")]
         value: Option<Arc<[u8]>>,
     },
     /// Changes the row that is there at the commit, whichever version that is. The shard works out what
@@ -77,6 +80,7 @@ pub(crate) enum Write {
         /// [`Transaction::steps`].
         steps: Vec<StepNumber>,
         /// The row to insert if there is none.
+        #[serde(with = "crate::at_once::optional")]
         otherwise: Option<Arc<[u8]>>,
     },
     /// Changes nothing, but fails if the row is another version than this one, or gone. Nobody can change it
@@ -89,9 +93,7 @@ pub(crate) enum Write {
     /// Changes nothing, but fails if there is no row, unless the same transaction makes it. Until the
     /// transaction is decided, nobody can delete the row, but it can change. Another write can have the
     /// same key.
-    Exists {
-        key: RowKey,
-    },
+    Exists { key: RowKey },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
         /// The one that the transaction has used already, for rows of the table. Fails if the table would get another.

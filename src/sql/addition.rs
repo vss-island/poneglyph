@@ -543,6 +543,7 @@ mod tests {
         };
         Arc::new(Table {
             is_new: false,
+            newer: None,
             shows_time: false,
             number: TableNumber::new(1),
             version: 0,
