@@ -473,6 +473,12 @@ impl<S: Storage, T> Shard<S, T> {
         self.batch_unwritten(|shard| shard.take_in(inputs, now))
     }
 
+    /// The next batch takes long to be confirmed. Until [`Self::confirm`], [`Self::settled`] gives what is there now.
+    pub fn keep_before(&mut self) {
+        assert!(!self.is_unconfirmed, "one batch at a time");
+        self.before = Some(Before::new(self));
+    }
+
     fn batch_unwritten(
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<(), StorageError>,
@@ -670,6 +676,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// left of them for later.
     pub fn confirm_changes(&mut self) -> (Vec<Output<T>>, Vec<ReadFn>) {
         self.is_unconfirmed = false;
+        self.before = None;
         for (tell, time) in std::mem::take(&mut self.times) {
             tell(time);
         }

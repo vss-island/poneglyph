@@ -111,6 +111,17 @@ pub(super) fn run_by_key(
     by_key::look(db, select, params, now, own)
 }
 
+/// See [`by_key::guess`].
+pub(super) fn guess_by_key(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Vec<Vec<Value>>> {
+    by_key::guess(db, select, params, now, own)
+}
+
 /// The same for every kind of query.
 fn run_in_general(
     db: &Database,

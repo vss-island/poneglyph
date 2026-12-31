@@ -214,20 +214,23 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     /// Answers whatever only wants to know something and can have that at once, and takes it out of `inputs`. It doesn't have
-    /// to wait for what came before it, because nobody has an answer to that yet.
-    pub fn answer_reads(&mut self, inputs: &mut VecDeque<Input<T>>, now: Time) {
+    /// to wait for what came before it, because nobody has an answer to that yet. The caller must [`pause`](Self::pause) what
+    /// is left of the reads.
+    pub fn answer_reads(&self, inputs: &mut VecDeque<Input<T>>, now: Time) -> Vec<Rest> {
         assert!(!self.is_unconfirmed, "it may be taken back");
+        let mut rest = Vec::new();
         if !inputs.iter().any(|input| self.is_ready_read(input)) {
-            return;
+            return rest;
         }
         self.clock.raise(now);
         for input in std::mem::take(inputs) {
             if !self.is_ready_read(&input) {
                 inputs.push_back(input);
             } else if let Some(read) = self.begin_read(input) {
-                self.read(read, &(self.first_pace)());
+                rest.extend(reads::read(&self.state, read, &(self.first_pace)()));
             }
         }
+        rest
     }
 
     /// Whether a new read of this has to wait for nothing, not even for a record that has to be written first.
@@ -247,7 +250,18 @@ impl<S: Storage, T> Shard<S, T> {
         !self.paused.is_empty()
     }
 
+    /// These have paused. They go on when somebody takes them with [`Self::next_paused`].
+    pub fn pause(&mut self, reads: Vec<Rest>) {
+        self.paused.extend(reads);
+    }
+
+    /// Takes out the read that has paused for the longest time.
+    pub fn next_paused(&mut self) -> Option<Rest> {
+        self.paused.pop_front()
+    }
+
     /// Goes on with the read that has paused for the longest time.
+    #[cfg(test)]
     pub fn read_on(&mut self, pace: &Pace) {
         assert!(!self.is_unconfirmed, "it may be taken back");
         if let Some(Rest(read)) = self.paused.pop_front() {

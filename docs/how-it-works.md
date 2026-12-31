@@ -11,7 +11,8 @@ transactions go across shards, one thread does that for several clients with one
 A `SELECT` doesn't need a message if all of its shards are on the same node and rest. Then the thread that runs it looks
 at them itself, at all of them at the same moment. Each shard has a lock for that, and holds it alone while it changes something.
 It never waits for more than a short look. If a shard is busy, or holds something that the `SELECT` would
-have to wait for, it gets a message after a few tries. So does a shard that has copies on other nodes, always.
+have to wait for, it gets a message after a few tries. When a question of another node arrives, the thread that receives it tries the same
+first.
 
 If a shard has several copies, the one that leads must be sure that no other one has taken over, or a read could be too old. For half a
 second after most of the copies have confirmed something, none of them elects another leader, so reads need nothing from them. After that,
@@ -20,6 +21,17 @@ reads count on it, never a commit. If the clocks are
 wrong, what a transaction writes can come from a read that was too old, as if it had been sent a bit earlier. But such a read still
 sees all shards at one instant, and nothing can be confirmed before that any more. So the checks at the commit find what has changed since:
 with `SERIALIZABLE`, everything that the transaction has read, and otherwise the rows that it changes.
+
+While that half second lasts, any thread of the node can look at the leading copy, as at a shard without copies. If a batch still
+waits for the other copies, it sees what was there before the batch (`src/replica/front.rs`).
+
+The copies that don't lead can be a bit behind, so nothing that a client gets to see comes from them. But an `UPDATE` by key in an open
+transaction only has to know whether its row is there, because the shard works out the new values at the commit, from the row that is
+there then. So it asks the copy on its own node, if that has all changes of the row that clients of this node have made
+(`src/recent.rs`). If the row is missing there or a value doesn't meet a `CHECK`, or if the statement has other conditions or returns
+something, it asks the leader. And if somebody else has just deleted the row, the commit is refused with `40001`.
+Before a later statement of the transaction could look at the row, the leader is asked after all, and the change is made again with what
+it says (`src/sql/session/guesses.rs`). So clients of different nodes that take turns don't disturb each other.
 
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards

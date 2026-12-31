@@ -34,7 +34,7 @@ use crate::types::{Error, ShardId};
 
 /// Shards take over each other's timestamps. So a machine whose clock is far ahead would move all
 /// others there for good, and the times of transactions would be wrong.
-const MAX_CLOCK_DIFFERENCE: Duration = Duration::from_secs(10);
+pub(crate) const MAX_CLOCK_DIFFERENCE: Duration = Duration::from_secs(10);
 
 /// How many connections may be open that have not shown the certificate yet. Without a limit,
 /// anybody could use up the files that this process may open, and the shards need some too.

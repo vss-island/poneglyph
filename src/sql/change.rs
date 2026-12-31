@@ -90,6 +90,37 @@ pub(crate) fn find_quickly(
     Some(found_in(change, rows))
 }
 
+/// The same for an UPDATE in a transaction that goes on, if the shard can do it again at the commit with whatever is there then.
+/// So it doesn't matter if somebody has changed the row a moment ago. If anything speaks against the change, somebody else has
+/// to look at the row as it is now. Before the transaction looks at the row again, it must do so too, see
+/// `src/sql/session/guesses.rs`.
+pub(crate) fn guess(
+    db: &Database,
+    change: &Change,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Vec<Found>> {
+    if change.set.is_none() || change.returning.is_some() || change.is_merge {
+        return None;
+    }
+    let mut checks = change.table.checks.iter();
+    let mut generated = change.table.generated();
+    if checks.any(|check| check.condition.can_take_long())
+        || generated.any(|(_, generated)| generated.value.can_take_long())
+    {
+        return None;
+    }
+    // Without a step, the row must not have changed.
+    let step = Step::new(change, params, now, &Answers::default())?;
+    let len = step.len()?;
+    let rows = select::guess_by_key(db, &change.rows, params, now, own)?;
+    let found = found_in(change, rows).ok()?;
+    let works = found.iter();
+    let work = works.map(|row| len + step.work(&row.old, row.new.as_deref()));
+    own.has_room_for(work.sum()).then_some(found)
+}
+
 fn found_in(change: &Change, rows: Vec<Vec<Value>>) -> Result<Vec<Found>, SqlError> {
     let columns = &change.table.columns;
     let found = rows.into_iter().map(|mut old| {
@@ -768,13 +799,17 @@ impl OwnRows {
         kept.drain(..).collect()
     }
 
+    fn has_room_for(&self, work: usize) -> bool {
+        self.work + work <= MAX_WORK
+    }
+
     /// Whether a shard can do this much more at the commit. If so, that counts.
     pub fn leave_to_shard(&mut self, work: usize) -> bool {
         // It would change a row that somebody else has changed since.
         if self.as_of.is_some() {
             return false;
         }
-        let fits = self.work + work <= MAX_WORK;
+        let fits = self.has_room_for(work);
         if fits {
             self.work += work;
         }

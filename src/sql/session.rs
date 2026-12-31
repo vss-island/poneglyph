@@ -137,6 +137,8 @@ struct Open {
     unread: HashMap<RowKey, usize>,
     /// The tables of these. It can't read them any more, because the result isn't known yet.
     unread_tables: HashSet<TableNumber>,
+    /// The rows that it has changed and only seen in a copy that can be behind, since it last had to know better.
+    guessed: Vec<RowKey>,
     /// Its rows in all tables.
     own: OwnRows,
     /// It ends with the statement that has begun it, and this only inserts rows. So nothing needs to know them before
@@ -517,6 +519,7 @@ impl Open {
             mixed: None,
             unread: HashMap::new(),
             unread_tables: HashSet::new(),
+            guessed: Vec::new(),
             own: OwnRows::with(numbers),
             only_inserts: false,
             fixed: Undo::default(),
@@ -1332,6 +1335,12 @@ impl Session {
         self.numbers.set_as_of(as_of.map(|pin| pin.time()));
         if plan.makes_temporary() {
             self.make_temporary_schema().await?;
+        }
+        if let Some(open) = &mut self.transaction
+            && !failed
+            && guesses::can_look(plan)
+        {
+            open.settle_guesses(&self.db)?;
         }
         match plan {
             Plan::Begin(modes) => {
@@ -2425,13 +2434,33 @@ impl Session {
             .get_or_insert_with(|| Open::new(true, &self.numbers));
         let returning = change.returning.as_ref();
         let quick = change::find_quickly(&self.db, change, params, now, open.before());
+        let mut guessed = Vec::new();
+        let quick = quick.or_else(|| {
+            // The parts of a statement with changes in its `WITH` don't know which rows the others have changed.
+            if alone || open.has_savepoints() || open.parts.is_some() {
+                return None;
+            }
+            let found = change::guess(&self.db, change, params, now, open.before())?;
+            let keys = found.iter().map(|row| change.table.row_key(&row.old));
+            guessed.extend(keys);
+            // With `FOR UPDATE`, the transaction has seen a version that the copy may not have.
+            let is_fixed = guessed.iter().any(|key| open.fixed.contains_key(key));
+            (!is_fixed).then_some(Ok(found))
+        });
         // With other keys, or with checks at once, it has to look at more rows.
         let sets_no_keys = (change.set.as_ref())
             .is_some_and(|targets| !targets.iter().any(|t| change.table.is_special(*t)));
+        if quick.is_none() || !sets_no_keys {
+            open.settle_guesses(&self.db)?;
+        }
         // Other clients share this thread.
         let returns_quickly = returning.is_none_or(|r| !r.output.iter().any(Expr::can_take_long));
         let is_quick = quick.is_some() && sets_no_keys && returns_quickly && !open.has_savepoints();
         let change_them = || {
+            let guessed = match quick {
+                Some(_) => guessed,
+                None => Vec::new(),
+            };
             let (mut found, answers, _memory) = match quick {
                 Some(found) => (found?, Answers::default(), None),
                 None => change::find(&self.db, change, params, now, open.before())?,
@@ -2479,6 +2508,7 @@ impl Session {
             };
             open.change_rows(&self.db, &change.table, found, vec![step])?;
             open.check_changed(&self.db, &change.table, changed)?;
+            open.note_guesses(guessed);
             Ok::<_, SqlError>((count, output))
         };
         let (count, output) = match is_quick {
@@ -2542,6 +2572,8 @@ impl Session {
             });
         }
         if open.deferred.has_deleted() {
+            // They look at the rows that refer to the deleted ones.
+            open.settle_guesses(&self.db)?;
             block_in_place(|| open.check_deferred(&self.db))?;
         }
         open.keep_fixed_rows()?;
@@ -4284,6 +4316,7 @@ mod create_table_as;
 mod cursors;
 mod deferred;
 mod grants;
+mod guesses;
 mod new_tables;
 mod options;
 mod prepare;

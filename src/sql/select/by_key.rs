@@ -164,6 +164,50 @@ pub(super) fn look(
     look_by_index(db, select, &newest, &wanted, (params, now), own)
 }
 
+/// Finds the row with a complete key for a statement that lets its shard make a change of it at the commit, whatever is in the row
+/// then. For that, a copy on this node is good enough, although it can be behind.
+///
+/// Returns nothing if it doesn't have the row either.
+pub(super) fn guess(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Vec<Vec<Value>>> {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return None;
+    };
+    if table.is_new || own.as_of.is_some() || own.has_altered(table) {
+        return None;
+    }
+    let wanted = wanted(select, table, params)?;
+    // With other conditions, a client could hear of a row that doesn't meet them any more.
+    let is_known = |i: &usize| !wanted.values[*i].is_null();
+    if wanted.has_more || !table.key.iter().all(is_known) {
+        return None;
+    }
+    let is_of_key = |(i, value): (usize, &Value)| value.is_null() || table.key.contains(&i);
+    if !wanted.values.iter().enumerate().all(is_of_key) {
+        return None;
+    }
+    let key = table.row_key(&wanted.values);
+    if own.get(&key).is_some() {
+        return None;
+    }
+    let shard = db.ledger.shard_count().shard_of(key.place);
+    let read = |state: &State| {
+        let is_current = !state.is_dropped(table.number)
+            && state.version(table.number) == table.version
+            && !state.has_other_indexes(table.number, &table.indexes);
+        is_current.then(|| state.row(&key).ok()).flatten()?
+    };
+    let found = db.ledger.look_behind(shard, &key, read)?;
+    let mut output = Output::new(select, table, &wanted, &table.key, (params, now));
+    let row = output.of_stored(&found.value, found.posted_at)??;
+    Some(vec![row])
+}
+
 fn look_by_key(
     db: &Database,
     select: &Select,
