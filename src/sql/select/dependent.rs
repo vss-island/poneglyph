@@ -23,6 +23,9 @@ pub(in crate::sql) const MAX_FINDING: usize = if cfg!(test) { 5 } else { 100 };
 /// If that is so for more lists, each of them can still have this many rows in a [`Batch`]. To look at more takes
 /// longer than to find the right ones in the table.
 const MAX_LOOKED_AT: usize = if cfg!(test) { 20 } else { 2_000 };
+/// A [`Batch`] that stops after the first rows may look at so many places for each list of values. With more, it is faster to
+/// run for each.
+const MAX_PLACES: usize = 4;
 /// Nobody can stop a query that takes for ever.
 const MAX_TIME: Duration = Duration::from_secs(300);
 
@@ -829,6 +832,8 @@ fn first_of_each(rows: &Select, rest: &Select, compared: &[Expr]) -> Option<Firs
         || rest.grouping.is_some()
         || rest.distinct_on > 0
         || compared.is_empty()
+        // Their answers can leave out rows that the shards have counted.
+        || !rows.subqueries.is_empty()
         || !matches!(rows.tables[..], [Relation::Table(_)]);
     if needs_all {
         return None;
@@ -1018,6 +1023,20 @@ impl Batch {
         key.collect()
     }
 
+    /// Adds conditions to [`Batch::rows`], so that it only reads what can have one of these keys.
+    fn look_for(&self, rows: &mut Select, keys: &[Values]) {
+        let compared = match &rows.grouping {
+            Some(grouping) => &grouping.keys,
+            None => &rows.output,
+        };
+        let compared = compared[..self.keys.len()].to_vec();
+        for (index, e) in compared.into_iter().enumerate() {
+            let values = keys.iter().map(|key| key[index].clone());
+            let values = Arc::new(values.filter(|v| !v.is_null()).collect());
+            rows.add_condition(Expr::InSet(e.into(), values));
+        }
+    }
+
     /// Whether it reads only the first rows for each of these lists of values, see [`FirstOfEach`].
     fn stops_early(&self, args: &[Values]) -> bool {
         let [Relation::Table(table)] = &self.rows.tables[..] else {
@@ -1026,22 +1045,18 @@ impl Batch {
         if self.rows.first_of_each.is_none() {
             return false;
         }
-        // All of them lead to the same index. Whoever needs a value that can't be computed notices that later.
-        let mut keys = args.iter().filter_map(|args| self.key(args).ok());
-        let Some(key) = keys.find(|key| !key.iter().any(Value::is_null)) else {
+        if args.len() > MAX_KEYS {
             return false;
-        };
-        let mut one = self.rows.clone();
-        for (e, value) in self.rows.output.iter().zip(key) {
-            let value = Expr::Const(value);
-            one.add_condition(Expr::Compare(
-                CompareOp::Equal,
-                e.clone().into(),
-                value.into(),
-            ));
         }
-        let choice = choose_places(table, &one, None, None);
-        choice.first_of_each.is_some()
+        // Whoever needs a value that can't be computed notices that later. Null equals nothing.
+        let keys = args.iter().filter_map(|args| self.key(args).ok());
+        let keys = Vec::from_iter(keys.filter(|key| !key.iter().any(Value::is_null)));
+        let mut select = self.rows.clone();
+        self.look_for(&mut select, &keys);
+        let choice = choose_places(table, &select, None, None);
+        // With several columns, there is a place for every combination of their values.
+        let is_few = choice.accesses.len() <= MAX_PLACES * keys.len();
+        is_few && choice.first_of_each.is_some()
     }
 
     /// Returns a result for each of these lists of values. `None` if it is faster to run for each.
@@ -1060,16 +1075,9 @@ impl Batch {
             keys.push(key);
         }
         if args.len() <= MAX_KEYS {
-            let compared = match &self.rows.grouping {
-                Some(grouping) => &grouping.keys,
-                None => &self.rows.output,
-            };
-            let compared = compared[..self.keys.len()].to_vec();
-            for (index, e) in compared.into_iter().enumerate() {
-                let values = keys.iter().map(|key| key[index].clone());
-                let values = Arc::new(values.filter(|v| !v.is_null()).collect());
-                self.rows.add_condition(Expr::InSet(e.into(), values));
-            }
+            let mut rows = std::mem::replace(&mut self.rows, Select::nothing());
+            self.look_for(&mut rows, &keys);
+            self.rows = rows;
         }
         let nothing = match &self.rows.grouping {
             Some(grouping) if self.is_grouped => {
