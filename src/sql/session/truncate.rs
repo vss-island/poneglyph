@@ -99,6 +99,7 @@ impl Open {
             };
             let table = table.clone();
             check(&table)?;
+            (catalog.path).check_own(&table.name, "truncate temporary tables")?;
             if !tables.iter().any(|other| other.number == table.number) {
                 tables.push(table);
             }

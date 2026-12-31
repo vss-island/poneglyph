@@ -1021,7 +1021,15 @@ impl Session {
             let own = self.plan_prepared(s, params);
             let (plan, needs) = needs::collect(|| own.unwrap_or_else(|| plan(s, catalog, params)));
             match plan {
-                Ok(plan) => Ok(Planned { plan, needs }),
+                Ok(plan) => {
+                    // The query of a view was looked at when it was made.
+                    for need in needs.iter().filter(|need| need.by.is_none()) {
+                        if need.rights != Rights::NONE {
+                            catalog.path.check_not_of_others(&need.name)?;
+                        }
+                    }
+                    Ok(Planned { plan, needs })
+                }
                 Err(e) => {
                     needs::check_schemas(&needs, catalog, &self.next_actor(catalog))?;
                     Err(e)
@@ -1840,6 +1848,7 @@ impl Session {
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
         open.check_owns(&catalog, &new.table)?;
+        (catalog.path).check_own(&new.table, "create indexes on temporary tables")?;
         open.check_may_make(&catalog, new.table.schema())?;
         let is_taken = |name: &Name| catalog.has(name);
         let (name, index) = new.resolve(&table, is_taken)?;
@@ -2472,8 +2481,10 @@ impl Session {
         let receipt = self.commit_writes().await?;
         self.temporary.on_commit = on_commit;
         // The commit counts, whatever happens now.
-        let clear = self.clear_tables(emptied, dropped);
-        let _ = interrupt::to_the_end(clear).await;
+        let clear = self.clear_tables(emptied.clone(), dropped);
+        let result = interrupt::to_the_end(clear).await;
+        // If a shard is away, the next commit does it.
+        self.temporary.not_emptied = result.err().map(|_| emptied).unwrap_or_default();
         Ok(receipt)
     }
 
@@ -2545,7 +2556,7 @@ impl Session {
             )
         };
         let has_numbers = writes.writes.iter().any(has_number);
-        let mut again = has_numbers
+        let mut again = (has_numbers && !own.has_shown_new())
             .then(|| NewNumbers::of(&writes, &sources, &settings))
             .flatten();
         let started = Instant::now();
@@ -2937,6 +2948,10 @@ impl Open {
                     return Ok((self.move_to_schema(db, name, *only, schema)?, None));
                 }
                 self.check_owns(&catalog, name)?;
+                // Postgres allows a new name too.
+                if exists && !matches!(changes[..], [TableChange::Rename { .. }]) {
+                    (catalog.path).check_own(name, "alter temporary tables")?;
+                }
                 let makes = |c: &TableChange| {
                     matches!(
                         c,
@@ -2954,19 +2969,29 @@ impl Open {
             }
             AlterPlan::RenameIndex { name, .. } => self.check_owns(&catalog, name)?,
         }
+        self.make_changes(db, &catalog, alter)
+    }
+
+    /// The same as [`Self::alter_table`], whoever owns the table.
+    fn make_changes(
+        &mut self,
+        db: &Database,
+        catalog: &Arc<Catalog>,
+        alter: &AlterPlan,
+    ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let now = self.started_at.clone();
         let know = |function| select::know(db, Some(&self.own), function);
         let drops = alter.drops();
         let cascades = drops.iter().any(|(_, cascade)| *cascade);
         if cascades && !drops.iter().all(|(_, cascade)| *cascade) {
-            check_drops(&catalog, &drops, &now, &know)?;
+            check_drops(catalog, &drops, &now, &know)?;
         }
         let Some(Altered {
             mut change,
             mut indexes,
             sequences,
             mut unchecked,
-        }) = alter.resolve(&catalog, &now, &know)?
+        }) = alter.resolve(catalog, &now, &know)?
         else {
             return Ok((false, None));
         };
@@ -2990,10 +3015,10 @@ impl Open {
             });
         }
         if cascades {
-            let lost = views_without_columns(&catalog, &change)?;
+            let lost = views_without_columns(catalog, &change)?;
             change.dropped.extend(lost);
             let given = alter.given_defaults();
-            drop_lost_references(&catalog, &mut change, Some((unchecked.table, &given)))?;
+            drop_lost_references(catalog, &mut change, Some((unchecked.table, &given)))?;
         }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
@@ -3004,7 +3029,7 @@ impl Open {
                  the COMMIT.",
             ));
         }
-        let is_changed = self.change_tables(db, &catalog, change)?;
+        let is_changed = self.change_tables(db, catalog, change)?;
         if let Some(table) = self.own.catalog(db).table_with(unchecked_table) {
             check_types_last(table)?;
         }
@@ -4075,9 +4100,12 @@ fn check_drops(
             continue;
         };
         if *cascade {
+            let lost = views_without_columns(&catalog, &change)?;
+            change.dropped.extend(lost);
             drop_lost_references(&catalog, &mut change, None)?;
         }
         let after = catalog.after(&change, next_view()).map_err(ledger_error)?;
+        check_views(&catalog, &after, &change)?;
         check_targets(&after)?;
         check_defaults(&catalog, &after)?;
         catalog = after;

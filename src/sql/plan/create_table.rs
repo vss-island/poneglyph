@@ -73,6 +73,7 @@ pub(super) fn plan_create_table(
     };
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
+    check_column_count(create.columns.len())?;
     let likes = create
         .columns
         .iter()

@@ -767,11 +767,15 @@ impl Numbers {
     /// The transaction that has made these is committed, and the numbers are higher by `moved`.
     pub fn keep_new(&self, sequences: &[Arc<Sequence>], moved: u32) {
         let mut session = lock(&self.session);
+        let later = |number: TableNumber| TableNumber::new(number.get() + moved);
+        let is_new = |number| sequences.iter().any(|sequence| sequence.number == number);
+        if let Some((last, _)) = session.last.as_mut().filter(|(last, _)| is_new(*last)) {
+            *last = later(*last);
+        }
         for number in sequences.iter().map(|sequence| sequence.number) {
             let new = session.new.remove(&number);
             if let Some(last) = new.and_then(|new| new.last) {
-                let number = TableNumber::new(number.get() + moved);
-                session.last_of.insert(number, last);
+                session.last_of.insert(later(number), last);
             }
         }
     }
@@ -943,6 +947,13 @@ impl Numbers {
     }
 
     fn sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
+        let sequence = self.any_sequence(oid, catalog)?;
+        catalog.path.check_not_of_others(&sequence.name)?;
+        Ok(sequence)
+    }
+
+    /// The same, also if it is a temporary one of somebody else.
+    fn any_sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
         let number = number_of(oid);
         if let Some(sequence) = number.and_then(|number| catalog.sequence(number)) {
             return Ok(sequence.clone());

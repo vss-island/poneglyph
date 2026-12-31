@@ -4,13 +4,13 @@
 
 use super::{KnownTable, Open, Session, Source};
 use crate::sql::Database;
-use crate::sql::catalog::{Catalog, Column, Pending, Table};
+use crate::sql::catalog::{Catalog, Column, Default, Pending, Table};
 use crate::sql::enums::{self, Definition, Enum, Id, label_exists, no_type, type_exists};
 use crate::sql::error::{SqlError, code};
 use crate::sql::moves::Moves;
 use crate::sql::name::Name;
 use crate::sql::plan::{
-    AlterPlan, DropKind, DropPlan, TableChange, TypeChange, TypePlan, check_view,
+    AlterPlan, DropKind, DropPlan, TableChange, TypeChange, TypePlan, check_view, names_a_type,
 };
 use crate::sql::rights::Kind;
 use crate::sql::system::type_named;
@@ -194,13 +194,35 @@ impl Open {
                 let own = column.ty.enumeration();
                 !column.is_dropped() && made.iter().any(|made| own == Some(made.ty))
             };
+            // These can name a type that no column has.
+            let mut changes = Vec::new();
+            for check in &table.checks {
+                if names_a_type(&check.sql, names)? {
+                    changes.push(TableChange::DropConstraint {
+                        name: check.name.clone(),
+                        if_exists: false,
+                        cascade: true,
+                    });
+                }
+            }
+            for column in table.columns.iter().filter(|column| !column.is_dropped()) {
+                if let Some(Default::Computed(sql, _)) = &column.default
+                    && names_a_type(sql, names)?
+                    && !is_used(column)
+                {
+                    changes.push(TableChange::SetDefault {
+                        column: column.name.clone(),
+                        value: None,
+                    });
+                }
+            }
             let columns = table.columns.iter().filter(|column| is_used(column));
             let drop = |column: &Column| TableChange::DropColumn {
                 name: column.name.clone(),
                 if_exists: false,
                 cascade: true,
             };
-            let changes: Vec<_> = columns.map(drop).collect();
+            changes.extend(columns.map(drop));
             if !changes.is_empty() {
                 let alter = AlterPlan::Table {
                     name: table.name.clone(),
@@ -208,7 +230,9 @@ impl Open {
                     if_exists: false,
                     changes,
                 };
-                self.alter_table(db, &alter)?;
+                // Whoever owns the type can do this to the tables of others too.
+                let catalog = self.own.catalog(db);
+                self.make_changes(db, &catalog, &alter)?;
             }
         }
         // One of them can read another one, which is then gone already.

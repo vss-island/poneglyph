@@ -1134,6 +1134,9 @@ pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>
         block_in_place(|| db.reload_catalog()).map_err(read_error)?;
     }
     let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
+    if let Some(own) = own {
+        own.shows(&catalog);
+    }
     Ok(catalog.system().clone())
 }
 

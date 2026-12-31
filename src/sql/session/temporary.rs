@@ -109,6 +109,8 @@ pub(super) struct Temporary {
     /// The tables whose rows don't outlast a transaction, or that don't themselves. An open transaction has its own
     /// changes of this, see [`Open::on_commit`](super::Open).
     pub on_commit: BTreeMap<Name, OnCommit>,
+    /// Those that the last commit should have emptied, but couldn't.
+    pub not_emptied: Vec<Name>,
 }
 
 impl Temporary {
@@ -288,7 +290,8 @@ impl Session {
             )
         };
         let with = |what| on_commit.iter().filter(move |(_, w)| **w == what);
-        let emptied = with(OnCommit::Empty).filter(|(name, _)| is_used(name));
+        let emptied = with(OnCommit::Empty)
+            .filter(|(name, _)| self.temporary.not_emptied.contains(name) || is_used(name));
         let dropped = with(OnCommit::Drop);
         let names = |(name, _): (&Name, &OnCommit)| name.clone();
         (emptied.map(names).collect(), dropped.map(names).collect())

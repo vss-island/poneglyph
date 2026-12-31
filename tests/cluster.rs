@@ -1445,12 +1445,14 @@ async fn temporary_tables_belong_to_one_client() {
                 "CREATE TEMPORARY TABLE t (id int PRIMARY KEY, n int UNIQUE, at serial);
                  INSERT INTO t (id, n) SELECT i, ({n} + 1) * i FROM generate_series(1, {n} + {round} + 1) i"
             );
+            let start = Instant::now();
             loop {
                 match text(client, &sql).await {
                     Ok(_) => break,
                     // The others make tables at the same time.
                     Err(e) => assert_eq!(e.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE)),
                 }
+                assert!(start.elapsed() < PATIENCE, "client {n}, round {round}");
             }
             let sum = "SELECT sum(n) || ' ' || max(at) FROM t";
             let last = n + round + 1;

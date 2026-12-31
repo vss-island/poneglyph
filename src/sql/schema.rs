@@ -111,6 +111,20 @@ impl SearchPath {
         self.temporary.as_deref()
     }
 
+    /// Fails for what is temporary and belongs to another client. The rights don't say this if both have the same role.
+    pub fn check_not_of_others(&self, name: &Name) -> Result<(), SqlError> {
+        self.check_own(name, "access temporary tables")
+    }
+
+    /// The same for a statement that does something else with it, which the message names.
+    pub fn check_own(&self, name: &Name, what: &str) -> Result<(), SqlError> {
+        if !name.is_temporary() || self.is_own_temporary(name.schema()) {
+            return Ok(());
+        }
+        let message = format!("cannot {what} of other sessions");
+        Err(SqlError::new(code::UNSUPPORTED, message))
+    }
+
     /// Whether it is the one for the client's own temporary tables.
     pub fn is_own_temporary(&self, schema: &str) -> bool {
         self.temporary.as_deref() == Some(schema)
@@ -182,6 +196,11 @@ impl Catalog {
             return self.resolve(schema, name);
         }
         let mut names = self.path.iter().map(|schema| Name::new(schema, name));
+        // The schema for temporary tables may not be there yet, and is the first one then.
+        let is_first = new.is_temporary() && !self.path.iter().any(|schema| schema == new.schema());
+        if is_first && name == new.plain() {
+            return new.clone();
+        }
         let found = names.find(|name| name == new || self.has(name));
         found.unwrap_or_else(|| nowhere(name))
     }

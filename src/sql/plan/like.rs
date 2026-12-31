@@ -205,11 +205,7 @@ impl Like {
                 may_have_nulls: false,
                 ..old.clone()
             };
-            let of_column = || {
-                self.table.sequences.iter().find(|s| {
-                    s.owner.as_ref().is_some_and(|owner| owner.column == index) && s.is_of_column
-                })
-            };
+            let of_column = || self.table.sequence_of(index);
             let mut numbers = None;
             match &old.default {
                 Some(Default::Number(Numbered::Serial)) if self.has("defaults") => {

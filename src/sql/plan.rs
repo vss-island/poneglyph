@@ -41,7 +41,9 @@ use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
 pub(crate) use schema::SchemaPlan;
-pub(super) use schema::{Quoted, check_new_schema, names_in_quotes, rename_quoted, rename_types};
+pub(super) use schema::{
+    Quoted, check_new_schema, names_a_type, names_in_quotes, rename_quoted, rename_types,
+};
 use schema::{plan_alter_schema, plan_create_schema};
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};

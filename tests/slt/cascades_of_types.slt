@@ -172,3 +172,63 @@ select * from d4
 
 statement ok
 alter table dc drop column a cascade, drop column c cascade
+
+# A CASCADE of one step doesn't allow another step to break a view.
+statement ok
+create table steps (a int, b int, c int)
+
+statement ok
+create view steps_a as select a from steps
+
+statement ok
+create view steps_b as select b from steps
+
+statement ok
+create view steps_ab as select a, b from steps
+
+statement error (2BP01)
+alter table steps drop column a restrict, drop column b cascade
+
+statement error (2BP01)
+alter table steps drop column b cascade, drop column a restrict
+
+query ?
+select * from steps_b
+----
+
+statement ok
+drop view steps_a
+
+# The view of both is gone before the second step.
+statement ok
+alter table steps drop column b cascade, drop column a restrict
+
+statement error (42P01)
+select * from steps_b
+
+statement error (42P01)
+select * from steps_ab
+
+# Checks and computed defaults with the type go with it.
+statement ok
+create type gone as enum ('a', 'b')
+
+statement ok
+create table left_over (a gone, n int check (n > 0 and 'a'::gone is not null), k int check (k > 1))
+
+statement error (2BP01)
+drop type gone
+
+statement ok
+drop type gone cascade
+
+query ?
+insert into left_over values (-1, 5) returning *
+----
+-1 5
+
+statement error (23514)
+insert into left_over values (1, 0)
+
+statement ok
+drop table left_over, steps

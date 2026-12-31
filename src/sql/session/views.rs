@@ -179,11 +179,27 @@ pub(super) fn views_without_columns(
         let (Some(old), Some(new)) = (before.table_with(*number), after.table_with(*number)) else {
             continue;
         };
-        if different_columns(old, new).0.is_empty() {
+        let (dropped, converted) = different_columns(old, new);
+        if dropped.is_empty() {
             continue;
         }
+        // Whether a view fits a column's new type isn't the question here.
+        let only_dropped = match converted.is_empty() {
+            true => None,
+            false => {
+                let mut table = Table::clone(new);
+                for index in converted {
+                    table.columns[index] = old.columns[index].clone();
+                }
+                let mut pending = Pending::default();
+                let definition = ((&table.name).into(), table.encode());
+                pending.redefined.insert(*number, definition);
+                Some(after.after(&pending, next_view()).map_err(ledger_error)?)
+            }
+        };
+        let after = only_dropped.as_ref().unwrap_or(&after);
         let views = after.views_of(&[&new.name]).into_iter();
-        let views = views.filter(|view| check_view(view, &after, None).is_err());
+        let views = views.filter(|view| check_view(view, after, None).is_err());
         lost.extend(views.map(|view| view.name.clone()));
     }
     let names: Vec<_> = lost.iter().collect();

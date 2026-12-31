@@ -9,6 +9,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 use super::create_table::{OnCommit, check_column_count, check_name, plan_create_table};
 use super::parse::parse;
 use super::query::{Untyped, plan_query};
+use super::schema::with_all_schemas;
 use super::with::Tables;
 use super::with_changes::has_changes;
 use super::{Plan, Relation, Select, plan};
@@ -116,7 +117,7 @@ pub(super) fn plan_create_table_as(
         unreachable!("it is an INSERT");
     };
     fill.table = ast::TableObject::TableName(table.name.written());
-    fill.source = Some(Box::new(query.clone()));
+    fill.source = Some(Box::new(with_all_schemas(query.clone(), catalog)));
     Ok(Plan::CreateTableAs(Arc::new(CreateTableAs {
         table,
         if_not_exists: create.if_not_exists,
