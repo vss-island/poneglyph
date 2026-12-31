@@ -378,7 +378,7 @@ impl Open {
             // It has inserted a row whose key is taken, and that would only show at the commit.
             if needed_free(&self.writes.writes[own.write]).is_some() {
                 let row = self.sources[own.write].describe();
-                return Err(match self.writes.must_be_new.contains(&own.write) {
+                return Err(match self.writes.must_be_new.contains(own.write) {
                     true => row_exists(&row),
                     false => row_changed(&row),
                 });

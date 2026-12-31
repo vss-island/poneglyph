@@ -150,6 +150,6 @@ impl Transaction {
     /// Retries go to the same shard as the original, so it can recognise them.
     pub(crate) fn coordinator(&self, shard_count: ShardCount) -> ShardId {
         let first = self.writes.first();
-        first.map_or(ShardId(0), |w| w.key().shard(shard_count))
+        first.map_or(ShardId(0), |w| w.shard(shard_count))
     }
 }

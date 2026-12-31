@@ -1,6 +1,7 @@
 //! A transaction that its coordinator has not decided yet.
 
 use super::*;
+use crate::positions::Positions;
 
 /// A transaction on its way to a decision.
 pub(crate) struct Pending<T> {
@@ -15,7 +16,7 @@ pub(crate) struct Pending<T> {
     pub(super) duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
-    must_be_new: BTreeSet<usize>,
+    must_be_new: Positions,
     pub(super) votes: Votes,
     /// How often another shard has sent this back to start again.
     pub(super) sent_back: u32,
@@ -54,6 +55,18 @@ pub(crate) fn is_too_large(transaction: &Transaction) -> bool {
     len > MAX_TRANSACTION
 }
 
+/// Whether a key is greater than that of the last write, or its table has a higher number. Its place doesn't matter,
+/// because it follows from these.
+fn is_later(key: &RowKey, last: &Write) -> bool {
+    match last {
+        // The rows that it needs can be anywhere.
+        Write::Exists { .. } => false,
+        last => {
+            (last.row_key()).is_some_and(|last| (key.table, &key.key) > (last.table, &last.key))
+        }
+    }
+}
+
 impl<T> Pending<T> {
     pub(crate) fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
         if is_too_large(&transaction) {
@@ -61,8 +74,10 @@ impl<T> Pending<T> {
         }
         let mut writes = Vec::<(usize, Write)>::with_capacity(transaction.len());
         let mut repeated = Vec::new();
-        // Where the first write of each key is in `writes`.
-        let mut first = KeyMap::<Key, usize>::with_capacity(transaction.len());
+        // Where the first write of each key is in `writes`. Many rows often come in the order of their keys, and as long as
+        // they do, none of them can be there twice, and this stays empty.
+        let mut first = KeyMap::<Key, usize>::new();
+        let len = transaction.writes.len();
         let mut refused = None;
         if transaction.is_empty() {
             refused = Some(Reject::EmptyTransaction);
@@ -72,10 +87,23 @@ impl<T> Pending<T> {
                 writes.push((index, write));
                 continue;
             }
+            if let Some(key) = write.row_key()
+                && first.is_empty()
+                && writes.last().is_none_or(|(_, last)| is_later(key, last))
+            {
+                writes.push((index, write));
+                continue;
+            }
+            if first.is_empty() {
+                first.reserve(len);
+                let known = writes.iter().enumerate();
+                let known = known.filter(|(_, (_, w))| !matches!(w, Write::Exists { .. }));
+                first.extend(known.map(|(place, (_, write))| (write.key(), place)));
+            }
             let place = writes.len();
             let earlier = *first.entry(write.key()).or_insert(place);
             if let Some(earlier) = writes.get(earlier) {
-                if transaction.must_be_new.contains(&index) {
+                if transaction.must_be_new.contains(index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 } else if match (&earlier.1, &write) {
                     (
@@ -115,20 +143,40 @@ impl<T> Pending<T> {
         })
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.writes.len()
+    }
+
     /// The writes that each shard has a part in.
     pub(crate) fn parts(&self, shard_count: ShardCount) -> BTreeMap<ShardId, Part> {
         let mut parts = BTreeMap::<ShardId, Part>::new();
         for (index, write) in &self.writes {
-            let part = parts.entry(write.key().shard(shard_count)).or_default();
+            let part = parts.entry(write.shard(shard_count)).or_default();
             part.push((*index, write.clone()));
         }
         parts
     }
 
+    /// The same, but only [`Self::put_back`] brings them back.
+    pub(crate) fn take_parts(&mut self, shard_count: ShardCount) -> BTreeMap<ShardId, Part> {
+        let mut parts: Vec<_> = shard_count.shards().map(|_| Part::new()).collect();
+        for (index, write) in std::mem::take(&mut self.writes) {
+            let shard = write.shard(shard_count);
+            parts[usize::from(shard.0)].push((index, write));
+        }
+        let parts = shard_count.shards().zip(parts);
+        parts.filter(|(_, part)| !part.is_empty()).collect()
+    }
+
+    pub(crate) fn put_back(&mut self, parts: impl Iterator<Item = Part>) {
+        self.writes = parts.flatten().collect();
+        self.writes.sort_by_key(|(index, _)| *index);
+    }
+
     /// Leaves out writes that were already made, unless they had to be new.
     pub(super) fn leave_out(&mut self, duplicates: Vec<Duplicate>) -> Result<(), Reject> {
         let mut indexes = duplicates.iter().map(|d| d.index);
-        if let Some(index) = indexes.find(|i| self.must_be_new.contains(i)) {
+        if let Some(index) = indexes.find(|i| self.must_be_new.contains(*i)) {
             return Err(Reject::AlreadyExists(index));
         }
         let known: HashSet<usize> = self.duplicates.iter().map(|d| d.index).collect();
@@ -154,6 +202,71 @@ impl<T> Pending<T> {
         CommitReceipt {
             posted_at,
             duplicates,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{Rng, all_of, insert, row_key};
+
+    /// The keys are in order at first, so that both ways of finding those that are there twice have some.
+    #[test]
+    fn writes_of_the_same_key_are_found() {
+        let mut random = Rng(1);
+        for _ in 0..2_000 {
+            let sorted = random.below(12);
+            let others = random.below(6);
+            let rows = (0..sorted).chain((0..others).map(|_| random.below(16)));
+            let rows: Vec<_> = rows.map(|n| (n as usize % 3, n)).collect();
+            let mut writes: Vec<_> = rows.iter().map(|(s, n)| insert(*s, *n, 1)).collect();
+            if random.below(4) == 0 {
+                let key = row_key(1, 1);
+                writes.insert(
+                    random.below(1 + writes.len() as u64) as usize,
+                    Write::Exists { key },
+                );
+            }
+            let mut transaction = all_of(writes.clone());
+            let mut seen = HashSet::new();
+            let is_repeated =
+                |write: &Write| !matches!(write, Write::Exists { .. }) && !seen.insert(write.key());
+            let repeated: Vec<_> = writes.iter().map(is_repeated).collect();
+            let must_be_new = random.below(2) == 0;
+            if must_be_new {
+                transaction.must_be_new = (0..writes.len()).collect();
+            }
+            let first = repeated.iter().position(|is| *is);
+            match Pending::new((), transaction) {
+                Err((_, reject)) if writes.is_empty() => {
+                    assert_eq!(reject, Reject::EmptyTransaction);
+                }
+                Err((_, reject)) => {
+                    assert!(must_be_new);
+                    assert_eq!(Some(reject), first.map(Reject::AlreadyExists));
+                }
+                Ok(mut pending) => {
+                    assert!(first.is_none() || !must_be_new);
+                    let duplicates = pending.receipt(Some(Time::new(5))).duplicates;
+                    let duplicates: Vec<_> = duplicates.iter().map(|d| d.index).collect();
+                    let expected = repeated.iter().enumerate().filter(|(_, is)| **is);
+                    assert_eq!(duplicates, Vec::from_iter(expected.map(|(index, _)| index)));
+                    // The parts have everything else, and can come back.
+                    let before = pending.writes.clone();
+                    let count = ShardCount::new(3).unwrap();
+                    let parts = pending.take_parts(count);
+                    assert!(pending.writes.is_empty());
+                    for (shard, part) in &parts {
+                        assert!(
+                            !part.is_empty() && part.iter().all(|(_, w)| w.shard(count) == *shard)
+                        );
+                    }
+                    pending.put_back(parts.into_values());
+                    assert_eq!(pending.writes, before);
+                    assert_eq!(pending.len(), repeated.iter().filter(|is| !**is).count());
+                }
+            }
         }
     }
 }

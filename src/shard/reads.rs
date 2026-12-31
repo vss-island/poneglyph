@@ -42,17 +42,16 @@ impl Before {
 
     /// Notes what matters about a record before the state gets it.
     pub fn note(&mut self, record: &Record, state: &State) {
-        let is_of_row = |write: &LoggedWrite| matches!(write.key(), Key::Row(_));
         match record {
             Record::Applied { writes } | Record::Decided { writes, .. } => {
-                self.changes_tables |= !writes.iter().all(is_of_row);
+                self.changes_tables |= !writes.iter().all(LoggedWrite::is_of_row);
             }
             Record::Posted { attempt, .. } | Record::Released { attempt } => {
                 let hold = state.hold(*attempt);
                 self.ended.reserve(hold.map_or(0, |hold| hold.writes.len()));
                 let writes = hold.iter().flat_map(|hold| &hold.writes);
                 for write in writes {
-                    self.changes_tables |= !is_of_row(write);
+                    self.changes_tables |= !write.is_of_row();
                     self.ended.insert(write.key());
                 }
             }

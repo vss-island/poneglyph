@@ -944,15 +944,15 @@ impl Value {
     pub(crate) fn store(&self, out: &mut Vec<u8>) {
         let mut put = |tag, bytes: &[u8]| {
             out.push(tag);
-            out.extend((bytes.len() as u32).to_le_bytes());
-            out.extend(bytes);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
         };
         match self {
             Self::Null => out.push(0),
-            Self::Bool(b) => out.extend([1, (*b).into()]),
+            Self::Bool(b) => out.extend_from_slice(&[1, (*b).into()]),
             Self::Int(n) => {
                 out.push(2);
-                out.extend(n.to_le_bytes());
+                out.extend_from_slice(&n.to_le_bytes());
             }
             Self::Numeric(n) => {
                 let (digits, scale) = n.as_bigint_and_exponent();
@@ -963,49 +963,49 @@ impl Value {
             Self::Text(text) => put(4, text.as_bytes()),
             Self::Uuid(id) => {
                 out.push(5);
-                out.extend(id.as_bytes());
+                out.extend_from_slice(id.as_bytes());
             }
             Self::Timestamptz(t) => {
                 out.push(6);
-                out.extend(t.to_le_bytes());
+                out.extend_from_slice(&t.to_le_bytes());
             }
             Self::Date(day) => {
                 out.push(7);
-                out.extend(day.to_le_bytes());
+                out.extend_from_slice(&day.to_le_bytes());
             }
             Self::Real(n) => {
                 out.push(9);
-                out.extend(n.0.to_le_bytes());
+                out.extend_from_slice(&n.0.to_le_bytes());
             }
             Self::Double(n) => {
                 out.push(10);
-                out.extend(n.0.to_le_bytes());
+                out.extend_from_slice(&n.0.to_le_bytes());
             }
             Self::Timestamp(t) => {
                 out.push(11);
-                out.extend(t.to_le_bytes());
+                out.extend_from_slice(&t.to_le_bytes());
             }
             Self::Time(t) => {
                 out.push(12);
-                out.extend(t.to_le_bytes());
+                out.extend_from_slice(&t.to_le_bytes());
             }
             Self::Bytea(bytes) => put(13, bytes),
             Self::Jsonb(json) => put(15, json.as_str().as_bytes()),
             Self::Enum(label) => {
                 out.push(16);
-                out.extend(label.order.to_le_bytes());
-                out.extend((label.name.len() as u32).to_le_bytes());
-                out.extend(label.name.as_bytes());
+                out.extend_from_slice(&label.order.to_le_bytes());
+                out.extend_from_slice(&(label.name.len() as u32).to_le_bytes());
+                out.extend_from_slice(label.name.as_bytes());
             }
             Self::Interval(span) => {
                 out.push(14);
-                out.extend(span.months.to_le_bytes());
-                out.extend(span.days.to_le_bytes());
-                out.extend(span.micros.to_le_bytes());
+                out.extend_from_slice(&span.months.to_le_bytes());
+                out.extend_from_slice(&span.days.to_le_bytes());
+                out.extend_from_slice(&span.micros.to_le_bytes());
             }
             Self::Array(items) => {
                 out.push(8);
-                out.extend((items.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 items.iter().for_each(|item| item.store(out));
             }
         }

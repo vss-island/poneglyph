@@ -307,6 +307,9 @@ impl CopyReader {
                 if self.in_quotes {
                     self.line += u64::from(byte == b'\n');
                     self.looked += 1;
+                    if !self.after_escape {
+                        self.skip_until(|b| b == b'\n' || b == csv.quote || b == csv.escape);
+                    }
                     continue;
                 }
             }
@@ -317,6 +320,8 @@ impl CopyReader {
                 b'\n' => LineEnd::N,
                 _ => {
                     self.looked += 1;
+                    let special = csv.map_or([b'\\'; 2], |csv| [csv.quote, csv.escape]);
+                    self.skip_until(|b| b == b'\n' || b == b'\r' || special.contains(&b));
                     continue;
                 }
             };
@@ -349,8 +354,52 @@ impl CopyReader {
         Ok(Some(start..end))
     }
 
+    /// Goes past bytes that mean nothing for where a line ends.
+    fn skip_until(&mut self, is_special: impl Fn(u8) -> bool) {
+        let rest = &self.buffer[self.looked..];
+        let length = rest.iter().position(|b| is_special(*b));
+        self.looked += length.unwrap_or(rest.len());
+    }
+
+    /// The values of a line, if they are there as they are and it is as long as it should be. That is so for most.
+    fn plain_values(
+        &mut self,
+        format: &TextFormat,
+        line: &Range<usize>,
+    ) -> Result<Option<Vec<Value>>, SqlError> {
+        let line = &self.buffer[line.clone()];
+        let delimiters = line.iter().filter(|b| **b == format.delimiter).count();
+        let special = format.csv.as_ref().map_or(b'\\', |csv| csv.quote);
+        if delimiters + 1 != self.columns.len() || line.contains(&special) {
+            return Ok(None);
+        }
+        let fields = line.split(|b| *b == format.delimiter);
+        let mut values = Vec::with_capacity(self.columns.len());
+        for (index, (field, (_, ty))) in fields.zip(&self.columns).enumerate() {
+            self.column = Some(index);
+            let can_be_null = !(format.csv.as_ref()).is_some_and(|csv| csv.force_not_null[index]);
+            values.push(match can_be_null && field == format.null.as_bytes() {
+                true => Value::Null,
+                false => Value::parse(text(field)?, *ty)?,
+            });
+        }
+        self.column = None;
+        Ok(Some(values))
+    }
+
     /// The values of a line.
     fn values(&mut self, format: &TextFormat, line: Range<usize>) -> Result<Vec<Value>, SqlError> {
+        match self.plain_values(format, &line)? {
+            Some(values) => Ok(values),
+            None => self.any_values(format, line),
+        }
+    }
+
+    fn any_values(
+        &mut self,
+        format: &TextFormat,
+        line: Range<usize>,
+    ) -> Result<Vec<Value>, SqlError> {
         let line = &self.buffer[line];
         // All of them first, because one too many or one too few is the reason if a value is in the wrong column.
         let mut texts = Vec::with_capacity(line.len());
@@ -626,5 +675,119 @@ fn text(bytes: &[u8]) -> Result<&str, SqlError> {
     match text.contains('\0') {
         true => Err(invalid()),
         false => Ok(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that has got this line.
+    fn reader(format: &TextFormat, line: &[u8]) -> CopyReader {
+        let columns = [Type::Int8, Type::Text, Type::Text].map(|ty| (String::from("c"), ty));
+        let format = Arc::new(CopyFormat::Text(format.clone()));
+        let mut reader = CopyReader::new(format, columns.to_vec());
+        reader.push(line).unwrap();
+        reader
+    }
+
+    #[test]
+    fn plain_lines_have_the_same_values_either_way() {
+        let text = TextFormat {
+            delimiter: b',',
+            null: "n".into(),
+            header: false,
+            csv: None,
+        };
+        let csv = CsvFormat {
+            quote: b'"',
+            escape: b'\\',
+            force_quote: vec![false; 3],
+            force_not_null: vec![false, false, true],
+            force_null: vec![false, true, false],
+        };
+        let formats = [
+            text.clone(),
+            TextFormat {
+                csv: Some(csv),
+                ..text
+            },
+        ];
+        let mut random = crate::sim::Rng(1);
+        let mut plain = 0;
+        for _ in 0..20_000 {
+            let pieces = [
+                "1", "2", ",", ",", ",", "n", "x", "\\", "\"", "\u{e9}", "\0",
+            ];
+            let count = random.below(9);
+            let line = (0..count).map(|_| pieces[random.below(pieces.len() as u64) as usize]);
+            let line = String::from("1,") + &line.collect::<String>();
+            for format in &formats {
+                let whole = 0..line.len();
+                let mut one = reader(format, line.as_bytes());
+                let found = match one.plain_values(format, &whole) {
+                    Ok(None) => continue,
+                    Ok(Some(values)) => Ok(values),
+                    Err(e) => Err(e),
+                };
+                plain += 1;
+                let mut other = reader(format, line.as_bytes());
+                let expected = other.any_values(format, whole);
+                assert_eq!(found, expected, "{line:?}");
+                assert_eq!(one.column, other.column, "{line:?}");
+            }
+        }
+        assert!(plain > 1_000, "{plain}");
+    }
+
+    /// Whatever pieces the data comes in, the lines are the same.
+    #[test]
+    fn lines_end_in_the_same_places_in_any_pieces() {
+        let format = |csv| TextFormat {
+            delimiter: b',',
+            null: String::new(),
+            header: false,
+            csv,
+        };
+        let csv = |escape| CsvFormat {
+            quote: b'"',
+            escape,
+            force_quote: vec![false],
+            force_not_null: vec![false],
+            force_null: vec![false],
+        };
+        let formats = [
+            format(None),
+            format(Some(csv(b'"'))),
+            format(Some(csv(b'e'))),
+        ];
+        let mut random = crate::sim::Rng(1);
+        for _ in 0..5_000 {
+            let bytes = b"xxxxxe\"\\\n\n\r";
+            let data =
+                (0..random.below(20)).map(|_| bytes[random.below(bytes.len() as u64) as usize]);
+            let data: Vec<_> = data.collect();
+            for format in &formats {
+                let rows = |size: usize| {
+                    let whole = Arc::new(CopyFormat::Text(format.clone()));
+                    let mut reader = CopyReader::new(whole, vec![("c".into(), Type::Text)]);
+                    let mut rows = Vec::new();
+                    let pieces = data.chunks(size).map(|piece| (piece, false));
+                    for (piece, is_last) in pieces.chain([(&[][..], true)]) {
+                        reader.push(piece)?;
+                        while let Some(row) = reader.next(is_last)? {
+                            rows.push((reader.line, row));
+                        }
+                    }
+                    Ok::<_, SqlError>(rows)
+                };
+                assert_eq!(
+                    rows(1),
+                    rows(data.len().max(1)),
+                    "{:?}",
+                    String::from_utf8_lossy(&data)
+                );
+            }
+        }
     }
 }

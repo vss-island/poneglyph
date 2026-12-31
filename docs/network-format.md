@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 51
+# How the nodes of a cluster talk, version 52
 
 This is between the nodes only. Clients use the protocol of Postgres.
 

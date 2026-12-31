@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::numbers::{RowPlace, StepNumber, TableNumber, Time};
+use crate::positions::Positions;
 use crate::sql::change::Step;
 use crate::store::Direction;
 
@@ -165,7 +166,7 @@ pub(crate) type Unreferenced = BTreeMap<TableNumber, Time>;
 pub(crate) struct Transaction {
     pub(crate) writes: Vec<Write>,
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
-    pub(crate) must_be_new: std::collections::BTreeSet<usize>,
+    pub(crate) must_be_new: Positions,
     pub(crate) steps: Steps,
     /// Must have the table of every row that is deleted.
     pub(crate) unreferenced: Unreferenced,

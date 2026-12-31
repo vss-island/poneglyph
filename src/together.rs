@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use crate::journal::{Journal, Piece};
 use crate::numbers::{ShardCount, Time};
@@ -18,6 +20,9 @@ use crate::types::{ShardId, Transaction};
 /// The most batches that the shards handle for one transaction. It takes about two for each of them. If others wait for the
 /// same rows, it can take more, and then the rest goes the usual way.
 const MAX_BATCHES: usize = 32;
+
+/// How many writes a transaction must have to be worth more than one thread. Starting one takes about as long as 100 writes.
+pub(crate) const MIN_LARGE: usize = if cfg!(test) { 40 } else { 1_000 };
 
 /// A shard that this thread has to itself. The methods are called in this order, for all members of a transaction at a time.
 pub(crate) trait Member<T> {
@@ -35,6 +40,11 @@ pub(crate) trait Member<T> {
         f: &mut dyn FnMut(&mut dyn Direct<T>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>;
 
+    /// The same for other threads, as long as this one waits for them. `None` if only this one can do it.
+    fn hand(&self) -> Option<&dyn Hand<T>> {
+        None
+    }
+
     /// What has to be added to the log, and where.
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError>;
 
@@ -51,13 +61,27 @@ pub(crate) trait Member<T> {
     fn unlock(&mut self);
 }
 
+/// See [`Member::hand`].
+pub(crate) trait Hand<T>: Sync {
+    /// See [`Member::change`].
+    fn change(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Direct<T>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError>;
+
+    /// See [`Member::unwritten`].
+    fn unwritten(&self) -> Result<(u64, Vec<u8>), StorageError>;
+}
+
+type Change<'a, T> = dyn FnMut(&mut dyn Direct<T>) -> Result<(), StorageError> + 'a;
+
 /// What each shard has to say.
 type Said<T> = Vec<(ShardId, Vec<Output<T>>)>;
 
 /// Gives this transaction to its coordinator. Returns what each shard has to say to everybody else.
 ///
 /// After an error none of the members can be used any more, because what they have in memory can be ahead of the disk.
-pub(crate) fn commit<T, M: Member<T>>(
+pub(crate) fn commit<T: Send + Sync, M: Member<T>>(
     journal: &Journal,
     members: &mut BTreeMap<ShardId, M>,
     shard_count: ShardCount,
@@ -65,6 +89,7 @@ pub(crate) fn commit<T, M: Member<T>>(
     now: Time,
 ) -> Result<Said<T>, StorageError> {
     let ids: Vec<_> = members.keys().copied().collect();
+    let is_large = transactions.iter().any(|(_, _, t)| t.len() >= MIN_LARGE);
     let mut inboxes = VecDeque::<(ShardId, Vec<Input<T>>)>::new();
     for (coordinator, reply_to, transaction) in transactions {
         let pending = match Pending::new(reply_to, transaction) {
@@ -113,11 +138,20 @@ pub(crate) fn commit<T, M: Member<T>>(
     }
 
     let mut pieces = Vec::new();
-    for (shard, member) in members.iter_mut() {
-        let (offset, bytes) = member.unwritten()?;
+    let unwritten: Vec<_> = match all_hands(members) {
+        Some(hands) if is_large => side_by_side(hands.into_iter().collect(), |(shard, hand)| {
+            (shard, hand.unwritten())
+        }),
+        _ => {
+            let members = members.iter_mut();
+            members.map(|(shard, m)| (*shard, m.unwritten())).collect()
+        }
+    };
+    for (shard, unwritten) in unwritten {
+        let (offset, bytes) = unwritten?;
         if !bytes.is_empty() {
             pieces.push(Piece {
-                shard: *shard,
+                shard,
                 offset,
                 bytes,
             });
@@ -175,43 +209,119 @@ fn answer<T, M: Member<T>>(
 
 /// Makes a transaction without holds and votes, because nobody else can change these shards meanwhile. Each shard logs its part
 /// as if it were alone, with the same time. Gives the transaction back if something is in the way, or has to be refused.
-fn make_at_once<T, M: Member<T>>(
+fn make_at_once<T: Send + Sync, M: Member<T>>(
     members: &mut BTreeMap<ShardId, M>,
     shard_count: ShardCount,
     coordinator: ShardId,
-    pending: Pending<T>,
+    mut pending: Pending<T>,
     now: Time,
 ) -> Result<Option<Pending<T>>, StorageError> {
-    let mut latest = Time::ZERO;
-    let mut checked = Vec::new();
-    for (shard, part) in pending.parts(shard_count) {
-        let mut writes = None;
-        on(members, shard, &mut |shard| {
-            writes = shard.check(now, &part, &pending)?;
-            latest = latest.max(shard.clock());
-            Ok(())
-        })?;
-        match writes {
-            Some(writes) => checked.push((shard, writes)),
-            None => return Ok(Some(pending)),
-        }
-    }
-    if checked.is_empty() {
+    let is_large = pending.len() >= MIN_LARGE;
+    let parts = pending.take_parts(shard_count);
+    let checks = on_each(members, is_large, parts, |shard, part| {
+        let writes = shard.check(now, &part, &pending)?;
+        Ok((part, writes, shard.clock()))
+    })?;
+    if checks.is_empty() || checks.iter().any(|(_, (_, writes, _))| writes.is_none()) {
+        pending.put_back(checks.into_iter().map(|(_, (part, ..))| part));
         return Ok(Some(pending));
     }
-    let at = latest.next();
-    for (shard, writes) in checked {
-        let mut writes = Some(writes);
-        on(members, shard, &mut |shard| {
-            shard.make(at, writes.take().expect("it is called once"))
-        })?;
-    }
+    let clocks = checks.iter().map(|(_, (_, _, clock))| *clock);
+    let at = clocks.fold(Time::ZERO, Time::max).next();
+    let checked = checks
+        .into_iter()
+        .map(|(shard, (part, writes, _))| (shard, (part, writes.expect("all have some"))));
+    // Each part is only dropped there, because that takes a while too.
+    on_each(members, is_large, checked, |shard, (_part, writes)| {
+        shard.make(at, writes)
+    })?;
     let receipt = pending.receipt(Some(at));
     answer(members, coordinator, pending.reply_to, Ok(receipt))?;
     Ok(None)
 }
 
+fn all_hands<T, M: Member<T>>(
+    members: &BTreeMap<ShardId, M>,
+) -> Option<BTreeMap<ShardId, &dyn Hand<T>>> {
+    let hands = members
+        .iter()
+        .map(|(shard, member)| Some((*shard, member.hand()?)));
+    hands.collect()
+}
+
+/// Does something on each of these shards, on several threads if it `is_large`.
+fn on_each<T, M: Member<T>, I: Send, R: Send>(
+    members: &mut BTreeMap<ShardId, M>,
+    is_large: bool,
+    parts: impl IntoIterator<Item = (ShardId, I)>,
+    f: impl Fn(&mut dyn Direct<T>, I) -> Result<R, StorageError> + Sync,
+) -> Result<Vec<(ShardId, R)>, StorageError> {
+    // The way from a shard to `f` can't pass a value on or back.
+    let within =
+        |part: I, change: &mut dyn FnMut(&mut Change<'_, T>) -> Result<(), StorageError>| {
+            let (mut part, mut result) = (Some(part), None);
+            change(&mut |shard| {
+                result = Some(f(shard, part.take().expect("it is called once"))?);
+                Ok(())
+            })?;
+            Ok::<_, StorageError>(result.expect("it was called"))
+        };
+    if is_large && let Some(hands) = all_hands(members) {
+        let parts = parts.into_iter().collect();
+        let results = side_by_side(parts, |(shard, part)| {
+            Ok((shard, within(part, &mut |f| hands[&shard].change(f))?))
+        });
+        return results.into_iter().collect();
+    }
+    let parts = parts.into_iter().map(|(shard, part)| {
+        let member = members.get_mut(&shard).expect("it is one of them");
+        Ok((shard, within(part, &mut |f| member.change(f))?))
+    });
+    parts.collect()
+}
+
 /// The same error for another shard.
 pub(crate) fn copy_of(e: &StorageError) -> StorageError {
     StorageError::Io(io::Error::other(e.to_string()))
+}
+
+/// Does this for all of them on several threads, and returns the results in any order.
+fn side_by_side<I: Send, R: Send>(items: Vec<I>, f: impl Fn(I) -> R + Sync) -> Vec<R> {
+    let threads = thread::available_parallelism().map_or(1, usize::from);
+    let helpers = threads.min(items.len()).saturating_sub(1);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    let items = Mutex::new(items);
+    // Without a lock while it works on one.
+    let next = || items.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    let work = || {
+        while let Some(item) = next() {
+            let result = f(item);
+            let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
+            results.push(result);
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..helpers {
+            // If the system has no more threads, this one does it all.
+            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    results.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_item_is_worked_on_once() {
+        for count in [0, 1, 2, 40] {
+            let mut results = side_by_side((0..count).collect(), |n| n * n);
+            results.sort();
+            assert_eq!(results, Vec::from_iter((0..count).map(|n| n * n)));
+        }
+    }
 }
