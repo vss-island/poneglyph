@@ -24,6 +24,8 @@ impl Session {
     ) -> Result<Outcome, SqlError> {
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        let settings = self.numbers.shown_settings();
+        let last_numbers = self.numbers.last();
         let mut was_there = false;
         // A part can need what another one has found, so none may guess.
         let can_guess = std::mem::replace(&mut self.can_guess, false);
@@ -76,6 +78,9 @@ impl Session {
                 }
                 result => break result,
             }
+            // Without what this try has set with `set_config`, and without its numbers.
+            self.numbers.show_again(settings.clone());
+            self.numbers.set_last(last_numbers.clone());
         };
         self.can_guess = can_guess;
         result

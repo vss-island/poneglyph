@@ -10,8 +10,8 @@ use super::parse::parse;
 use super::query::{Untyped, plan_query};
 use super::with::plan_with;
 use super::with_changes::plan_with_changes;
-use super::write::is_default;
-use super::{Plan, Tables, blank_query, unsupported_clause};
+use super::write::{is_default, named_columns};
+use super::{Plan, Select, Tables, blank_query, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
@@ -19,6 +19,10 @@ use crate::sql::value::Type;
 
 /// The name of the query in `WITH` that has the rows of the source. No text can have such a character.
 const SOURCE: &str = "\0merge source";
+
+/// Each is a query, and has the conditions of those before it within each other, which takes stack space. A statement can't have
+/// more queries than this either.
+const MAX_CLAUSES: usize = 100;
 
 pub(super) fn plan_merge(
     merge: &ast::Merge,
@@ -45,6 +49,10 @@ pub(super) fn plan_merge(
     if clauses.is_empty() {
         let message = "MERGE needs at least one WHEN clause";
         return Err(SqlError::new(code::SYNTAX, message));
+    }
+    if clauses.len() > MAX_CLAUSES {
+        let message = format!("MERGE has more than {MAX_CLAUSES} WHEN clauses");
+        return Err(SqlError::new(code::TOO_COMPLEX, message));
     }
     let (TableFactor::Table { name: table, .. }, Some(shown)) = (target, name_in_from(target))
     else {
@@ -102,28 +110,22 @@ pub(super) fn plan_merge(
     select.from[1].relation = builder.source.clone();
     select.selection = Some((**on).clone());
     let tables = Tables::new(catalog);
-    let (tables, _) = plan_with(added, |_| 0, &tables, params, &mut Vec::new())?;
-    plan_query(&whole, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
-    // Each clause evaluates it and the conditions of those before it again, so they must stay the same. An error in one
-    // comes up again when its clause is planned.
-    let mut check_same = |condition: &Ast| {
-        select_of(&mut whole).selection = Some(condition.clone());
-        let mut params = params.clone();
-        let query = Untyped::Gets(&[]);
-        match plan_query(&whole, &tables, &mut params, &mut Vec::new(), query) {
-            Ok(mut select) => match select.is_random() {
-                true => Err(SqlError::unsupported(
-                    "a condition of MERGE that several clauses need and that changes every time",
-                )
-                .hint("Compute such a value in the query after USING instead.")),
-                false => Ok(()),
-            },
-            Err(_) => Ok(()),
+    // As if all of them were read, so that what they compute only once doesn't count as random below.
+    let (tables, _) = plan_with(added, |_| 1, &tables, params, &mut Vec::new())?;
+    // Each clause evaluates the conditions again that it needs, so those of several must stay the same.
+    let check = |mut select: Select, is_shared: bool| match is_shared && select.is_random() {
+        true => {
+            let what = "a condition of MERGE that several clauses need and that changes every time";
+            Err(SqlError::unsupported(what)
+                .hint("Compute such a value in the query after USING instead."))
         }
+        false => Ok(()),
     };
-    if clauses.len() > 1 {
-        check_same(on)?;
-    }
+    let mut plan_check = |query: &ast::Query| {
+        let untyped = Untyped::Gets(&[]);
+        plan_query(query, &tables, params, &mut Vec::new(), untyped)
+    };
+    check(plan_check(&whole)?, clauses.len() > 1)?;
 
     // The rows are for the first clause whose condition they meet. By its kind: none of its conditions so far, or `None`
     // if one had none.
@@ -140,10 +142,18 @@ pub(super) fn plan_merge(
             let message = "unreachable WHEN clause specified after unconditional WHEN clause";
             return Err(SqlError::new(code::SYNTAX, message));
         };
-        if let Some(predicate) = &clause.predicate
-            && clauses[index + 1..].iter().any(|c| kind_of(c) == kind)
-        {
-            check_same(predicate)?;
+        // `DO NOTHING` only has to be right.
+        if let Some(predicate) = &clause.predicate {
+            let mut seen = whole.clone();
+            let select = select_of(&mut seen);
+            match kind {
+                0 => {}
+                1 => drop(select.from.remove(1)),
+                _ => drop(select.from.remove(0)),
+            }
+            select.selection = Some(predicate.clone());
+            let is_shared = clauses[index + 1..].iter().any(|c| kind_of(c) == kind);
+            check(plan_check(&seen)?, is_shared)?;
         }
         let condition = and(before.clone(), clause.predicate.clone());
         left[kind] = clause.predicate.as_ref().map(|predicate| {
@@ -283,9 +293,11 @@ impl Builder<'_> {
             return Ok((columns.to_vec(), row.to_vec()));
         }
         let mut columns = columns.to_vec();
-        if columns.is_empty() {
-            let (schema, name) = split_name(self.table)?;
-            if let Relation::Table(table) = self.catalog.find(schema.as_deref(), &name)? {
+        let (schema, name) = split_name(self.table)?;
+        if let Relation::Table(table) = self.catalog.find(schema.as_deref(), &name)? {
+            // Those without a value aren't in the INSERT.
+            named_columns(&table, &name, &columns)?;
+            if columns.is_empty() {
                 let quoted = |name: &str| Ident::with_quote('"', name);
                 let all = table.visible_columns();
                 columns = all.map(|(_, column)| quoted(&column.name).into()).collect();

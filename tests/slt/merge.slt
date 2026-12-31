@@ -457,9 +457,26 @@ merge into k using (values (70), (71)) s (a) on k.a = s.a when not matched then 
 
 # A condition of one clause can be random
 statement ok
-merge into k using (values (70), (71)) s (a) on k.a = s.a when matched then do nothing when not matched and random() < 2 then insert values (s.a, (select max(x.a) from s x))
+merge into k using (values (70), (71)) s (a) on k.a = s.a when matched then do nothing when not matched and random() < 2 then insert values (s.a, (select max(x.id) from s x))
 
 query I
 select count(*) from k where a >= 70
 ----
 2
+
+# A clause that does nothing has to be right too
+statement error (42703)
+merge into k using (values (70)) s (a) on k.a = s.a when matched and missing = 1 then do nothing
+
+statement error (42P01)
+merge into k using (values (70)) s (a) on k.a = s.a when not matched and k.a = 1 then do nothing
+
+statement error (42804)
+merge into k using (values (70)) s (a) on k.a = s.a when matched and s.a then do nothing
+
+# So do columns that get their default
+statement error (42703)
+merge into k using (values (90)) s (a) on k.a = s.a when not matched then insert (missing, a) values (default, s.a)
+
+statement error (42701)
+merge into k using (values (90)) s (a) on k.a = s.a when not matched then insert (a, a) values (default, s.a)

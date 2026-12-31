@@ -638,6 +638,8 @@ impl<'a> Binder<'a> {
             let as_row = self.bind_row(ast);
             self.sets = sets;
             self.is_searching = false;
+            // The key can be a `varchar`, and this the same as a `text`.
+            let is_varchar = as_row.as_ref().is_ok_and(|e| e.is_varchar);
             let found = as_row
                 .ok()
                 .and_then(|e| grouping.keys.iter().position(|key| key.is_identical(&e)));
@@ -646,7 +648,7 @@ impl<'a> Binder<'a> {
             let found = found.map(|(expr, key)| Typed {
                 expr,
                 ty: key.ty,
-                is_varchar: key.is_varchar,
+                is_varchar,
             });
             self.grouping = Some(grouping);
             if let Some(found) = found {
@@ -825,6 +827,17 @@ impl<'a> Binder<'a> {
                 let mut all = vec![self.bind(expr)?];
                 for e in list {
                     all.push(self.bind(e)?);
+                }
+                if all[0].is_varchar && needs_pairs(&mut all) {
+                    let value = all.remove(0);
+                    let (chars, others): (Vec<_>, Vec<_>) = all.into_iter().partition(is_char);
+                    let mut is_in = |list: Vec<Typed>| {
+                        let all = [value.clone()].into_iter().chain(list).collect();
+                        let mut all = self.unify_with_list(all)?;
+                        Ok::<_, SqlError>(Box::new(Expr::In(Box::new(all.remove(0)), all)))
+                    };
+                    let either = Expr::Or(is_in(chars)?, is_in(others)?);
+                    return Ok(Typed::new(negate(either, *negated), Type::Bool));
                 }
                 let mut all = self.unify_with_list(all)?;
                 let value = Box::new(all.remove(0));
@@ -3505,14 +3518,16 @@ fn wider_moment(a: Type, b: Type) -> Type {
 }
 
 /// Whether an exact number is compared with exact and floating point numbers. If all became floating point numbers, large
-/// exact ones that differ could be equal. A random value can't be computed for each of them, so it stays as it is.
+/// exact ones that differ could be equal. Or a `varchar` is compared with a `char(n)` and another text, because the spaces
+/// at its end only count for the second one. A random value can't be computed for each of them, so it stays as it is.
 fn needs_pairs(list: &mut [Typed]) -> bool {
     let [value, others @ ..] = list else {
         return false;
     };
     let has = |is: fn(Type) -> bool| others.iter().any(|e| e.ty.is_some_and(is));
     let is_mixed =
-        value.ty.is_some_and(Type::is_exact) && has(Type::is_exact) && has(Type::is_float);
+        value.ty.is_some_and(Type::is_exact) && has(Type::is_exact) && has(Type::is_float)
+            || value.is_varchar && others.iter().any(is_char) && !others.iter().all(is_char);
     let mut is_random = false;
     if is_mixed {
         value.expr.visit(&mut |e| is_random |= e.is_random());
@@ -3525,19 +3540,25 @@ pub(crate) fn is_varchar(column: &Column) -> bool {
     matches!(column.limit, Limit::Length(_)) && column.ty == Type::Text
 }
 
+fn is_char(e: &Typed) -> bool {
+    matches!(e.ty, Some(Type::Char(_)))
+}
+
 /// Removes the spaces at the end of each `varchar` that is compared with a `char(n)`, because they count for nothing
-/// there. With a `text` among them, those of the first one still count.
+/// there. The first one is compared with each of the others. See [`needs_pairs`] for a `varchar` between others.
 fn without_spaces(mut list: Vec<Typed>) -> Vec<Typed> {
-    let is_char = |e: &Typed| matches!(e.ty, Some(Type::Char(_)));
-    if !list.iter().any(is_char) || !list.iter().any(|e| e.is_varchar) {
+    let Some((first, others)) = list.split_first_mut() else {
         return list;
-    }
-    let is_text = |e: &Typed| e.ty == Some(Type::Text) && !e.is_varchar;
-    let first = usize::from(list.iter().any(is_text));
-    for e in list.iter_mut().skip(first).filter(|e| e.is_varchar) {
+    };
+    let trim = |e: &mut Typed| {
         let ty = Type::Char(0);
         let expr = std::mem::replace(&mut e.expr, Expr::Const(Value::Null));
         *e = Typed::new(cast(expr, Type::Text, ty), ty);
+    };
+    if is_char(first) {
+        others.iter_mut().filter(|e| e.is_varchar).for_each(trim);
+    } else if first.is_varchar && !others.is_empty() && others.iter().all(is_char) {
+        trim(first);
     }
     list
 }

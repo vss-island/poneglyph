@@ -61,21 +61,7 @@ pub(super) fn plan_insert(
     };
 
     // The table's column for each value of a row.
-    let mut targets = Vec::new();
-    for column in &insert.columns {
-        let (None, column) = split_name(column)? else {
-            return Err(SqlError::unsupported(format!("the column name {column}")));
-        };
-        let index = table.column(&column).ok_or_else(|| {
-            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
-            SqlError::new(code::NO_COLUMN, message)
-        })?;
-        if targets.contains(&index) {
-            let message = format!("column \"{column}\" specified more than once");
-            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
-        }
-        targets.push(index);
-    }
+    let mut targets = named_columns(&table, &name, &insert.columns)?;
     let all_columns = targets.is_empty();
     if all_columns {
         targets = table.visible_columns().map(|(index, _)| index).collect();
@@ -436,6 +422,30 @@ fn refuse_dependent(binder: &Binder, first: usize, clause: &str) -> Result<(), S
             Err(SqlError::unsupported(what))
         }
     }
+}
+
+/// The positions of the columns that an INSERT names.
+pub(super) fn named_columns(
+    table: &Table,
+    name: &str,
+    columns: &[ast::ObjectName],
+) -> Result<Vec<usize>, SqlError> {
+    let mut targets = Vec::new();
+    for column in columns {
+        let (None, column) = split_name(column)? else {
+            return Err(SqlError::unsupported(format!("the column name {column}")));
+        };
+        let index = table.column(&column).ok_or_else(|| {
+            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if targets.contains(&index) {
+            let message = format!("column \"{column}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        targets.push(index);
+    }
+    Ok(targets)
 }
 
 fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning, SqlError> {

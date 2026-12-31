@@ -461,8 +461,8 @@ fn plan_join(
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
         let types = [sides[0].ty, sides[1].ty];
         let ty = match types[0] {
-            // Of these two, Postgres takes the first one.
-            Some(Type::Char(_)) if sides[1].is_varchar => Type::Char(0),
+            // Of this and another text, Postgres takes the first one.
+            Some(Type::Char(_)) if types[1] == Some(Type::Text) => Type::Char(0),
             _ => Binder::common_type(types, "JOIN/USING")?,
         };
         // Not always as that type: a `real` and an `integer` are compared as `double precision`.

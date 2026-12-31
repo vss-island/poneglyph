@@ -227,7 +227,7 @@ select c || '|', a, t from u4 full join ut using (c) order by a, t
 ----
 ab| 1 5
 x| 2 NULL
-"x |" NULL 6
+x| NULL 6
 
 query TII
 select c || '|', a, v from u4 full join uv using (c) order by a, v
@@ -243,3 +243,43 @@ x| NULL 2
 
 statement ok
 drop table u4, u6, uv, ut
+
+# Each one of several is compared by itself
+query BBI
+select 'a '::text in ('x'::char(2), 'a '::varchar(5)), 'a '::text between 'a'::char(2) and 'a '::varchar(5), case 'a '::text when 'a'::char(2) then 1 when 'a '::varchar(5) then 2 else 0 end
+----
+t t 2
+
+statement ok
+create table six (v varchar(5), w varchar(5), c char(5), t text)
+
+statement ok
+insert into six values ('a ', 'a', 'a', 'a '), ('a ', 'a ', 'b', 'a'), ('a ', 'a', 'b', 'a')
+
+query BBBBBB
+select v in (c, w), v in (c, t), v not in (c, w), t in (c, v), c in (v, t), v in (w, t) from six order by c, w desc
+----
+t t f t t t
+t f f f f t
+f f t f f f
+
+query BBII
+select v between c and w, v between c and t, case v when c then 1 when w then 2 else 0 end, case v when t then 1 when c then 2 else 0 end from six order by c, w desc
+----
+f t 1 1
+f f 2 0
+f f 0 0
+
+query B
+select v::text = c from six group by v, c order by c
+----
+f
+f
+
+query T
+select nullif('ab '::varchar(5), 'x'::char(5)) || '|'
+----
+ab|
+
+statement ok
+drop table six

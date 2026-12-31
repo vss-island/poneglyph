@@ -128,7 +128,7 @@ SELECT * FROM stock ORDER BY item;
   [`ON CONFLICT`](#on-conflict) is the better choice: it never fails in this way, and it is faster.
 - Not supported: `RETURNING`, `INSERT DEFAULT VALUES`, `OVERRIDING`, `MERGE` inside of `WITH`, changes in the `WITH` before it, and a query in
   that `WITH` with the name of the table. If several clauses need a condition, it can't have something that changes every time, such as
-  `random()`.
+  `random()`. A statement can have 100 clauses.
 
 ## New tables from a query
 
