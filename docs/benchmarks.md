@@ -370,8 +370,8 @@ Two changes brought the last part of that. Compared with a release from right be
 - An `UPDATE` by key in a transaction finds its row in the copy on its own node, if that is recent enough. Not with other conditions, with
   `RETURNING`, or after `FOR UPDATE`: see [how it works](how-it-works.md).
 
-Two more came later. With the same delay, a payment with two `UPDATE`s by one client that uses psycopg took 5.1 to 6.0 ms if one of its rows or both
-belonged to a shard that another node leads, and now takes 3.5 to 3.7 ms. With `pgbench`, that is only about 3% more payments.
+Two more came later. With the same delay, a payment with two `UPDATE`s by one client that uses psycopg took 4.8 to 6.0 ms if one of its rows or both
+belonged to a shard that another node leads, and now takes 2.6 to 3.9 ms. With `pgbench`, that is only about 3% more payments.
 
 - A shard on the client's own node coordinates the `COMMIT`, if the transaction has a row there. Before, it was always the shard of the first row.
 - Clients such as psycopg send a small number as a `smallint`, also for a `bigint` key. That now takes the same short ways as a `bigint`. On one
