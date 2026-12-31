@@ -119,9 +119,6 @@ SET standard_conforming_strings = off
 statement error (0A000)
 SET datestyle = 'German'
 
-statement error (0A000)
-SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
-
 # Clauses that the parser knows and Poneglyph doesn't.
 statement error (0A000)
 SELECT a FROM t GROUP BY ALL
@@ -130,25 +127,22 @@ statement error (0A000)
 SELECT a FROM t TABLESAMPLE BERNOULLI (10)
 
 statement error (0A000)
-SELECT a FROM t AS x (y)
-
-statement error (0A000)
 SELECT a FROM t ORDER BY a USING <
 
 statement error (0A000)
-SELECT a FROM t FETCH FIRST 1 ROW ONLY
+SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES
 
 statement error (0A000)
-SELECT a INTO x FROM t
+SELECT a FROM (SELECT a INTO x FROM t) y
 
 statement error (0A000)
 INSERT INTO t VALUES (1, 'a', 1) ORDER BY 1
 
-statement error (0A000)
-INSERT INTO t VALUES (1, 'a', 1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING
+statement error (22023)
+CREATE TABLE v (a integer PRIMARY KEY) WITH (fillfactor = 5)
 
-statement error (0A000)
-CREATE TABLE v (a integer PRIMARY KEY) WITH (fillfactor = 10)
+statement error (22023)
+CREATE TABLE v (a integer PRIMARY KEY) WITH (filling = 50)
 
 statement error (0A000)
 CREATE TABLE v (a integer PRIMARY KEY DEFERRABLE)

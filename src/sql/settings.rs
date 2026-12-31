@@ -8,7 +8,7 @@ use super::error::{SqlError, code};
 use super::rights::Role;
 
 /// Settings with the value that they have at first. For most, this is the only one.
-const SETTINGS: [(&str, &str); 33] = [
+const SETTINGS: [(&str, &str); 35] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -26,8 +26,11 @@ const SETTINGS: [(&str, &str); 33] = [
     ("idle_in_transaction_session_timeout", "0"),
     ("idle_session_timeout", "0"),
     ("transaction_timeout", "0"),
-    ("default_transaction_read_only", "off"),
+    (FIRST_READ_ONLY, "off"),
     ("default_transaction_deferrable", "off"),
+    // See `Session::is_read_only`.
+    (IS_READ_ONLY, "off"),
+    ("transaction_deferrable", "off"),
     ("synchronous_commit", "on"),
     ("bytea_output", "hex"),
     ("default_tablespace", ""),
@@ -53,6 +56,10 @@ pub(crate) const ROLE: &str = "role";
 /// Who has connected, or what `SET SESSION AUTHORIZATION` says.
 pub(crate) const SESSION_USER: &str = "session_authorization";
 pub(crate) const IS_SUPERUSER: &str = "is_superuser";
+pub(crate) const IS_READ_ONLY: &str = "transaction_read_only";
+
+/// Whether transactions can only read if they don't say it themselves.
+pub(crate) const FIRST_READ_ONLY: &str = "default_transaction_read_only";
 
 /// Whether only `SET ROLE` and `SET SESSION AUTHORIZATION` can change it, which look whether that is allowed.
 pub(crate) fn is_role(name: &str) -> bool {
@@ -93,6 +100,7 @@ pub(crate) fn is_fixed(name: &str) -> bool {
         "client_min_messages",
         "transaction_isolation",
         "default_transaction_isolation",
+        IS_READ_ONLY,
     ];
     setting(name).is_some() && !is_role(name) && !has_words.contains(&name) && !is_kept(name)
 }
@@ -133,6 +141,11 @@ impl Settings {
     pub fn is_repeatable(&self) -> bool {
         let isolation = || self.get("transaction_isolation");
         self.set.is_some() && matches!(isolation(), Some("repeatable read" | "serializable"))
+    }
+
+    /// Whether a transaction that begins now can only read, unless it says something else.
+    pub fn is_read_only(&self) -> bool {
+        self.get_set(FIRST_READ_ONLY) == Some("on")
     }
 
     /// Whether its commit also checks that all that it has read is still the same.
@@ -372,7 +385,11 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         | "idle_session_timeout" => {
             return milliseconds(name, given).map(|value| Some(show_time(value)));
         }
-        COPY_IN_PARTS | "check_function_bodies" | "row_security" | "synchronize_seqscans" => {
+        COPY_IN_PARTS
+        | FIRST_READ_ONLY
+        | "check_function_bodies"
+        | "row_security"
+        | "synchronize_seqscans" => {
             let is_on = switch(&value).ok_or_else(|| {
                 let message = format!("parameter \"{name}\" requires a Boolean value");
                 SqlError::new(code::INVALID_PARAMETER, message)

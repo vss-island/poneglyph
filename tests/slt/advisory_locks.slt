@@ -1,0 +1,226 @@
+# Advisory locks of one client, hashtext, and functions with one value in FROM.
+
+query IIIIII
+SELECT n, hashtext(repeat('aé', n)), hashtext(left('abcdefghijklmnopqrstuvwxyz', n)), hashtextextended(left('abcdefghijklmnopqrstuvwxyz', n), 0), hashtextextended(left('abcdefghijklmnopqrstuvwxyz', n), 7000000000123), hashtextextended('x', -n) FROM generate_series(0, 30) AS g(n)
+----
+0 -1477818771 -1477818771 -6939563903564495251 -6223539304221831040 -474845166489675639
+1 -1572461513 1075015857 3591986179850072241 -8493020650751869537 6068125099253810556
+2 -1358382923 1718550461 2833316173711343549 3363456846215339197 1002900465076889814
+3 -584793312 -785388649 -6747756470228489321 1165934168297981494 -8676928999293065784
+4 -1712470821 -393934804 -1038429303365892052 2950582264100047608 9049100236630552228
+5 -2033719012 -445659580 3076356108696143428 1191291914325468485 8755650322980372983
+6 519120079 -1747460160 290958262752763840 6507586008772362955 -7160033574225674994
+7 1745595320 501636814 -6158032784613548338 9034959896049673735 -5737452938362021082
+8 -222030230 -1960928205 -8882191227074733005 4815177471381266374 -5000382238118451083
+9 1001849469 -92131489 -3278210106038014113 1090788588323760213 5475592229987580917
+10 929449017 1948051852 -3183301415634409076 -4708627477182539853 3319622554580536047
+11 -1533231849 -1483803693 3112909444737856467 -2695363451142186993 280953612598846762
+12 476576007 -1586087212 -7556637188122330412 3942832797619132937 -1651439440039432880
+13 1310980644 405849808 8871624171452417744 -5037564728855457875 -3319729325330466051
+14 1051281775 315215413 4973135103275945525 8213677676987268591 181409740492932350
+15 2121038554 -1389283689 9043359162837317271 2588157095201087372 8570291414865702404
+16 1120811232 -2079749669 878954068520307163 5987896907873080635 -2963219621061661157
+17 1324437167 1648114242 981995727863167554 739374023535573121 6916814512030519174
+18 -1025284754 -952297252 484589330715449564 -7196880624081804303 734613488596658570
+19 2126611404 -684650393 -232611774418841497 8190734016215798016 -7895149633777811812
+20 -929762568 766334193 772495730612720881 -6382922891199016547 523343543044027432
+21 -1759849619 2124303250 7996419909667933074 -1628769320281626604 -7815473509778903738
+22 1200989235 -50608962 5065299895581918398 -2250431421664804545 -4385511682978462950
+23 900368499 -1149376136 -1198571854151947912 -4458306279285581479 3949340299179811128
+24 -810952787 1251586959 -1933194731779935345 282502290017125822 2958654623181231483
+25 288806937 980150893 5649064133428767341 -1116793730254464688 5695035087571413079
+26 -242348713 167831483 -6612928417832572997 -2775798799944750570 7852917970495163538
+27 2015155173 167831483 -6612928417832572997 -2775798799944750570 -9073125536133549124
+28 -1042678546 167831483 -6612928417832572997 -2775798799944750570 3967935237452044002
+29 -1625814200 167831483 -6612928417832572997 -2775798799944750570 4697435909886667999
+30 1460508523 167831483 -6612928417832572997 -2775798799944750570 -8870352174303039715
+
+query I
+SELECT hashtext(NULL)
+----
+NULL
+
+query TTTTT
+SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(1), pg_advisory_unlock(1), pg_advisory_unlock(1), pg_advisory_unlock(1)
+----
+t t t t f
+
+query T
+SELECT pg_advisory_lock(1)
+----
+""
+
+query TTTTT
+SELECT pg_advisory_lock_shared(1), pg_advisory_unlock(1), pg_advisory_unlock(1), pg_advisory_unlock_shared(1), pg_advisory_unlock_shared(1)
+----
+"" t f t f
+
+query TTT
+SELECT pg_try_advisory_lock(1, 2), pg_advisory_unlock(1), pg_advisory_unlock(1, 2)
+----
+t f t
+
+query T
+SELECT pg_advisory_lock(NULL)
+----
+NULL
+
+statement error (42883)
+SELECT pg_advisory_lock(1.5)
+
+query TT
+SELECT pg_advisory_lock('7'), pg_advisory_unlock(7)
+----
+"" t
+
+statement error (42883)
+SELECT pg_advisory_lock(1::bigint, 2)
+
+statement error (42883)
+SELECT pg_advisory_lock()
+
+statement error (42883)
+SELECT pg_advisory_lock(1, 2, 3)
+
+statement error (42883)
+SELECT pg_try_advisory_unlock(1)
+
+statement error (42883)
+SELECT pg_advisory_xact_unlock(1)
+
+query TT
+SELECT pg_advisory_lock(hashtext('migrations')), pg_advisory_unlock(hashtext('migrations'))
+----
+"" t
+
+query T
+SELECT pg_advisory_lock(n) FROM generate_series(1, 3) AS g(n)
+----
+""
+""
+""
+
+query T
+SELECT pg_advisory_unlock(n) FROM generate_series(0, 4) AS g(n)
+----
+f
+t
+t
+t
+f
+
+query T
+SELECT pg_advisory_lock(5)
+----
+""
+
+query T
+SELECT pg_advisory_unlock_all()
+----
+""
+
+query T
+SELECT pg_advisory_unlock(5)
+----
+f
+
+query T
+SELECT pg_advisory_lock(6)
+----
+""
+
+statement ok
+DISCARD ALL
+
+query T
+SELECT pg_advisory_unlock(6)
+----
+f
+
+query T
+SELECT pg_advisory_xact_lock(8)
+----
+""
+
+query T
+SELECT pg_advisory_unlock(8)
+----
+f
+
+query TTTT
+SELECT pg_advisory_lock_shared(1, 1), pg_try_advisory_xact_lock_shared(1, 1), pg_advisory_xact_lock_shared(9), pg_advisory_unlock_shared(1, 1)
+----
+"" t "" t
+
+query T
+SELECT * FROM pg_advisory_lock(1)
+----
+""
+
+query T
+SELECT * FROM pg_try_advisory_lock(1)
+----
+t
+
+query T
+SELECT pg_try_advisory_lock(pg_catalog.hashtext('a')::bigint)
+----
+t
+
+query T
+SELECT pg_advisory_unlock_all()
+----
+""
+
+query T
+SELECT * FROM upper('a')
+----
+A
+
+query T
+SELECT * FROM upper('a') AS u
+----
+A
+
+query II
+SELECT u.x, n FROM generate_series(1, 2) AS n, abs(-n) AS u (x) ORDER BY n
+----
+1 1
+2 2
+
+statement error (42P10)
+SELECT * FROM upper('a') AS u (a, b)
+
+statement error (42883)
+SELECT * FROM nofunction(1)
+
+query I
+SELECT * FROM coalesce(1, 2) AS c
+----
+1
+
+query I
+SELECT n FROM generate_series(1, 3) AS n JOIN abs(-2) AS a ON a = n
+----
+2
+
+query TI
+SELECT * FROM pg_catalog.lower('AB') l JOIN generate_series(1, 2) g ON true
+----
+ab 1
+ab 2
+
+query I
+SELECT * FROM greatest(1, 2)
+----
+2
+
+query T
+SELECT upper FROM upper('a')
+----
+A
+
+query I
+SELECT length(u) FROM upper('abc') u
+----
+3

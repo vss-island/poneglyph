@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use futures::SinkExt;
 use pgwire::api::{ClientInfo, PgWireConnectionState, PgWireServerHandlers};
 use pgwire::error::PgWireError;
 use pgwire::messages::PgWireFrontendMessage;
+use pgwire::messages::response::TransactionStatus;
 use pgwire::tokio::TlsAcceptor;
 use pgwire::tokio::server::{negotiate_tls, process_error, process_message};
 use tokio::io::AsyncReadExt;
@@ -157,12 +159,21 @@ pub(super) async fn serve_client(
                 PgWireConnectionState::ReadyForQuery => {
                     // Whatever the client has sent is done.
                     if std::mem::take(&mut is_busy) {
-                        connection.client.end();
+                        connection
+                            .client
+                            .end(status_of(socket.transaction_status()));
                     }
                     connection.idle_limit().await
                 }
                 _ => None,
             };
+            // As in Postgres, only between two transactions.
+            let can_hear = matches!(socket.state(), PgWireConnectionState::ReadyForQuery)
+                && matches!(socket.transaction_status(), TransactionStatus::Idle);
+            if can_hear {
+                super::send_notices(&mut socket, &connection.client).await?;
+                socket.flush().await?;
+            }
             let read = read_more(socket.get_mut(), &mut buffer);
             let count = if is_signing_in {
                 tokio::select! {
@@ -174,6 +185,7 @@ pub(super) async fn serve_client(
                 let error = tokio::select! {
                     biased;
                     count = read => Ok(count?),
+                    () = connection.client.mailbox.arrived(), if can_hear => continue,
                     () = &mut terminated => Err(None),
                     error = idle(limit) => Err(Some(error)),
                 };
@@ -242,7 +254,9 @@ pub(super) async fn serve_client(
         }
         let is_ready = matches!(socket.state(), PgWireConnectionState::ReadyForQuery);
         if is_last && is_ready && std::mem::take(&mut is_busy) {
-            connection.client.end();
+            connection
+                .client
+                .end(status_of(socket.transaction_status()));
         }
     }
 }
@@ -279,6 +293,14 @@ impl Connection {
         let limit = session.settings().timeout(setting)?;
         let message = format!("terminating connection due to {what} timeout");
         Some((limit, SqlError::new(code, message)))
+    }
+}
+
+fn status_of(status: TransactionStatus) -> Status {
+    match status {
+        TransactionStatus::Idle => Status::Idle,
+        TransactionStatus::Transaction => Status::InTransaction,
+        TransactionStatus::Error => Status::Failed,
     }
 }
 

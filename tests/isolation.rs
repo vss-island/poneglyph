@@ -703,6 +703,8 @@ const WAYS_TO_READ: &[&str] = &[
     "SELECT id FROM o EXCEPT SELECT id FROM t",
     "SELECT * FROM v",
     "SELECT * FROM t WHERE id IN (2, 3) FOR UPDATE",
+    "SELECT * FROM t WHERE g = 1 FOR UPDATE SKIP LOCKED",
+    "SELECT * FROM (SELECT * FROM t WHERE g = 1 FOR UPDATE NOWAIT) x",
     "INSERT INTO log SELECT n FROM t",
     "INSERT INTO log VALUES (1) RETURNING (SELECT sum(n) FROM t)",
     "UPDATE o SET n = t.n FROM t WHERE t.id = o.id",

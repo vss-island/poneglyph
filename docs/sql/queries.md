@@ -272,6 +272,41 @@ Each also exists with `ALL`. All of their queries read at the same instant, but 
 transaction has changed or deleted a row that it returned. `FOR SHARE` does the same.
 [Transactions and retries](../guides/transactions.md#read-then-decide) says when you need it.
 
+`FOR NO KEY UPDATE` does the same as `FOR UPDATE`, and `FOR KEY SHARE` the same as `FOR SHARE`.
+
+### Job queues
+
+With `SKIP LOCKED`, a query leaves out the rows that another transaction is working on. So several workers can take jobs from one table, and each
+job goes to one of them:
+
+```sql
+CREATE TABLE jobs (id bigint PRIMARY KEY, state text NOT NULL DEFAULT 'new');
+INSERT INTO jobs VALUES (1), (2), (3);
+
+BEGIN;
+SELECT id FROM jobs WHERE state = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1;
+-- do the work
+UPDATE jobs SET state = 'done' WHERE id = 1;
+COMMIT;
+```
+
+If the worker goes away, its transaction is rolled back and the job is free again. Or take a job with a single statement:
+
+```sql
+UPDATE jobs SET state = 'taken'
+WHERE id = (SELECT id FROM jobs WHERE state = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+RETURNING id;
+```
+
+With `NOWAIT`, the query fails with the error 55P03 instead.
+
+- The rows of others are those that they have read with `FOR UPDATE` or `FOR SHARE`, changed or deleted, up to 10,000 changed ones for each transaction. For
+  `FOR SHARE`, a row that others have read with `FOR SHARE` counts as free.
+- In a cluster, a node only knows the rows that its own clients have. If workers use different nodes, two can get the same job. Then the second `COMMIT`
+  fails with 40001, and nothing is done twice in the database. Connect all workers to one node to avoid that.
+- `FOR UPDATE` can stand in a subquery, in `WITH` or in `INSERT … SELECT`, if that query doesn't use columns from around it. It then runs once, before the
+  rest of the statement.
+
 ## Cursors
 
 A cursor gives your application the rows of a query in parts:
@@ -301,7 +336,10 @@ around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexd
 - Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty too.
 - `information_schema` has what most tools ask for: tables, columns, views, constraints, keys, sequences and schemas. Where Poneglyph has nothing of a kind,
   such as `triggers` and `routines`, the table is empty. A `CHECK` is shown with fewer parentheses than in Postgres.
-- The sizes of tables aren't known, so `\dt+` leaves them out. Names in system tables have the type `text`.
+- `pg_stat_activity` shows [who is connected](settings.md#see-what-others-do), and `pg_locks` the [advisory locks](functions.md#advisory-locks).
+- `pg_table_size`, `pg_total_relation_size` and `pg_database_size` are estimates. What was written last is still in memory and counts as it is there,
+  and a table that is only a small part of a file can have the size 0.
+- Names in system tables have the type `text`.
 - A `CHECK` can't look at the system tables.
 - With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got it, because the shards
   can't look up names.

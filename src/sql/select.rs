@@ -816,6 +816,24 @@ fn with_newest_indexes(
     })
 }
 
+/// How many rows a SELECT leaves out, and how many it returns at most. These can't depend on subqueries.
+pub(super) fn bounds_of(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Result<(usize, Option<usize>), SqlError> {
+    let mut only = Select {
+        limit: select.limit.clone(),
+        offset: select.offset.clone(),
+        ..Select::of_columns(Vec::new())
+    };
+    only.fill(params, now, &|function| know(db, Some(own), function));
+    let bounds = Bounds::of(db, &mut only)?;
+    Ok(bounds.map_or((0, Some(0)), |bounds| (bounds.offset, bounds.limit)))
+}
+
 /// Whether nothing comes after the columns of the table, not even its posting time.
 fn reads_one_table(select: &Select) -> bool {
     let [Relation::Table(table)] = &select.tables[..] else {
@@ -960,6 +978,10 @@ fn fetch_after(
             let mut part = Part::new(&**select, needed, reserved);
             let rows = match &own.numbers {
                 Some(numbers) if table.name == "pg_settings" => numbers.settings_rows(table),
+                Some(numbers) if table.name == "pg_stat_activity" => {
+                    table.activity_rows(db, &numbers.actor(), &own.catalog(db).users)
+                }
+                _ if table.name == "pg_locks" => table.lock_rows(db),
                 _ => system(db, Some(own))?.rows(table),
             };
             for row in rows {

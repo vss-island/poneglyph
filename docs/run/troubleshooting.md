@@ -53,7 +53,7 @@ regularly, so make backups to a new folder from time to time.
 Others change the same rows at the same time, and your transactions have seen those rows. Look for these:
 
 - `RETURNING` or a second `SELECT` after an `UPDATE` of a busy row. Leave it out.
-- `FOR UPDATE` on a busy row. Put the condition into the `WHERE` of the `UPDATE`, or into a `CHECK`.
+- `FOR UPDATE` on a busy row. For a queue, [`SKIP LOCKED`](../sql/queries.md#job-queues) helps. Put the condition into the `WHERE` of the `UPDATE`, or into a `CHECK`.
 - Somebody is altering or dropping the table.
 
 [Transactions and retries](../guides/transactions.md#conflicts-show-up-at-the-commit) has the complete list.

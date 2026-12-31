@@ -1,8 +1,12 @@
 //! Locks on numbers, whose meaning only the clients know: `pg_advisory_lock` and the like.
 //!
 //! They are in the memory of the server. So they end with it, like those of Postgres.
+//!
+//! Transactions also note here which rows they have changed or read with `FOR UPDATE`. That keeps nobody from changing
+//! them, because the commit finds out about it. It is only for those who ask with `SKIP LOCKED` or `NOWAIT`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,11 +17,17 @@ use tokio::task::block_in_place;
 use super::error::{SqlError, code};
 use super::sequence::Numbers;
 use super::{Database, interrupt};
+use crate::numbers::TableNumber;
+use crate::types::RowKey;
 
 /// How often to look whether a statement that waits has to end.
 const STEP: Duration = Duration::from_millis(50);
 /// Each client that waits has a thread of its own, and those are limited.
 const MAX_WAITING: usize = 256;
+/// How many rows it remembers that somebody has given back.
+const MAX_RELEASED: usize = 4_096;
+/// How many rows a transaction notes when it changes them. If it is more, the others find out at their commit.
+const MAX_CHANGED: usize = 10_000;
 /// How many locks all clients can have together, and how many of its session a statement can take.
 const MAX_LOCKS: usize = 100_000;
 
@@ -30,6 +40,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Key {
     One(i64),
     Two(i64, i64),
+    /// A row of a table, by two hashes of its key.
+    Row(TableNumber, u64, u64),
+}
+
+impl Key {
+    pub fn of_row(key: &RowKey) -> Self {
+        let hash = |first: u8| {
+            let mut hasher = DefaultHasher::new();
+            first.hash(&mut hasher);
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        Self::Row(key.table, hash(0), hash(1))
+    }
+}
+
+/// What came of [`Locks::note_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Noted {
+    Now,
+    /// The transaction had it already.
+    Before,
+    /// Somebody else has it.
+    Taken,
 }
 
 /// What a client has or wants. Any number of clients can have the same lock if all of them share it.
@@ -49,6 +83,13 @@ impl Lock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Owner(u64);
 
+/// Somebody who has a lock or waits for it.
+pub(crate) struct Seen {
+    pub owner: Owner,
+    pub lock: Lock,
+    pub has_it: bool,
+}
+
 impl Owner {
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -64,10 +105,15 @@ pub(crate) struct Advisory {
 #[derive(Default)]
 struct State {
     held: HashMap<Key, Vec<Held>>,
-    /// How many there are in `held`.
+    /// How many of them aren't about rows.
     count: usize,
     /// Those who wait, in the order in which they came.
     waiting: Vec<Waiting>,
+    /// How many rows of each table somebody has.
+    rows: HashMap<TableNumber, usize>,
+    /// The last rows that somebody gave back, and how many there were before these.
+    released_rows: VecDeque<Key>,
+    forgotten: u64,
 }
 
 struct Held {
@@ -85,6 +131,20 @@ struct Waiting {
 }
 
 impl State {
+    /// Somebody has given back all that they had of this.
+    fn forget(&mut self, key: Key) {
+        self.held.remove(&key);
+        let Key::Row(table, ..) = key else {
+            return;
+        };
+        if let Some(count) = self.rows.get_mut(&table) {
+            *count -= 1;
+            if *count == 0 {
+                self.rows.remove(&table);
+            }
+        }
+    }
+
     /// Whom somebody has to wait for: who has the lock, and who came earlier. Whoever has it in some way need not mind the
     /// others who wait, because they may wait for that.
     fn blockers(&self, owner: Owner, lock: Lock) -> impl Iterator<Item = Owner> {
@@ -106,19 +166,24 @@ impl State {
         self.blockers(owner, lock).next().is_none()
     }
 
+    /// Can only fail for an advisory lock.
     fn take(&mut self, owner: Owner, lock: Lock) -> Result<(), SqlError> {
         let all = self.held.entry(lock.key).or_default();
         if let Some(held) = all.iter_mut().find(|h| h.owner == owner && h.lock == lock) {
             held.times += 1;
             return Ok(());
         }
-        if self.count >= MAX_LOCKS {
-            if all.is_empty() {
-                self.held.remove(&lock.key);
+        match lock.key {
+            Key::Row(table, ..) if all.is_empty() => *self.rows.entry(table).or_default() += 1,
+            Key::Row(..) => {}
+            _ if self.count < MAX_LOCKS => self.count += 1,
+            _ => {
+                if all.is_empty() {
+                    self.held.remove(&lock.key);
+                }
+                return Err(too_many());
             }
-            return Err(too_many());
         }
-        self.count += 1;
         all.push(Held {
             owner,
             lock,
@@ -214,6 +279,46 @@ impl Advisory {
         result
     }
 
+    /// All locks that somebody has or waits for.
+    pub fn all(&self) -> Vec<Seen> {
+        let state = lock(&self.state);
+        let held = state.held.values().flatten();
+        // As in Postgres, those of rows aren't shown.
+        let held = held.filter(|own| !matches!(own.lock.key, Key::Row(..)));
+        let held = held.map(|own| (own.owner, own.lock, true));
+        let waiting = state.waiting.iter().map(|own| (own.owner, own.lock, false));
+        let all = held.chain(waiting).map(|(owner, lock, has_it)| Seen {
+            owner,
+            lock,
+            has_it,
+        });
+        all.collect()
+    }
+
+    /// How many rows somebody has given back so far.
+    pub fn released_rows(&self) -> u64 {
+        let state = lock(&self.state);
+        state.forgotten + state.released_rows.len() as u64
+    }
+
+    /// Whether somebody has given back the row after there were `count` of them, or could have.
+    pub fn is_released_since(&self, key: Key, count: u64) -> bool {
+        let state = lock(&self.state);
+        match count.checked_sub(state.forgotten) {
+            Some(first) => state
+                .released_rows
+                .iter()
+                .skip(first as usize)
+                .any(|k| *k == key),
+            None => true,
+        }
+    }
+
+    /// How many rows of the table somebody has.
+    pub fn rows_of(&self, table: TableNumber) -> usize {
+        lock(&self.state).rows.get(&table).copied().unwrap_or(0)
+    }
+
     /// Returns `false` if the owner doesn't have it.
     fn release(&self, owner: Owner, given: Lock) -> bool {
         let mut state = lock(&self.state);
@@ -230,7 +335,15 @@ impl Advisory {
         }
         all.swap_remove(index);
         if all.is_empty() {
-            state.held.remove(&given.key);
+            state.forget(given.key);
+        }
+        if let Key::Row(..) = given.key {
+            state.released_rows.push_back(given.key);
+            if state.released_rows.len() > MAX_RELEASED {
+                state.released_rows.pop_front();
+                state.forgotten += 1;
+            }
+            return true;
         }
         state.count -= 1;
         state.wake(given.key);
@@ -424,6 +537,39 @@ impl Locks {
             own.new.push(Taken { lock: wanted, at });
         }
         Ok(true)
+    }
+
+    /// Notes that the transaction needs a row, unless somebody else does.
+    pub fn note_row(&self, key: Key, is_shared: bool) -> Noted {
+        let wanted = Lock { key, is_shared };
+        let mut state = lock(&self.db.advisory.state);
+        let held = state.held.get(&key).map_or(&[][..], |held| held);
+        let mut had = false;
+        for Held { owner, lock, .. } in held {
+            if *owner != self.owner && lock.conflicts(wanted) {
+                return Noted::Taken;
+            }
+            had |= *owner == self.owner && (is_shared || !lock.is_shared);
+        }
+        if had {
+            return Noted::Before;
+        }
+        let taken = state.take(self.owner, wanted);
+        debug_assert!(taken.is_ok());
+        drop(state);
+        lock(&self.own).of_transaction.push(wanted);
+        Noted::Now
+    }
+
+    /// The same for a row that the transaction has changed.
+    pub fn note_change(&self, key: &RowKey) {
+        if lock(&self.own).of_transaction.len() < MAX_CHANGED {
+            self.note_row(Key::of_row(key), false);
+        }
+    }
+
+    pub fn owner(&self) -> Owner {
+        self.owner
     }
 
     /// What was taken until now doesn't belong to the next statement.

@@ -45,11 +45,21 @@ pub(super) fn plan_create_index(
     let has_more = *r#async
         || !include.is_empty()
         || nulls_distinct.is_some()
-        || !with.is_empty()
         || !index_options.is_empty()
         || !alter_options.is_empty();
     if has_more {
         return Err(super::unsupported_clause(create));
+    }
+    for option in with {
+        let ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Eq,
+            right,
+        } = option
+        else {
+            return Err(super::unsupported_clause(create));
+        };
+        super::create_table::check_storage_option(&left.to_string(), right)?;
     }
     let name = match name {
         Some(name) => {

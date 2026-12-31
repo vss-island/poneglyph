@@ -1,13 +1,19 @@
 //! The clients of a server, so that one connection can end what another one does.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::Notify;
 
+use super::advisory::Owner;
+use super::channels::Mailbox;
 use super::interrupt::{Interrupt, Reason};
 use super::rights::Role;
+use super::session::Status;
+use crate::actor::now;
+use crate::numbers::Time;
 
 /// The clients that have signed in, by the numbers that they know themselves by.
 #[derive(Default)]
@@ -26,9 +32,13 @@ pub(crate) struct Client {
     number: OnceLock<i32>,
     /// The one that it has signed in as.
     user: OnceLock<Role>,
+    /// Where it is, and when it came.
+    address: OnceLock<(SocketAddr, Time)>,
+    owner: OnceLock<Owner>,
     now: Mutex<Now>,
     is_terminated: AtomicBool,
     terminated: Notify,
+    pub mailbox: Mailbox,
 }
 
 #[derive(Default)]
@@ -39,6 +49,36 @@ struct Now {
     reason: Option<Reason>,
     /// The last one, which can have ended.
     statement: Option<Interrupt>,
+    /// The beginning of the text of the last one.
+    query: String,
+    query_at: Option<Time>,
+    /// Since when the client can send the next one.
+    idle_at: Option<Time>,
+    /// When its transaction began, if it is in one.
+    transaction_at: Option<Time>,
+    /// Whether that has failed.
+    has_failed: bool,
+    /// What it says that it is.
+    application: String,
+}
+
+/// More bytes of a statement than this aren't kept.
+const MAX_QUERY: usize = 1024;
+
+/// What `pg_stat_activity` says about a client.
+pub(crate) struct Activity {
+    pub number: i32,
+    pub user: Option<Role>,
+    pub address: Option<SocketAddr>,
+    pub began_at: Option<Time>,
+    pub state: &'static str,
+    pub query: String,
+    pub query_at: Option<Time>,
+    pub changed_at: Option<Time>,
+    pub transaction_at: Option<Time>,
+    pub application: String,
+    /// Whose advisory locks are its own.
+    pub owner: Option<Owner>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -46,6 +86,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Clients {
+    /// What all of them do, by their numbers.
+    pub fn activities(&self) -> Vec<Activity> {
+        let clients: Vec<_> = lock(&self.0).values().map(|e| e.client.clone()).collect();
+        let mut all: Vec<_> = clients.iter().filter_map(|c| c.activity()).collect();
+        all.sort_by_key(|activity| activity.number);
+        all
+    }
+
     pub fn enter(&self, number: i32, key: Vec<u8>, user: Role, client: Arc<Client>) {
         let _ = client.number.set(number);
         let _ = client.user.set(user);
@@ -90,9 +138,67 @@ impl Client {
         lock(&self.now).is_busy = true;
     }
 
-    /// It has got the answer, so there is nothing to cancel any more.
-    pub fn end(&self) {
+    /// What the server calls it, or 0 without a server.
+    pub fn number(&self) -> i32 {
+        self.number.get().copied().unwrap_or(0)
+    }
+
+    pub fn has_locks_of(&self, owner: Owner) {
+        let _ = self.owner.set(owner);
+    }
+
+    /// It has come from there.
+    pub fn is_at(&self, address: SocketAddr) {
+        let _ = self.address.set((address, now()));
+    }
+
+    /// The statement that it runs now.
+    pub fn runs(&self, query: &str) {
+        let at = now();
         let mut now = lock(&self.now);
+        now.query.clear();
+        let end = query.floor_char_boundary(MAX_QUERY);
+        now.query.push_str(&query[..end]);
+        now.query_at = Some(at);
+        now.transaction_at.get_or_insert(at);
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        let now = lock(&self.now);
+        let (address, began_at) = self.address.get().copied().unzip();
+        Some(Activity {
+            number: *self.number.get()?,
+            user: self.user.get().copied(),
+            address,
+            began_at,
+            state: match (now.is_busy, now.transaction_at) {
+                (true, _) => "active",
+                (false, None) => "idle",
+                (false, Some(_)) if now.has_failed => "idle in transaction (aborted)",
+                (false, Some(_)) => "idle in transaction",
+            },
+            query: now.query.clone(),
+            query_at: now.query_at,
+            changed_at: if now.is_busy {
+                now.query_at
+            } else {
+                now.idle_at
+            },
+            transaction_at: now.transaction_at,
+            application: now.application.clone(),
+            owner: self.owner.get().copied(),
+        })
+    }
+
+    /// It has got the answer, so there is nothing to cancel any more. Its transaction can go on.
+    pub fn end(&self, status: Status) {
+        let at = now();
+        let mut now = lock(&self.now);
+        now.idle_at = Some(at);
+        now.has_failed = status == Status::Failed;
+        if status == Status::Idle {
+            now.transaction_at = None;
+        }
         now.is_busy = false;
         now.reason = now.reason.filter(|reason| *reason == Reason::Terminated);
     }
@@ -124,8 +230,11 @@ impl Client {
     }
 
     /// A statement begins, which can have to end at `deadline`.
-    pub fn start(&self, deadline: Option<std::time::Instant>) -> Interrupt {
+    pub fn start(&self, deadline: Option<std::time::Instant>, application: &str) -> Interrupt {
         let mut now = lock(&self.now);
+        if now.application != application {
+            now.application = application.into();
+        }
         let reason = now.reason;
         match &mut now.statement {
             Some(statement) => {
@@ -149,7 +258,7 @@ mod tests {
         // Nothing runs.
         clients.cancel(7, &[1, 2]);
         client.begin();
-        let first = client.start(None);
+        let first = client.start(None, "");
         assert!(first.check().is_ok());
         clients.cancel(7, &[1, 3]);
         clients.cancel(8, &[1, 2]);
@@ -157,18 +266,18 @@ mod tests {
         clients.cancel(7, &[1, 2]);
         assert!(first.check().is_err());
         // The rest of a script goes too, but not what comes afterwards.
-        assert!(client.start(None).check().is_err());
-        client.end();
+        assert!(client.start(None, "").check().is_err());
+        client.end(Status::Idle);
         client.begin();
-        assert!(client.start(None).check().is_ok());
-        client.end();
+        assert!(client.start(None, "").check().is_ok());
+        client.end(Status::Idle);
 
         assert!(!clients.interrupt(8, Reason::Terminated));
         assert!(!clients.interrupt(i64::MAX, Reason::Terminated));
         assert!(clients.interrupt(7, Reason::Terminated));
         client.begin();
-        client.end();
-        assert!(client.is_terminated() && client.start(None).check().is_err());
+        client.end(Status::Idle);
+        assert!(client.is_terminated() && client.start(None, "").check().is_err());
         futures::executor::block_on(client.terminated());
         clients.leave(&client);
         assert!(!clients.interrupt(7, Reason::Canceled));

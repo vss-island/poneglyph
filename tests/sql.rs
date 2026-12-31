@@ -485,14 +485,13 @@ async fn what_is_not_supported_is_refused() {
     for sql in [
         "SELECT (a, 1) FROM t",
         "WITH RECURSIVE x AS (SELECT * FROM y), y AS (SELECT 1) SELECT * FROM x",
-        "SELECT * FROM t FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t LIMIT (SELECT 1) FOR UPDATE SKIP LOCKED",
         "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
-        "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
+        "SELECT * FROM t FETCH FIRST 1 ROWS WITH TIES",
         "SELECT count(DISTINCT b) OVER () FROM t",
         "SELECT array_agg(b) OVER () FROM t",
         "SELECT row_number() OVER (ORDER BY unnest(ARRAY[a])) FROM t",
-        "SELECT * INTO u FROM t",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (VALUES (2, 'y'))",
         "CREATE TABLE u (a int PRIMARY KEY, b time with time zone)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
@@ -504,7 +503,6 @@ async fn what_is_not_supported_is_refused() {
         "INSERT INTO t (other.a) VALUES (1)",
         "SET TIME ZONE 'Asia/Kolkata'",
         "COPY t FROM '/tmp/file'",
-        "LISTEN x",
     ] {
         assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
     }

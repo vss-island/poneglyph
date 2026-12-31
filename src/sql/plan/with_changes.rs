@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
-use super::query::{Untyped, plan_query};
+use super::locks::about_inner_lock;
+use super::query::{Untyped, plan_for_update, plan_query};
 use super::with::{changes_rows, check_name, count_uses, plan_one, uses};
 use super::{
     Derived, Kept, Named, Plan, Reader, Select, Tables, With, plan_write, unsupported_clause,
@@ -25,10 +26,15 @@ pub(crate) struct WithChanges {
     pub is_merge: bool,
 }
 
+/// Whether a query in `WITH` is a part of its own, because it changes rows or keeps others from changing them.
+fn is_part(query: &ast::Query) -> bool {
+    changes_rows(query) || !query.locks.is_empty()
+}
+
 /// Whether a statement is for [`plan_with_changes`].
 pub(super) fn has_changes(query: &ast::Query) -> bool {
     let with = query.with.iter().flat_map(|with| &with.cte_tables);
-    with.into_iter().any(|cte| changes_rows(&cte.query))
+    with.into_iter().any(|cte| is_part(&cte.query))
 }
 
 pub(super) fn plan_with_changes(
@@ -46,8 +52,12 @@ pub(super) fn plan_with_changes(
     let all_uses = count_uses(&with, |name| uses(&rest, name));
     for (index, (cte, count)) in with.cte_tables.iter().zip(all_uses).enumerate() {
         let (name, names) = check_name(&with, index)?;
-        let (named, plan) = if changes_rows(&cte.query) {
-            let plan = plan_changing(&cte.query, &tables, params)?;
+        let (named, plan) = if is_part(&cte.query) {
+            let plan = match changes_rows(&cte.query) {
+                true => plan_changing(&cte.query, &tables, params)?,
+                false => plan_for_update(&cte.query, &tables, params)
+                    .map_err(|e| about_inner_lock(&name, e))?,
+            };
             let columns = plan.columns();
             let has_rows = columns.is_some();
             // Only to name the columns.
@@ -88,8 +98,7 @@ pub(super) fn plan_with_changes(
         select.show_names();
         Plan::Select(Arc::new(select))
     } else {
-        let what = "FOR UPDATE after a WITH that changes rows";
-        return Err(SqlError::unsupported(what));
+        plan_for_update(&rest, &tables, params)?
     };
     if is_merge {
         for plan in parts.iter_mut().map(|(_, plan)| plan).chain([&mut last]) {
@@ -191,6 +200,7 @@ impl Plan {
         let mut plan = self.clone();
         match &mut plan {
             Self::Select(select) => fill(Arc::make_mut(select)),
+            Self::SelectForUpdate(select) => fill(&mut Arc::make_mut(select).rows),
             Self::Insert(insert) => fill(&mut Arc::make_mut(insert).query),
             Self::Change(change) => fill(&mut Arc::make_mut(change).rows),
             _ => {}

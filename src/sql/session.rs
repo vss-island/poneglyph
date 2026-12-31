@@ -17,11 +17,12 @@ use tokio::task::block_in_place;
 
 use super::about::About;
 use super::addition::load_row;
-use super::advisory;
+use super::advisory::{self, Noted};
 use super::catalog::{
     self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Table, encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
+use super::channels::{Event, Listening};
 use super::clients::Client;
 use super::copy::CopyFormat;
 use super::enums::{self, type_exists};
@@ -34,14 +35,14 @@ use super::name::Name;
 use super::needs::{self, Need};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
-    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnCommit, OnConflict, Only,
+    IfTaken, IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnCommit, OnConflict, Only,
     OutputColumn, Plan, Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked,
     plan,
 };
 use super::rights::{Kind, Rights, Role};
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers, Sequence};
-use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, no_setting};
+use super::settings::{IS_READ_ONLY, IS_SUPERUSER, SESSION_USER, Settings, no_setting};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
 use super::undo::{Groups, Undo};
@@ -74,6 +75,8 @@ pub(super) use temporary::TakenSchemas;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
+/// How often a query with `SKIP LOCKED` or `NOWAIT` reads the rows, until nobody has changed them since.
+const MAX_TRIES_FOR_ROWS: usize = 20;
 /// How many rows a transaction must have changed to be worth a thread that frees what is known about them.
 const MIN_LEFT: usize = 10_000;
 /// How often to look at the old rows for a new constraint while others keep altering the table.
@@ -94,6 +97,7 @@ pub(crate) struct Session {
     has_guessed: bool,
     numbers: Arc<Numbers>,
     _locks: advisory::OfSession,
+    _listening: Listening,
     /// Those of `PREPARE`, by their names.
     named: HashMap<String, Arc<Prepared>>,
     /// Those that no transaction ends.
@@ -223,6 +227,8 @@ struct Savepoint {
     cursors: usize,
     /// How many advisory locks it had.
     locks: usize,
+    /// How much it had said, see [`Events`](super::channels::Events).
+    events: usize,
     /// See [`Open::state`].
     #[cfg(test)]
     state: String,
@@ -516,7 +522,7 @@ impl Open {
             savepoints: Vec::new(),
             implicit,
             failed: false,
-            read_only: false,
+            read_only: numbers.begins_read_only(),
             has_begun: false,
             started_at: Value::from_time(now()),
             writes: Writes::default(),
@@ -591,6 +597,7 @@ impl Open {
             on_commit: self.on_commit.mark(),
             cursors: self.cursors.mark(),
             locks: self.locks.0.locks.mark().of_transaction,
+            events: self.locks.0.events.len(),
             #[cfg(test)]
             state: self.state(),
         };
@@ -681,6 +688,7 @@ impl Open {
         self.on_commit.go_back(to.on_commit);
         self.cursors.go_back(to.cursors);
         self.locks.0.locks.keep_of_transaction(to.locks);
+        self.locks.0.events.go_back(to.events);
         self.parts = None;
         self.followed.clear();
         #[cfg(test)]
@@ -695,6 +703,7 @@ impl Session {
         let numbers = Arc::new(Numbers::new(db.clone()));
         Self {
             _locks: advisory::OfSession(numbers.clone()),
+            _listening: Listening(numbers.clone()),
             numbers,
             db,
             transaction: None,
@@ -736,6 +745,14 @@ impl Session {
         self.neighbours.as_ref().is_none_or(|all| count(all) <= 2)
     }
 
+    /// Whether the transaction can only read, or the statement if there is none.
+    fn is_read_only(&self) -> bool {
+        match &self.transaction {
+            Some(open) => open.read_only,
+            None => self.settings.is_read_only(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         match &self.transaction {
             None => Status::Idle,
@@ -756,6 +773,7 @@ impl Session {
 
     pub fn set_client_number(&self, number: i32) {
         self.numbers.set_client(number);
+        self.client.has_locks_of(self.numbers.locks.owner());
     }
 
     /// Must be called after an error that did not come from this session.
@@ -943,8 +961,11 @@ impl Session {
 
     /// For something that begins now, and has as much time as a statement.
     fn start_interrupt(&self) -> Interrupt {
-        let limit = self.settings().timeout("statement_timeout");
-        self.client.start(limit.map(|limit| Instant::now() + limit))
+        let settings = self.settings();
+        let limit = settings.timeout("statement_timeout");
+        let application = settings.get_set("application_name").unwrap_or_default();
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        self.client.start(deadline, application)
     }
 
     /// The types of parameters, with the labels that they have now.
@@ -1124,6 +1145,10 @@ impl Session {
         if interrupt::is_in_statement() {
             return self.run_part(prepared, params).await;
         }
+        if self.transaction.is_none() {
+            // Of a transaction that has failed.
+            self.numbers.events.go_back(0);
+        }
         // Not in each part, which may need what another one has set.
         let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
         self.numbers.show_settings(now, afterwards);
@@ -1143,6 +1168,12 @@ impl Session {
             interrupt::with(interrupt, statement).await
         };
         self.numbers.locks.end_statement(self.transaction.is_none());
+        if self.transaction.is_none() {
+            match &result {
+                Ok(_) => self.publish(),
+                Err(_) => self.numbers.events.go_back(0),
+            }
+        }
         result
     }
 
@@ -1187,7 +1218,7 @@ impl Session {
         }
         let alone = self.transaction.is_none();
         let started = Instant::now();
-        let locks = self.numbers.locks.mark();
+        let (locks, events) = (self.numbers.locks.mark(), self.numbers.events.len());
         loop {
             self.renew_rights();
             // It can be older than the last change of a table.
@@ -1278,6 +1309,7 @@ impl Session {
             }
             self.transaction = None;
             self.numbers.locks.go_back(locks);
+            self.numbers.events.go_back(events);
         }
     }
 
@@ -1352,7 +1384,7 @@ impl Session {
 
     async fn run_plan(&mut self, plan: &Plan, params: &[Value]) -> Result<Outcome, SqlError> {
         let failed = self.status() == Status::Failed;
-        let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
+        let is_read_only = self.is_read_only();
         self.numbers.set_read_only(is_read_only);
         let as_of = self.transaction.as_ref().and_then(|t| t.own.as_of.as_ref());
         self.numbers.set_as_of(as_of.map(|pin| pin.time()));
@@ -1367,22 +1399,29 @@ impl Session {
         }
         match plan {
             Plan::Begin(modes) => {
+                let open = self.transaction.as_ref();
+                let is_new = open.is_none_or(|open| open.implicit && !open.has_begun);
                 // Like Postgres, BEGIN in a transaction does nothing.
                 let open = self
                     .transaction
                     .get_or_insert_with(|| Open::new(false, &self.numbers));
                 open.implicit = false;
-                open.read_only |= modes.read_only == Some(true);
+                open.read_only = match modes.read_only {
+                    Some(read_only) if is_new => read_only,
+                    given => open.read_only || given == Some(true),
+                };
                 self.set_isolation(modes)?;
                 Ok(Outcome::Done("BEGIN"))
             }
             Plan::Rollback => {
                 self.transaction = None;
+                self.numbers.events.go_back(0);
                 Ok(Outcome::Done("ROLLBACK"))
             }
             // A failed transaction can't be committed, and the answer has to say so.
             Plan::Commit if failed => {
                 self.transaction = None;
+                self.numbers.events.go_back(0);
                 Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Commit => {
@@ -1404,6 +1443,18 @@ impl Session {
                 Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
+            Plan::Say(event) => {
+                let tag = match event {
+                    Event::Listen(_) => "LISTEN",
+                    Event::Unlisten(_) | Event::UnlistenAll => "UNLISTEN",
+                    Event::Notify(_) => "NOTIFY",
+                };
+                if tag != "UNLISTEN" {
+                    self.numbers.check_channels()?;
+                }
+                self.numbers.events.add(event.clone())?;
+                Ok(Outcome::Done(tag))
+            }
             Plan::Prepare(name, prepared) => self.keep_prepared(name, prepared),
             Plan::Execute(execute) => self.execute_prepared(execute, params).await,
             Plan::Deallocate(name) => {
@@ -1419,6 +1470,7 @@ impl Session {
                 self.set_role(true, None, false)?;
                 self.set(&SetChange::All, false)?;
                 self.numbers.locks.release_session();
+                self.numbers.events.add(Event::UnlistenAll)?;
                 self.discard_temporary().await?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
@@ -1489,7 +1541,7 @@ impl Session {
             Plan::Show(name) => {
                 let own;
                 let value = match name.as_str() {
-                    SESSION_USER | IS_SUPERUSER => {
+                    SESSION_USER | IS_SUPERUSER | IS_READ_ONLY => {
                         own = self.numbers.shown_role(name);
                         &own
                     }
@@ -1676,7 +1728,7 @@ impl Session {
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         self.check_writable_to(&select.table, "SELECT FOR UPDATE")?;
         self.check_all_readable(&select.rows)?;
-        let mut rows = self.select(&select.rows, params).await?;
+        let mut rows = self.rows_for_update(select, params).await?;
         for row in &mut rows {
             let hidden = row.split_off(select.columns.len());
             // A statement by itself has nothing to protect.
@@ -1685,6 +1737,87 @@ impl Session {
             }
         }
         Ok(rows)
+    }
+
+    /// The rows of [`Self::select_for_update`], and what is hidden behind them. Others who don't want to wait for them
+    /// know about them until the end of the transaction.
+    async fn rows_for_update(
+        &mut self,
+        select: &SelectForUpdate,
+        params: &[Value],
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let SelectForUpdate { table, taken, .. } = select;
+        let locks = &self.numbers.clone().locks;
+        let hidden = select.columns.len();
+        if *taken == IfTaken::Shown {
+            let rows = self.select(&select.rows, params).await?;
+            if self.transaction.is_some() {
+                for row in &rows {
+                    let key = advisory::Key::of_row(&table.key_among(&row[hidden..]));
+                    locks.note_row(key, select.is_shared);
+                }
+            }
+            return Ok(rows);
+        }
+        let mut read = select.rows.clone();
+        let mut bounds = (0, None);
+        if *taken == IfTaken::Skipped {
+            let own = self.transaction.as_ref().map(Open::before);
+            let nothing = self.nothing();
+            let own = own.unwrap_or(&nothing);
+            bounds = select::bounds_of(&self.db, &read, params, &self.now(), own)?;
+            read.offset = None;
+        }
+        let (offset, limit) = bounds;
+        let needed = limit.map(|limit| limit.saturating_add(offset));
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let released = self.db.advisory.released_rows();
+            let others = self.db.advisory.rows_of(table.number);
+            let asked = needed.map(|needed| match needed {
+                0 => 0,
+                // Those of others can come first.
+                needed => needed.saturating_add(others),
+            });
+            if let Some(asked) = asked {
+                let asked = i64::try_from(asked).unwrap_or(i64::MAX);
+                read.limit = Some(Expr::Const(Value::Int(asked)));
+            }
+            let rows = self.select(&read, params).await?;
+            let is_all = asked.is_none_or(|asked| rows.len() < asked);
+            let mut found = Vec::new();
+            let mut is_old = false;
+            for row in rows {
+                if needed == Some(found.len()) {
+                    break;
+                }
+                let key = advisory::Key::of_row(&table.key_among(&row[hidden..]));
+                match locks.note_row(key, select.is_shared) {
+                    // Whoever had it may have changed it after this has read it.
+                    Noted::Now => is_old |= self.db.advisory.is_released_since(key, released),
+                    Noted::Before => {}
+                    Noted::Taken if *taken == IfTaken::Skipped => continue,
+                    Noted::Taken => {
+                        let table = table.name.plain();
+                        let message =
+                            format!("could not obtain lock on row in relation \"{table}\"");
+                        return Err(SqlError::new(code::LOCK_NOT_AVAILABLE, message));
+                    }
+                }
+                found.push(row);
+            }
+            let is_short = !is_all && needed.is_some_and(|needed| found.len() < needed);
+            let open = self.transaction.as_ref();
+            let reads_newest = open.is_none_or(|open| open.own.as_of.is_none());
+            // Nobody else can take the rows that it has now, so another try mostly finds the same ones. If not, the commit
+            // still finds out what has changed.
+            if (is_short || is_old && reads_newest) && tries < MAX_TRIES_FOR_ROWS {
+                continue;
+            }
+            found.drain(..offset.min(found.len()));
+            return Ok(found);
+        }
     }
 
     /// Fails if the transaction has altered a table, because the shards can only use the old one until the commit.
@@ -1752,7 +1885,7 @@ impl Session {
     }
 
     fn check_writable(&self, what: &str) -> Result<(), SqlError> {
-        if self.transaction.as_ref().is_some_and(|t| t.read_only) {
+        if self.is_read_only() {
             let message = format!("cannot execute {what} in a read-only transaction");
             return Err(SqlError::new(code::READ_ONLY, message));
         }
@@ -2571,7 +2704,20 @@ impl Session {
     }
 
     /// Ends the transaction and makes its writes.
+    /// Everybody can know now what the transaction has said.
+    fn publish(&self) {
+        let events = self.numbers.events.take();
+        let owner = self.numbers.locks.owner();
+        self.db.channels.publish(owner, &self.client, events);
+    }
+
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
+        let receipt = self.commit_and_clear().await?;
+        self.publish();
+        Ok(receipt)
+    }
+
+    async fn commit_and_clear(&mut self) -> Result<CommitReceipt, SqlError> {
         let Some(on_commit) = self.on_commit_afterwards() else {
             return self.commit_writes().await;
         };
@@ -2866,10 +3012,7 @@ impl Open {
             return Ok(());
         };
         let version = Time::new(version as u64);
-        let mut values = vec![Value::Null; table.columns.len()];
-        for (index, value) in table.key.iter().zip(hidden) {
-            values[*index] = value;
-        }
+        let values = table.with_key(&hidden);
         let key = table.row_key(&values);
         let source = Source::Row(table.clone(), values.into());
         let row = FixedRow { version, source };
@@ -3944,6 +4087,9 @@ impl Open {
                 keys.push((key.clone(), values));
             }
             let mut source = Source::Row(table.clone(), old.into());
+            if !self.implicit {
+                self.locks.0.locks.note_change(&key);
+            }
             if let (Some((_, step, number)), Some(work)) = (step, work) {
                 let change = NewChange {
                     value: &value,

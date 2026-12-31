@@ -11,6 +11,7 @@ mod advisory;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;
+pub(crate) mod channels;
 pub(crate) mod clients;
 pub(crate) mod copy;
 mod encoding;
@@ -96,6 +97,7 @@ pub struct Database {
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
     advisory: advisory::Advisory,
+    channels: channels::Channels,
     /// Those of a server.
     pub(crate) clients: clients::Clients,
 }
@@ -182,6 +184,7 @@ impl Database {
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
             advisory: advisory::Advisory::default(),
+            channels: channels::Channels::default(),
             clients: clients::Clients::default(),
         })
     }

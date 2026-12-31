@@ -248,7 +248,7 @@ pub(super) fn can_repeat(statements: &[Sql]) -> bool {
             let name = function.name.0.last().and_then(|part| part.as_ident());
             name.is_none_or(|name| {
                 let name = name.value.to_ascii_lowercase();
-                name == "setval" || name.contains("advisory")
+                ["setval", "pg_notify"].contains(&name.as_str()) || name.contains("advisory")
             })
         }
         _ => false,

@@ -7,7 +7,7 @@ use super::parse::CONSTRAINTS;
 use crate::numbers::Time;
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
-use crate::sql::settings::{ROLE, SESSION_USER, checked};
+use crate::sql::settings::{FIRST_READ_ONLY, ROLE, SESSION_USER, checked};
 use crate::sql::system::quoted;
 
 /// What a `SET` or `RESET` changes.
@@ -93,28 +93,23 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             session,
         } => {
             let modes = transaction_modes(modes)?;
-            return match (session, modes) {
-                (false, modes) => Ok(Plan::SetTransaction(modes)),
-                (
-                    true,
-                    Modes {
-                        read_only: Some(true),
-                        ..
-                    },
-                ) => Err(SqlError::unsupported(set)),
-                (
-                    true,
-                    Modes {
-                        isolation: Some(level),
-                        ..
-                    },
-                ) => Ok(Plan::Set {
-                    tag: "SET",
-                    change: SetChange::One(FIRST_ISOLATION.into(), Some(level)),
-                    is_local: false,
-                }),
-                (true, _) => Ok(Plan::Accepted("SET")),
+            if !session {
+                return Ok(Plan::SetTransaction(modes));
+            }
+            let change = match (modes.isolation, modes.read_only) {
+                (Some(_), Some(_)) => return Err(SqlError::unsupported(set)),
+                (Some(level), None) => SetChange::One(FIRST_ISOLATION.into(), Some(level)),
+                (None, Some(read_only)) => {
+                    let value = if read_only { "on" } else { "off" };
+                    SetChange::One(FIRST_READ_ONLY.into(), Some(value.into()))
+                }
+                (None, None) => return Ok(Plan::Accepted("SET")),
             };
+            return Ok(Plan::Set {
+                tag: "SET",
+                change,
+                is_local: false,
+            });
         }
         _ => return Err(SqlError::unsupported(set)),
     };

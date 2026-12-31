@@ -94,7 +94,6 @@ pub(crate) enum Scope {
     /// The same for a single row.
     RowAt(RowKey, Time),
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
-    #[cfg(test)]
     Unsettled,
 }
 

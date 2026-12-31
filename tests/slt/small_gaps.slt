@@ -1,0 +1,240 @@
+# FETCH FIRST, SELECT INTO, names for the columns of a table, ON CONFLICT ON CONSTRAINT and settings for transactions that only read.
+
+statement ok
+CREATE TABLE r (id int PRIMARY KEY, n int, m int)
+
+statement ok
+INSERT INTO r SELECT i, i % 3, i % 5 FROM generate_series(1, 20) AS i
+
+query I
+SELECT id FROM r ORDER BY id FETCH FIRST 3 ROWS ONLY
+----
+1
+2
+3
+
+query I
+SELECT id FROM r ORDER BY id FETCH NEXT ROW ONLY
+----
+1
+
+query I
+SELECT id FROM r ORDER BY id OFFSET 4 ROWS FETCH NEXT 2 ROWS ONLY
+----
+5
+6
+
+query I
+SELECT id FROM r ORDER BY id FETCH FIRST 2 ROWS ONLY OFFSET 4
+----
+5
+6
+
+query II
+SELECT (SELECT id FROM r ORDER BY id DESC FETCH FIRST ROW ONLY), count(*) FROM r
+----
+20 20
+
+statement ok
+SELECT id INTO r2 FROM r WHERE id < 4
+
+query I
+SELECT * FROM r2 ORDER BY 1
+----
+1
+2
+3
+
+statement ok
+SELECT id INTO TEMP r3 FROM r WHERE id < 3 UNION SELECT 100
+
+query I
+SELECT * FROM r3 ORDER BY 1
+----
+1
+2
+100
+
+statement ok
+SELECT 1 AS a INTO TABLE r4
+
+query I
+SELECT * FROM r4
+----
+1
+
+query III
+SELECT * FROM r AS x (a, b) WHERE a = 7
+----
+7 1 2
+
+statement error (42703)
+SELECT x.a, x.m FROM r x (a) WHERE b = 7
+
+query II
+SELECT x.a, x.m FROM r x (a) JOIN r AS y (id2, n2) ON a = id2 WHERE n2 = 1 AND a < 8 ORDER BY 1
+----
+1 1
+4 4
+7 2
+
+statement error (42P10)
+SELECT * FROM r AS x (a, b, c, d)
+
+query I
+WITH w AS (SELECT 1 AS q) SELECT z.k FROM w AS z (k)
+----
+1
+
+statement ok
+INSERT INTO r VALUES (1, 0, 0) ON CONFLICT ON CONSTRAINT r_pkey DO NOTHING
+
+query III
+INSERT INTO r VALUES (1, 0, 0) ON CONFLICT ON CONSTRAINT r_pkey DO UPDATE SET n = 77 RETURNING *
+----
+1 77 1
+
+statement ok
+ALTER TABLE r ADD CONSTRAINT r_u UNIQUE (id, m)
+
+statement ok
+CREATE UNIQUE INDEX r_i ON r (id, n)
+
+statement ok
+INSERT INTO r VALUES (30, 0, 0) ON CONFLICT ON CONSTRAINT r_u DO NOTHING
+
+statement error (42704)
+INSERT INTO r VALUES (31, 0, 0) ON CONFLICT ON CONSTRAINT r_i DO NOTHING
+
+statement error (42704)
+INSERT INTO r VALUES (31, 0, 0) ON CONFLICT ON CONSTRAINT nope DO NOTHING
+
+statement ok
+CREATE TABLE r7 (a int)
+
+statement ok
+ALTER TABLE r7 ADD CONSTRAINT r7_k PRIMARY KEY (a)
+
+statement ok
+INSERT INTO r7 VALUES (1), (1) ON CONFLICT ON CONSTRAINT r7_k DO NOTHING
+
+query T
+SHOW transaction_read_only
+----
+off
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+query T
+SHOW default_transaction_read_only
+----
+on
+
+query T
+SHOW transaction_read_only
+----
+on
+
+query T
+SELECT current_setting('transaction_read_only')
+----
+on
+
+statement error (25006)
+INSERT INTO r7 VALUES (2)
+
+statement ok
+BEGIN
+
+statement error (25006)
+INSERT INTO r7 VALUES (2)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN READ WRITE
+
+statement ok
+INSERT INTO r7 VALUES (2)
+
+statement ok
+COMMIT
+
+statement ok
+SET default_transaction_read_only = off
+
+query T
+SHOW transaction_read_only
+----
+off
+
+statement ok
+BEGIN READ ONLY
+
+query T
+SHOW transaction_read_only
+----
+on
+
+statement ok
+ROLLBACK
+
+query T
+SHOW transaction_deferrable
+----
+off
+
+statement error (42P01)
+SELECT pg_relation_size('nope')
+
+statement error (22023)
+SELECT pg_relation_size('r', 'x')
+
+query TTTT
+SELECT pg_relation_size('r', 'fsm') >= 0, pg_table_size('r') >= 0, pg_total_relation_size('r') >= 0, pg_indexes_size('r') >= 0
+----
+t t t t
+
+query TTTTT
+SELECT pg_advisory_lock(5000000000), pg_advisory_lock(-1), pg_advisory_lock(7, 8), pg_advisory_lock_shared(5), pg_advisory_lock(5000000000)
+----
+"" "" "" "" ""
+
+query TTTITTTTT
+SELECT locktype, classid, objid, objsubid, mode, granted, fastpath, waitstart, pid = pg_backend_pid() FROM pg_locks WHERE locktype = 'advisory' ORDER BY 2, 3
+----
+advisory 0 5 1 ShareLock t f NULL t
+advisory 1 705032704 1 ExclusiveLock t f NULL t
+advisory 7 8 2 ExclusiveLock t f NULL t
+advisory 4294967295 4294967295 1 ExclusiveLock t f NULL t
+
+query T
+SELECT pg_advisory_unlock_all()
+----
+""
+
+statement ok
+SET application_name = 'here'
+
+statement ok
+RESET application_name
+
+statement ok
+DROP TABLE r, r2, r3, r4, r7
+
+statement ok
+CREATE TABLE ff (a int PRIMARY KEY) WITH (fillfactor = 70, autovacuum_enabled = false)
+
+statement error (22023)
+CREATE TABLE ff2 (a int PRIMARY KEY) WITH (fillfactor = 5)
+
+statement error (22023)
+CREATE TABLE ff2 (a int PRIMARY KEY) WITH (nothing = 5)
+
+statement ok
+CREATE INDEX ffi ON ff (a) WITH (fillfactor = 70)
+
+statement error (22023)
+CREATE INDEX ffi2 ON ff (a) WITH (fillfactor = 1)

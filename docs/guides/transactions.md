@@ -120,6 +120,7 @@ There are four ways to do it right. Take the first one that fits:
 
    Nobody waits for it, not even another `FOR UPDATE` for the same row. Instead, the `COMMIT` fails with 40001 if another transaction
    has changed or deleted a row that it returned. It says nothing about rows that it didn't find, so new ones can appear.
+   For a [queue of jobs](../sql/queries.md#job-queues), add `SKIP LOCKED`.
 4. **Use `SERIALIZABLE`,** if the decision also depends on rows that aren't there, or on too many to lock.
 
 ## Read everything as of one time

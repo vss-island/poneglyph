@@ -188,6 +188,209 @@ async fn many_clients_take_turns() {
     assert_eq!(rows[0][0], "160");
 }
 
+/// The first column of all rows.
+async fn numbers(client: &Client, sql: &str) -> Vec<String> {
+    let result = timeout(SOON, simple(client, sql)).await.expect(sql);
+    let (rows, _) = result.expect(sql);
+    rows.into_iter().map(|mut row| row.swap_remove(0)).collect()
+}
+
+const JOBS: &str = "CREATE TABLE jobs (id bigint PRIMARY KEY, state text NOT NULL DEFAULT 'new');
+    INSERT INTO jobs SELECT * FROM generate_series(1, 6)";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_locked_leaves_out_the_rows_of_others() {
+    let server = Server::start(2);
+    let (a, b, c) = tokio::join!(server.connect(), server.connect(), server.connect());
+    run(&a, JOBS).await;
+    let next = "SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED";
+    for client in [&a, &b, &c] {
+        run(client, "BEGIN").await;
+    }
+    assert_eq!(numbers(&a, next).await, ["1", "2"]);
+    // Its own rows are free for it.
+    assert_eq!(numbers(&a, next).await, ["1", "2"]);
+    assert_eq!(numbers(&b, next).await, ["3", "4"]);
+    let after_one = next.replace("LIMIT 2", "LIMIT 2 OFFSET 1");
+    assert_eq!(numbers(&c, &after_one).await, ["6"]);
+    // As in Postgres, that has also taken the row before them.
+    run(&b, "ROLLBACK").await;
+    assert_eq!(numbers(&b, next).await, ["3", "4"]);
+    run(&c, "ROLLBACK").await;
+    run(&a, "UPDATE jobs SET state = 'done' WHERE id <= 2; COMMIT").await;
+    assert_eq!(numbers(&a, next).await, ["3", "4"]);
+
+    // Without SKIP LOCKED and in other statements, the rows also count as taken.
+    run(&a, "BEGIN; SELECT * FROM jobs WHERE id = 3 FOR UPDATE; UPDATE jobs SET state = 'x' WHERE id = 4").await;
+    run(&a, "SAVEPOINT s; DELETE FROM jobs WHERE id = 5").await;
+    assert_eq!(numbers(&b, next).await, ["6"]);
+    run(&a, "ROLLBACK TO s").await;
+    assert_eq!(numbers(&b, next).await, ["5", "6"]);
+    let share = "SELECT id FROM jobs WHERE id < 5 ORDER BY id FOR SHARE SKIP LOCKED";
+    assert_eq!(numbers(&b, share).await, ["1", "2"]);
+    run(&b, "BEGIN").await;
+    assert_eq!(numbers(&b, share).await, ["1", "2"]);
+    assert_eq!(numbers(&c, share).await, ["1", "2"]);
+    let update = share.replace("SHARE", "UPDATE");
+    assert!(numbers(&c, &update).await.is_empty());
+
+    let no_wait = "SELECT id FROM jobs WHERE id = 3 FOR UPDATE NOWAIT";
+    assert_eq!(fails(&c, no_wait).await, "55P03");
+    drop(a);
+    let start = Instant::now();
+    while timeout(SOON, simple(&c, no_wait)).await.unwrap().is_err() {
+        assert!(start.elapsed() < SOON);
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        numbers(&c, "SELECT state FROM jobs WHERE id = 4").await,
+        ["new"]
+    );
+}
+
+/// Every job is done once, and nobody has to try again.
+async fn work(server: &Server, take: &'static str) {
+    let setup = server.connect().await;
+    run(&setup, JOBS).await;
+    run(
+        &setup,
+        "INSERT INTO jobs SELECT * FROM generate_series(7, 300)",
+    )
+    .await;
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let client = server.connect().await;
+        workers.spawn(async move {
+            let mut done = Vec::new();
+            loop {
+                let mut more = numbers(&client, take).await;
+                if more.is_empty() {
+                    return done;
+                }
+                if take.starts_with("BEGIN") {
+                    let ids = more.join(", ");
+                    run(
+                        &client,
+                        &format!("DELETE FROM jobs WHERE id IN ({ids}); COMMIT"),
+                    )
+                    .await;
+                }
+                done.append(&mut more);
+            }
+        });
+    }
+    let done = workers.join_all().await;
+    assert!(done.iter().filter(|done| !done.is_empty()).count() > 1);
+    let mut all: Vec<i64> = done.concat().iter().map(|id| id.parse().unwrap()).collect();
+    all.sort_unstable();
+    assert_eq!(all, (1..=300).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_share_a_queue() {
+    let (one, two) = (Server::start(2), Server::start(2));
+    tokio::join!(
+        work(
+            &one,
+            "BEGIN; SELECT id FROM jobs ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED"
+        ),
+        work(
+            &two,
+            "UPDATE jobs SET state = 'done' WHERE id = (SELECT id FROM jobs WHERE state = 'new'
+                ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id"
+        ),
+    );
+}
+
+/// A client, and what others tell it.
+async fn listener(
+    server: &Server,
+) -> (
+    Client,
+    tokio::sync::mpsc::UnboundedReceiver<(String, String, i32)>,
+) {
+    use std::future::poll_fn;
+    use tokio_postgres::AsyncMessage;
+    let config = format!(
+        "host=127.0.0.1 port={} user=poneglyph",
+        server.address.port()
+    );
+    let (client, mut connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let (send, heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = poll_fn(|context| connection.poll_message(context)).await {
+            if let AsyncMessage::Notification(n) = message {
+                let _ = send.send((n.channel().into(), n.payload().into(), n.process_id()));
+            }
+        }
+    });
+    (client, heard)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_listens_hears_what_others_have_committed() {
+    let server = Server::start(2);
+    let ((a, mut heard), (b, mut heard_b)) = tokio::join!(listener(&server), listener(&server));
+    let c = server.connect().await;
+    run(&a, "LISTEN jobs; LISTEN \"Other\"; CREATE TABLE t (n int)").await;
+    let number: i32 = numbers(&c, "SELECT pg_backend_pid()").await[0]
+        .parse()
+        .unwrap();
+    run(&c, "NOTIFY jobs, 'one'; NOTIFY nobody; NOTIFY JOBS").await;
+    run(&c, "SELECT pg_notify('Other', NULL)").await;
+    run(&c, "BEGIN; NOTIFY jobs, 'never'; ROLLBACK").await;
+    let part = "BEGIN; NOTIFY jobs, 'a'; SAVEPOINT s; NOTIFY jobs, 'b'; ROLLBACK TO s;
+        INSERT INTO t VALUES (1); NOTIFY jobs, 'c'; NOTIFY jobs, 'a'";
+    run(&c, part).await;
+    assert_eq!(fails(&c, "NOTIFY jobs; SELECT 1 / 0").await, "22012");
+    run(&c, "ROLLBACK").await;
+    run(&c, part).await;
+    // It hears nothing in a transaction, but afterwards.
+    run(&a, "BEGIN; SELECT 1").await;
+    run(&c, "COMMIT; NOTIFY jobs, 'end'").await;
+    for (channel, text) in [("jobs", "one"), ("jobs", ""), ("Other", "")] {
+        let said = timeout(SOON, heard.recv()).await.unwrap();
+        assert_eq!(said, Some((channel.into(), text.into(), number)));
+    }
+    assert!(timeout(A_MOMENT, heard.recv()).await.is_err());
+    run(&a, "COMMIT").await;
+    for text in ["a", "c", "end"] {
+        let (_, said, _) = timeout(SOON, heard.recv()).await.unwrap().unwrap();
+        assert_eq!(said, text);
+    }
+
+    // Only the commit begins or ends it, and whoever says something hears it too.
+    run(
+        &b,
+        "BEGIN; LISTEN jobs; ROLLBACK; BEGIN; LISTEN x; NOTIFY x, '1'; COMMIT",
+    )
+    .await;
+    run(&b, "BEGIN; UNLISTEN x; ROLLBACK").await;
+    assert_eq!(numbers(&b, "SELECT pg_listening_channels()").await, ["x"]);
+    run(&c, "NOTIFY jobs; NOTIFY x, '2'").await;
+    run(&b, "UNLISTEN *").await;
+    run(&c, "NOTIFY x, '3'").await;
+    let parts = [
+        "LISTEN x",
+        "DISCARD ALL",
+        "NOTIFY x, '4'",
+        "LISTEN x; NOTIFY x, '5'",
+    ];
+    for sql in parts {
+        run(&b, sql).await;
+    }
+    for text in ["1", "2", "5"] {
+        let (channel, said, _) = timeout(SOON, heard_b.recv()).await.unwrap().unwrap();
+        assert_eq!((&*channel, &*said), ("x", text));
+    }
+    let long = format!("NOTIFY x, '{}'", "x".repeat(8_000));
+    assert_eq!(fails(&b, &long).await, "22023");
+    drop((a, b));
+    run(&c, "NOTIFY x").await;
+}
+
 /// A statement runs again if somebody else has changed its rows meanwhile. What it does with locks counts only once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_that_runs_again_takes_each_lock_once() {

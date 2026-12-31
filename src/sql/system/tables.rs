@@ -221,6 +221,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         columns: "oid oid, lomowner oid, lomacl? text[]",
     },
     Definition {
+        name: "pg_locks",
+        oid: 12073,
+        is_view: true,
+        columns: "locktype? text, database? oid, relation? oid, page? int4, tuple? int2, virtualxid? text, \
+                  transactionid? oid, classid? oid, objid? oid, objsubid? int2, virtualtransaction? text, \
+                  pid? int4, mode? text, granted? bool, fastpath? bool, waitstart? timestamptz",
+    },
+    Definition {
         name: "pg_matviews",
         oid: 12038,
         is_view: true,
@@ -382,6 +390,16 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 3592,
         is_view: false,
         columns: "objoid oid, classoid oid, provider text, label text",
+    },
+    Definition {
+        name: "pg_stat_activity",
+        oid: 12222,
+        is_view: true,
+        columns: "datid? oid, datname? text, pid? int4, leader_pid? int4, usesysid? oid, usename? text, \
+                  application_name? text, client_addr? text, client_hostname? text, client_port? int4, \
+                  backend_start? timestamptz, xact_start? timestamptz, query_start? timestamptz, \
+                  state_change? timestamptz, wait_event_type? text, wait_event? text, state? text, \
+                  backend_xid? oid, backend_xmin? oid, query_id? int8, query? text, backend_type? text",
     },
     Definition {
         name: "pg_statistic_ext",

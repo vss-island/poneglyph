@@ -35,6 +35,7 @@ use grant::{plan_default_rights, plan_grant, plan_revoke};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
 pub(crate) use index::{IndexKey, is_call, key_names};
+use locks::without_inner_locks;
 use merge::plan_merge;
 pub(crate) use operation::{Operation, OperationKind, are_the_first_columns};
 pub(super) use parse::parse_expression;
@@ -74,6 +75,7 @@ use write::{plan_delete, plan_insert, plan_update};
 
 use super::bind::{Aggregate, cast, name_of, split_name};
 use super::catalog::{Catalog, Relation, Table, UniqueKind};
+use super::channels::{Event, Notice};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::name::{Name, TEMPORARY};
@@ -103,6 +105,7 @@ mod grant;
 mod group;
 mod index;
 mod like;
+mod locks;
 mod merge;
 mod operation;
 mod parse;
@@ -164,6 +167,8 @@ pub(crate) enum Plan {
     RollbackTo(String),
     /// Commands such as `SET` that are accepted and change nothing. Holds the command's name.
     Accepted(&'static str),
+    /// `LISTEN`, `UNLISTEN` and `NOTIFY`
+    Say(Event),
     SetTransaction(Modes),
     /// `SET TRANSACTION SNAPSHOT`, with what `pg_export_snapshot` returned.
     SetSnapshot(Time),
@@ -413,6 +418,19 @@ pub(crate) struct SelectForUpdate {
     /// After the columns that the client gets, its output has those of the primary key and the posting time.
     pub rows: Select,
     pub columns: Vec<OutputColumn>,
+    pub is_shared: bool,
+    pub taken: IfTaken,
+}
+
+/// What happens to a row that another transaction has changed or read with `FOR UPDATE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IfTaken {
+    /// It is returned. The commit fails if the other one changes it.
+    Shown,
+    /// `NOWAIT`
+    Fails,
+    /// `SKIP LOCKED`
+    Skipped,
 }
 
 /// A column of a result.
@@ -703,6 +721,24 @@ pub(crate) fn plan(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
+    let given = params.clone();
+    let result = plan_as_it_is(sql, catalog, params);
+    // Few statements have such a query, so this only looks for it now.
+    if let Err(e) = &result
+        && e.code == code::UNSUPPORTED
+        && let Some(other) = without_inner_locks(sql)
+    {
+        *params = given;
+        return plan_as_it_is(&other, catalog, params);
+    }
+    result
+}
+
+fn plan_as_it_is(
+    sql: &Sql,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
     // Their types can have got more labels since the client named them.
     for ty in params.iter_mut().flatten() {
         *ty = catalog.types.newest_of(*ty);
@@ -729,7 +765,7 @@ pub(crate) fn plan(
                 select.show_names();
                 Ok(Plan::Select(Arc::new(select)))
             }
-            _ => plan_for_update(query, catalog, params),
+            _ => plan_for_update(query, &Tables::new(catalog), params),
         },
         Sql::Merge(merge) => plan_merge(merge, None, catalog, params),
         Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {
@@ -824,8 +860,16 @@ pub(crate) fn plan(
             ast::CloseCursor::All => None,
             ast::CloseCursor::Specific { name } => Some(name_of(name)),
         })),
-        // There are no notifications, so this has nothing to do. Connection pools send it.
-        Sql::UNLISTEN { .. } => Ok(Plan::Accepted("UNLISTEN")),
+        Sql::LISTEN { channel } => Ok(Plan::Say(Event::Listen(name_of(channel).into()))),
+        Sql::UNLISTEN { channel } => Ok(Plan::Say(match channel.quote_style {
+            None if channel.value == "*" => Event::UnlistenAll,
+            _ => Event::Unlisten(name_of(channel).into()),
+        })),
+        Sql::NOTIFY { channel, payload } => {
+            let payload = payload.as_deref().unwrap_or_default();
+            let notice = Notice::new(&name_of(channel), payload)?;
+            Ok(Plan::Say(Event::Notify(notice)))
+        }
         Sql::ShowVariable { variable } => {
             let name: Vec<_> = variable.iter().map(name_of).collect();
             Ok(Plan::Show(match name.join(".").as_str() {

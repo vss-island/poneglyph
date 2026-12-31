@@ -7,6 +7,7 @@
 mod functions;
 mod information;
 mod roles;
+mod running;
 mod shown;
 mod tables;
 
@@ -15,7 +16,7 @@ use std::sync::{Arc, LazyLock};
 
 use sqlparser::ast::Expr;
 
-pub(crate) use functions::{CatalogFunction, Known, Privilege, split_names};
+pub(crate) use functions::{CatalogFunction, Known, Privilege, SizeOf, split_names};
 
 use super::USER;
 use super::about::Part;

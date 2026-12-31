@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::numbers::Time;
+use crate::numbers::{TableNumber, Time};
 use crate::shard::{ReadFn, Rest, Scope};
 use crate::sql::error::SqlError;
 use crate::sql::select::{PartResult, Running, Scan};
@@ -141,6 +141,41 @@ impl Ask for EndsBefore {
     }
 }
 
+/// About how many bytes a shard has of the rows and entries of these tables and indexes, or altogether.
+pub(crate) struct Size(pub Option<Vec<TableNumber>>);
+
+impl Ask for Size {
+    type Answer = u64;
+
+    fn scope(&self) -> Scope {
+        Scope::Unsettled
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
+    ) -> ReadFn {
+        Box::new(move |state, _| {
+            on_answer(match state {
+                Ok(state) => Ok(state.size_of(self.0.as_deref())),
+                Err(stopped) => Err(ReadFailure::Stopped(stopped)),
+            });
+            None
+        })
+    }
+
+    fn into_question(self) -> Result<Question, Self::Answer> {
+        Ok(Question::Size(self.0))
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        match answer {
+            Answer::Size(size) => Some(size),
+            _ => None,
+        }
+    }
+}
+
 /// A shard's part of a SELECT.
 impl Ask for Arc<Scan> {
     type Answer = Result<PartResult, SqlError>;
@@ -220,6 +255,7 @@ pub(crate) enum Question {
     Scan(Arc<Scan>),
     HoldsHaveEnded,
     EndsBefore(Time),
+    Size(Option<Vec<TableNumber>>),
 }
 
 /// Each variant answers the question with the same name.
@@ -229,6 +265,7 @@ pub(crate) enum Answer {
     Scan(Result<PartResult, SqlError>),
     HoldsHaveEnded,
     EndsBefore,
+    Size(u64),
 }
 
 #[cfg(test)]

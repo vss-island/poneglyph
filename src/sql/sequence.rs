@@ -18,20 +18,24 @@ use tokio::task::block_in_place;
 use super::about::About;
 use super::actor::Actor;
 use super::advisory::{Key, LockCall, Locks, Mark};
-use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
+use super::catalog::{Catalog, Column, DATABASE_NAME, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
+use super::channels::{Event, Events, Notice};
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
 use super::name::Name;
 use super::plan::{FIRST_ISOLATION, ISOLATION};
 use super::rights::{Kind, Rights, Role};
 use super::schema::SearchPath;
-use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
-use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
+use super::settings::{
+    IS_READ_ONLY, IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting,
+};
+use super::system::{CatalogFunction, SchemaTable, SizeOf, number_of, oid_of};
 use super::user::Users;
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
+use crate::question::Size;
 use crate::types::{Error, Reject, RowKey, Transaction, Version, Write};
 
 /// How many numbers a node takes at once from a sequence that is rarely used.
@@ -432,7 +436,7 @@ pub(crate) struct Numbers {
     path: Mutex<SearchPath>,
     /// The rights that count now, if the transaction has its own list of tables. That can have older ones.
     rights: Mutex<Option<Arc<Catalog>>>,
-    db: Arc<Database>,
+    pub db: Arc<Database>,
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
     is_read_only: AtomicBool,
@@ -441,6 +445,8 @@ pub(crate) struct Numbers {
     client: OnceLock<i32>,
     /// Those of `pg_advisory_lock`.
     pub locks: Locks,
+    /// What the transaction has said with `NOTIFY` and the like.
+    pub events: Events,
 }
 
 /// The settings of a connection as they are now.
@@ -476,7 +482,7 @@ struct OfSession {
 
 /// See [`Numbers::shown_settings`].
 #[derive(Clone)]
-pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>, Mark);
+pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>, (Mark, usize));
 
 /// See [`Numbers::last`].
 #[derive(Clone)]
@@ -522,6 +528,7 @@ impl Numbers {
             path: Mutex::default(),
             rights: Mutex::default(),
             locks: Locks::new(db.clone()),
+            events: Events::default(),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
@@ -542,11 +549,19 @@ impl Numbers {
     pub fn shown_settings(&self) -> ShownSettings {
         let shown = lock(&self.settings);
         let settings = (shown.settings.clone(), shown.afterwards.clone());
-        ShownSettings(settings, shown.changes.clone(), self.locks.mark())
+        ShownSettings(
+            settings,
+            shown.changes.clone(),
+            (self.locks.mark(), self.events.len()),
+        )
     }
 
-    pub fn show_again(&self, ShownSettings((now, afterwards), changes, locks): ShownSettings) {
+    pub fn show_again(
+        &self,
+        ShownSettings((now, afterwards), changes, (locks, events)): ShownSettings,
+    ) {
         self.locks.go_back(locks);
+        self.events.go_back(events);
         self.show_settings(now, afterwards);
         lock(&self.settings).changes = changes;
     }
@@ -554,6 +569,19 @@ impl Numbers {
     /// The transaction reads everything as of this, if that is always the same.
     pub fn set_as_of(&self, as_of: Option<Time>) {
         lock(&self.settings).as_of = as_of;
+    }
+
+    /// Two nodes don't hear each other.
+    pub fn check_channels(&self) -> Result<(), SqlError> {
+        match self.db.has_other_nodes() {
+            true => Err(SqlError::unsupported("LISTEN or NOTIFY in a cluster")),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether a transaction that begins now can only read, unless it says something else.
+    pub fn begins_read_only(&self) -> bool {
+        lock(&self.settings).settings.is_read_only()
     }
 
     pub fn path(&self) -> SearchPath {
@@ -600,10 +628,14 @@ impl Numbers {
         std::mem::take(&mut lock(&self.settings).changes)
     }
 
-    /// One of the settings that only show who the client is.
+    /// One of the settings that only show who the client is, or what the transaction can do.
     pub fn shown_role(&self, name: &str) -> String {
         match name {
             SESSION_USER => self.session_user().to_string(),
+            IS_READ_ONLY => match self.is_read_only.load(Ordering::Relaxed) {
+                true => "on".into(),
+                false => "off".into(),
+            },
             _ if self.actor().is_superuser() => "on".into(),
             _ => "off".into(),
         }
@@ -614,7 +646,7 @@ impl Numbers {
             return Err(SqlError::new("22004", "SET requires parameter name"));
         };
         let name = name.to_lowercase();
-        if [SESSION_USER, IS_SUPERUSER].contains(&name.as_str()) && rest.len() < 2 {
+        if [SESSION_USER, IS_SUPERUSER, IS_READ_ONLY].contains(&name.as_str()) && rest.len() < 2 {
             return Ok(Value::Text(self.shown_role(&name)));
         }
         let mut shown = lock(&self.settings);
@@ -786,7 +818,42 @@ impl Numbers {
         }
     }
 
-    /// Runs a function such as `nextval`. Only `set_config` can have a null as an argument.
+    /// `pg_table_size` and the like. `None` if there is no such table.
+    fn size_of(&self, of: SizeOf, catalog: &Catalog, args: &[Value]) -> Result<Value, SqlError> {
+        let numbers = match (of, args) {
+            (SizeOf::Database, [Value::Text(name)]) if name != DATABASE_NAME => {
+                let message = format!("database \"{name}\" does not exist");
+                return Err(SqlError::new("3D000", message));
+            }
+            (SizeOf::Database, _) => None,
+            (_, [Value::Int(_), Value::Text(part), ..]) if part != "main" => {
+                let known = ["fsm", "vm", "init"].contains(&part.as_str());
+                let error = || SqlError::new(code::INVALID_PARAMETER, "invalid fork name");
+                return known.then_some(Value::Int(0)).ok_or_else(error);
+            }
+            (_, [Value::Int(oid), ..]) => {
+                let number = number_of(*oid);
+                let mut tables = catalog.all_tables();
+                match tables.find(|table| Some(table.number) == number) {
+                    Some(table) => {
+                        let indexes = table.indexes.iter().map(|index| index.number);
+                        let own = (of != SizeOf::Indexes).then_some(table.number);
+                        let indexes = indexes.filter(|_| of != SizeOf::Relation);
+                        Some(own.into_iter().chain(indexes).collect())
+                    }
+                    None if of == SizeOf::Indexes => Some(Vec::new()),
+                    None => Some(number.into_iter().collect()),
+                }
+            }
+            _ => Some(Vec::new()),
+        };
+        let shards = self.db.ledger.shard_count().shards();
+        let ask = shards.map(|shard| (shard, Size(numbers.clone())));
+        let sizes = block_in_place(|| self.db.ledger.ask_each(ask)).map_err(read_error)?;
+        Ok(Value::Int(sizes.iter().sum::<u64>() as i64))
+    }
+
+    /// Runs a function such as `nextval`. Only `set_config` and `pg_notify` can have a null as an argument.
     pub fn call(
         &self,
         function: CatalogFunction,
@@ -842,6 +909,22 @@ impl Numbers {
                     LockCall::Take => Value::Text(String::new()),
                     LockCall::Try | LockCall::Release => Value::Bool(has),
                 });
+            }
+            (CatalogFunction::Size(of), args) => return self.size_of(of, catalog, args),
+            (CatalogFunction::Notify, [channel, payload]) => {
+                self.check_channels()?;
+                let text = |value: &Value| match value {
+                    Value::Text(text) => text.clone(),
+                    _ => String::new(),
+                };
+                let notice = Notice::new(&text(channel), &text(payload))?;
+                self.events.add(Event::Notify(notice))?;
+                return Ok(Value::Text(String::new()));
+            }
+            (CatalogFunction::Channels, _) => {
+                let names = self.db.channels.of(self.locks.owner()).into_iter();
+                let names = names.map(|name| Value::Text(name.to_string()));
+                return Ok(Value::Array(names.collect()));
             }
             (CatalogFunction::UnlockAll, _) => {
                 self.locks.release_session();
