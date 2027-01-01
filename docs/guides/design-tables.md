@@ -75,9 +75,10 @@ INSERT INTO notes VALUES ('2026-06-01', 'Closed the books'), ('2026-06-01', 'Clo
 shards, and sort by the time when they were made.
 [Numbered ids](../sql/types.md#numbered-ids) are shorter and work too, but have gaps.
 
-A transaction within one shard needs one disk sync, and one across shards needs one or two, and more CPU time. If two rows are often changed together,
-such as accounts that trade with each other all the time, `uuidv7_beside(id)` makes the id of the second one so that it lands on the
-shard of the first.
+> [!TIP]
+> A transaction within one shard needs one disk sync, and one across shards needs one or two, and more CPU time. If two rows are often changed together,
+> such as accounts that trade with each other all the time, `uuidv7_beside(id)` makes the id of the second one so that it lands on the
+> shard of the first.
 
 ## Choose the shard yourself
 
@@ -126,8 +127,9 @@ UPDATE accounts SET balance = balance - 5, payments = payments + 1 WHERE id = $1
 - A condition can have a second number that the transaction doesn't change, such as `held` in `balance - held >= 0`. Payments
   then don't wait for each other, but take turns with what changes `held`. It must be a whole number or have a fixed scale.
 
-If there may not be enough for all of them, some wait until others are done. All other changes of a row across shards take turns. So
-**leave `updated_at = now()` out of the row of a busy account.** That one column makes it slow.
+> [!WARNING]
+> If there may not be enough for all of them, some wait until others are done. All other changes of a row across shards take turns. So
+> **leave `updated_at = now()` out of the row of a busy account.** That one column makes it slow.
 
 ## Check your design
 

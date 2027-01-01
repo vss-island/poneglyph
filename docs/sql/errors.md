@@ -16,6 +16,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 
 ## Errors in a statement
 
+<div class="filterable" data-label="Filter statement error codes">
+
 | Code | Meaning |
 | --- | --- |
 | `0A000` | The feature doesn't exist here. The hint often names another way. See [What is supported](support.md) |
@@ -32,6 +34,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `42P16`, `42830`, `42P10` | The definition of a table or foreign key is wrong, such as with two primary keys, or `ON CONFLICT` names no constraint |
 | `2BP01` | Something else needs what you want to drop. `CASCADE` helps |
 | `21000` | A subquery that has to be one value has several rows |
+
+</div>
 
 ## Errors in values
 
@@ -58,6 +62,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 
 ## Errors about size or the machine
 
+<div class="filterable" data-label="Filter size and runtime error codes">
+
 | Code | Meaning |
 | --- | --- |
 | `54000` | The transaction or the result is over [a limit](limits.md) |
@@ -68,3 +74,5 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `58030` | A disk has failed, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX001` | A file is damaged, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX000` | A bug in Poneglyph. Please [report it](https://github.com/vss-island/poneglyph/issues) |
+
+</div>

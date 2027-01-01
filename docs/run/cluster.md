@@ -43,6 +43,11 @@ poneglyph --cluster cluster.txt --show-shards
 
 ### Before you rely on it
 
+> [!CAUTION]
+> **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older copies and nodes
+> that were created a second time. Those then stop and cannot be started again. A copy that cannot reach any other node
+> will not find out and will still answer local clients.
+
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.
 - **Use NTP.** The clocks of the machines must not differ by more than ten seconds, or the nodes won't talk to
@@ -55,9 +60,6 @@ poneglyph --cluster cluster.txt --show-shards
 - **Give a user a password,** or each node accepts clients only from its own machine. See [Passwords and encryption](passwords.md). All nodes
   have the same users. While the node with shard 0 is away, the others go by the users that they have heard of.
   So if the first password of all was made just then or shortly before, a node that hasn't heard of it still lets in everybody on its own machine.
-- **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
-  copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
-  other node doesn't find out, and still answers clients on its own machine.
 
 ## When a node is lost
 
@@ -71,6 +73,7 @@ same transaction tells you, and stops a second time too. See [Make requests safe
 While half of the copies of a shard or more can't be reached, that shard doesn't answer at all. So **replace a lost node soon.** With three
 copies, the others stop if a second one is lost before that. This doesn't happen by itself:
 
+::: steps
 1. Add a line such as `node 4 db4:5433` to the cluster file on every machine. The new node needs a number of its own, because the others
    would refuse an empty node with the old one. The line of the lost node has to stay in the file.
 2. Restart the nodes one after another.
@@ -80,6 +83,7 @@ copies, the others stop if a second one is lost before that. This doesn't happen
    ```sh
    poneglyph --cluster cluster.txt --replace-node 1 --with 4
    ```
+:::
 
 The database stays in use meanwhile.
 

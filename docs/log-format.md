@@ -1,5 +1,10 @@
 # Log format, version 2
 
+Each shard's append-only log (`src/log.rs`) is the single source of truth. Everything else — the LSM store, secondary
+indexes, and read caches — can be reconstructed from it.
+
+![Log format v2 showing the 36-byte file header, CRC-chained PGFR frames, pre-allocated tail space, crash recovery rules, JOURNAL bundles, and Raft sidecar files](diagrams/log-format.excalidraw)
+
 A database is a directory:
 
 | File | Contents |
@@ -46,17 +51,17 @@ has returned. The only exception are frames that are in [the journal](#the-journ
 The checksum includes the database id because clients choose the bytes of their rows. Without it,
 they could hide a complete frame in one and make recovery take it for real history.
 
-The epoch goes up by one whenever the shard moves to another node, so it says in which stay of the shard
-the frame was written. Older versions always wrote 1, and refuse a log with any other number.
-
-A payload of more than 1 MiB has one more byte after its record, which is 1. Older versions refuse a log that has such a frame. Without
-that byte they could take one that ends with many zeros for a torn one, and cut it off.
+> [!NOTE]
+> The epoch goes up by one whenever the shard moves to another node, so it records which stay produced the frame
+> (with Raft copies, the epoch is the Raft term). Older versions always wrote `1`. A payload larger than `1 MiB`
+> appends a trailing `LARGE_END = 1` byte so older versions cannot mistake trailing zeros for a torn frame and
+> truncate it.
 
 An intact frame with an epoch of 0 or lower than in the frame before it, a count of 0, or bytes 34 and 35
 set is refused. So is a log with a higher epoch than the one that the node has the shard with.
 
-A record's position is a count that starts at 1 for each shard. It is not a byte offset, so it stays
-the same if a log is trimmed, moved or merged with others.
+A record's position (LSN) is a count that starts at `1` for each shard. It is not a byte offset, so it stays the same
+if a log is trimmed, moved, or merged with others.
 
 ## Records
 
@@ -161,6 +166,7 @@ Version 1 was never released, and it is refused.
 
 Each value is a type (1) and its bytes. The type of the column is not needed to read them.
 
+::: details SQL value and sortable key encodings
 | Type | Value | Bytes |
 | --- | --- | --- |
 | 0 | null | |
@@ -331,6 +337,7 @@ A definition with version 1 is from before there were sorted keys. It ends after
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The
 place is the last two bytes of the key's UUID if the key is a single one, and otherwise the lowest 16 bits of
 the checksum of the whole key.
+:::
 
 ## Recovery
 
@@ -400,9 +407,10 @@ isn't used any more until the database is opened again.
 
 ## Failed writes
 
-After a failed sync, Linux [treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors).
-Reads still find it, and another sync succeeds without writing it. So when a write or sync of a frame
-fails, the shard cuts the frame off and stops. Nobody was told about its records.
+> [!CAUTION]
+> After a failed sync, Linux [treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors).
+> Reads still find it, and another sync succeeds without writing it. So when a write or sync of a frame
+> fails, the shard cuts the frame off and stops. Nobody was told about its records.
 
 A process can be killed after the operating system failed to write a frame, and before it could cut the
 frame off. So if the last frame is intact when a log is opened, it is written again in the same place

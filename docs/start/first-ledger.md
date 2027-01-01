@@ -3,6 +3,9 @@
 This builds a small ledger: accounts, payments between them, and a history that always adds up. It takes about ten
 minutes. You need [a running server](install.md) and `psql`.
 
+> [!TIP]
+> Amounts are stored as whole numbers of cents (`bigint`) so nothing is ever rounded. `numeric(20, 2)` works too.
+
 ## 1. Make the tables
 
 ```sql
@@ -108,9 +111,10 @@ INSERT INTO payments VALUES
 ERROR:  23505: duplicate key value violates the primary key of "payments" (id)=(0194d3c0-0000-7000-8000-0000000000ff)
 ```
 
-The error 23505 says that the payment was made already. Inside `BEGIN`, it comes from the `COMMIT`, and nothing else of the second
-attempt happens either. But the `CHECK` on Alice's balance comes before that. If the first attempt has spent nearly all of her money,
-the second one fails with 23514 instead. So look for the id in `payments` before you say that she has too little.
+> [!IMPORTANT]
+> The error `23505` says that the payment was made already. Inside `BEGIN`, it comes from the `COMMIT`, and nothing else of the second
+> attempt happens either. Because the `CHECK` on Alice's balance runs before that, look for the id in `payments` before concluding
+> she has too little when a second attempt fails with `23514`.
 
 ## 6. Ask questions
 

@@ -9,8 +9,11 @@ cargo run --release -- /tmp/ledger     # serves the database in this folder
 psql -h 127.0.0.1                      # in another terminal
 ```
 
+> [!WARNING]
 > **Status:** it runs on one or several machines, with backups and with copies of the data on other machines. But the
 > format on disk may still change, so don't keep real money in it.
+
+![Poneglyph at a glance: Postgres-protocol clients connect to any node, which routes SQL to actor-based shards backed by LSM stores, append-only logs, Raft copies, and online backups](diagrams/how-it-works.excalidraw)
 
 ## What it guarantees
 
@@ -37,17 +40,17 @@ details, and says what is still missing.
 
 ## Find your way
 
-| You want to | Read |
-| --- | --- |
-| Try it for ten minutes | [Install and start](start/install.md), then [Your first ledger](start/first-ledger.md) |
-| Use it from Python, Node.js, Go, Java or Rust | [Connect your application](start/connect.md) |
-| Know whether your SQL will run | [What is supported](sql/support.md) |
-| Choose primary keys and indexes that stay fast | [Design your tables](guides/design-tables.md) |
-| Handle an error code | [Error codes](sql/errors.md) |
-| Survive the loss of a machine | [Several machines](run/cluster.md) |
-| Undo a mistake from this morning | [Backups](run/backups.md) |
-| Know why you could trust it | [SQLite-inspired testing](testing.md) |
-| Know how fast it is | [Comparison with Postgres](benchmarks.md) |
+::: cards
+- [Install and start](start/install.md) Try it for ten minutes, then build [Your first ledger](start/first-ledger.md).
+- [Connect your application](start/connect.md) Use Poneglyph from Python, Node.js, Go, Java, or Rust.
+- [What is supported](sql/support.md) See whether your SQL runs and which Postgres features differ.
+- [Design your tables](guides/design-tables.md) Choose primary keys, shard placement, and indexes that stay fast.
+- [Transactions and retries](guides/transactions.md) Learn the retry loop, isolation levels, and idempotency pattern.
+- [Error codes](sql/errors.md) Look up SQLSTATE codes and how applications should handle each.
+- [Several machines](run/cluster.md) Survive node loss with Raft copies across 3 or 5 machines.
+- [Backups](run/backups.md) Take live incremental backups and restore to an earlier instant.
+- [How it works](how-it-works.md) Dive into shard actors, the LSM store, WAL format, Raft, and testing.
+:::
 
 ## When to use something else
 

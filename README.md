@@ -15,7 +15,7 @@ never happen in part, sums that every reader sees as of one instant, and an appe
 library. There are backups, copies of the shards on other machines, passwords and TLS. But the on-disk format may still
 change, so don't keep real money in it.
 
-**[Read the documentation](https://vss-island.github.io/poneglyph/)**, or the same pages [in this repository](docs/SUMMARY.md).
+**[Read the documentation](https://vsslog.dev/poneglyph/)**, or the same pages [in this repository](docs/SUMMARY.md).
 
 ## Start it
 
@@ -95,4 +95,4 @@ all of them. Whoever changes what users see also changes the pages in `docs/`. T
 
 [Kozuki](https://github.com/vss-island/kozuki) makes a website of the documentation: `kozuki build` writes it to `target/docs`,
 and `kozuki check` only looks for broken links. Every change on `main` publishes it at
-<https://vss-island.github.io/poneglyph/>.
+<https://vsslog.dev/poneglyph/>.

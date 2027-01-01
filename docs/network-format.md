@@ -1,6 +1,8 @@
 # How the nodes of a cluster talk, version 64
 
-This is between the nodes only. Clients use the protocol of Postgres.
+This protocol is used between nodes only. Clients always speak the Postgres wire protocol.
+
+![Cluster wire protocol v64 showing mutual TLS 1.3 links, NODE v3 identity checks, handshake limits, chunked postcard multiplexing, and Raft replication](diagrams/cluster-protocol.excalidraw)
 
 ## The cluster file
 
@@ -18,22 +20,22 @@ node <number> <host>:<port> [<first shard>-<last shard>]
 ...
 ```
 
-The line `copies` says how many nodes have each shard when the database is new. Without it, that is one.
+- `copies` sets how many nodes hold each shard when the database is created (default: `1`).
+- `restored` is present only when the database begins from a backup. It records the source database UUID and the
+  cutoff time in nanoseconds since the Unix epoch so every node restores to the same instant.
+- The shard range specifies initial ownership; every shard must appear in exactly one range. With multiple copies,
+  that node gets the first copy and the next nodes with ranges (wrapping around) hold the others.
+- Only the `<host>:<port>` address may differ between nodes (for split-horizon networking). Everything else must match.
 
-The line `restored` is only there if the database begins with what is in a backup. It has the database that
-the backup was made of, and the last time that counts, in nanoseconds since the Unix epoch. All nodes must
-use the same time. So a node with shards can't be created without the backup then.
-
-The range says which shards a node is created with, and each shard must be in exactly one. If there are several copies, that node has the first one, and the others are on the next
-nodes with a range, in the order of their numbers. After the last one comes the first one again.
-
-The address
-may differ between the copies if the nodes don't all reach a node in the same way. Everything else has
-to be the same.
+> [!CAUTION]
+> Keep the cluster file secret. It contains the shared TLS private key used by every node; there are no per-node keys,
+> so anyone holding it can impersonate any node and read or modify all data.
 
 ## The file `NODE`
 
-It is in the directory of a node, next to the logs of its shards. Integers are little-endian.
+`NODE` (`src/cluster/node_file.rs`) lives inside a node's directory next to its shard logs. Integers are
+little-endian. A directory without this file is a single-machine database; `MANIFEST` is identical for both and is
+written last. Files of shards not listed in `NODE` are ignored (they may remain from an interrupted move).
 
 | Bytes | Content |
 | --- | --- |
@@ -50,9 +52,11 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 | 42 for each of them | number of the node (2) and its last known start (40) |
 | 4 | CRC-32 (IEEE) of all that |
 
-A start is a random number made when the node was created (16 bytes), how often it has been started (8),
-and a random number made for this start (16).
+A `Start` token is 40 bytes: a random `id` generated when the node was created (16 bytes), a monotonic start `count`
+(8 bytes), and a random `run` nonce for this boot (16 bytes). Together they detect both recreated nodes and cloned
+old disks.
 
+::: details Per-shard entries inside NODE
 | Bytes | Content for each shard |
 | --- | --- |
 | 2 | the shard |
@@ -63,79 +67,73 @@ and a random number made for this start (16).
 | 2 | number of nodes that had a copy when this one got its own, or 0 if only this one can have the shard |
 | 2 for each of them | its number |
 
-With copies, the epoch here doesn't count. The epochs of the frames are the terms of Raft then, and the node
-has a [vote file](log-format.md#the-vote-file) for the shard, which also says where the copies are now. Version 2 of the file, from before there were
-copies, ends each shard after the epoch, and doesn't say whether the node was refused. It can still be read.
+With copies, the epoch here doesn't count. The epochs of the frames are the terms of Raft then, and the node has a
+[vote file](log-format.md#the-vote-file) for the shard, which also says where the copies are now. Version 2 of the
+file, from before there were copies, ends each shard after the epoch, and doesn't say whether the node was refused. It
+can still be read.
 
-A node takes a shard only if the epoch is higher than all that it has had. So a node that was cut off for
-a while can't bring back what it once gave away.
-
-A directory without this file has a database on one machine. The `MANIFEST` next to it is the same for
-both, and it is made last. Files of a shard that is not in `NODE` don't count. They can be left over
-from a move that was interrupted.
+A node takes a shard only if the epoch is higher than all that it has had, so a node that was cut off cannot bring back
+a shard it once gave away.
+:::
 
 ## Connections
 
-There is one TCP connection between each two nodes, and the node with the lower number opens it. It uses
-TLS 1.3. Both sides show the certificate from the cluster file and accept no other one, so whoever has
-no private key gets no answer at all. There are no separate keys for each node: any node can say that it
-is any other one, and also read and change everything.
+There is one TCP connection between each pair of nodes, opened by the node with the lower node number. It uses mutual
+TLS 1.3: both sides present the cluster file's certificate and reject any other certificate.
 
-Both sides first send `PONENODE`, the version of this format (4 bytes), and a message with the database,
-the number of shards, the node's number, its start, its shards, what it knows about where the copies of all
-shards are, and its clock. Then both say whether they accept the other one, or why not. They refuse
+### Handshake and refusals
 
-- another cluster, or a node that isn't in their cluster file,
-- a clock that differs from theirs by more than ten seconds,
-- a node with a shard that they have themselves or that they know on a third node, with the same epoch,
-- a node that names other nodes with the copies of a shard than they do, as of the same frame of its log, or
-  that has a copy that counts and doesn't know it. It was created with another cluster file, and two leaders
-  could each count a majority. If one of them only has older news, that is fine,
-- a node that was created again, or a copy that isn't the newest start of the node that they know. They
-  write down each new start before they accept it. The one that is refused stops its shards, and writes
-  down that it can't be started again. Otherwise its count would become higher than the one they know.
+Both sides send `PONENODE`, the wire format version (`64`, 4 bytes), and a `Hello` message containing the database id,
+shard count, node number, `Start`, local shards/epochs, known copy placements, and wall clock. Both respond with a
+`Verdict` (`Ok(())` or `Refusal`).
 
-At most 64 connections at a time may be at this stage. More of them wait. So a stranger can keep nodes from
-connecting again, but can't use up the memory or files of a node. Let only the nodes reach the port.
+> [!WARNING]
+> At most `MAX_STRANGERS = 64` connections may sit in the handshake stage simultaneously (`src/cluster/link.rs`). Extra
+> connections wait, so restrict the node port to cluster peers with a firewall.
 
-From then on, each message is a length (4 bytes) and that many bytes in the format of
-[postcard](https://postcard.jamesmunns.com/wire-format). `src/cluster/wire.rs` has the messages. Every
-change to them, or to anything in them, needs a new version, and all nodes must run the same one. That
-goes for new records in the log too, because a node that takes a shard gets its log. And it goes for what the copies of a shard
-promise each other: since version 60, one that has just started elects nobody for about a second.
+::: details Conditions that refuse a peer during handshake
+Peers are rejected if they have:
+- another cluster's database id, or a node number missing from the cluster file,
+- a wall clock differing by more than `MAX_CLOCK_DIFFERENCE = 10 s`,
+- a shard that this node already owns or knows to be on a third node at the same epoch,
+- conflicting copy membership at the same log frame (or a voting copy that doesn't know itself) — preventing split-brain
+  majorities from mismatched cluster files; older membership views are allowed,
+- a recreated node (`Start.id` mismatch) or a stale copy (`Start.count <= known.count`). Peers persist each new
+  `Start` before accepting it. A refused node stops its shards and sets `is_refused = 1` in `NODE` so it cannot
+  restart and climb past the known count.
+:::
 
-A message with more than 256 KiB is sent in parts, so that others don't have to wait for all of it. Each part has its own length in
-front, with the highest bit set, and the last part has the second highest one set too. Pings and short messages between the copies of
-a shard can come between the parts, but never parts of another message.
+### Chunked postcard framing
 
-- **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
-  sender's node, with their epochs. If two nodes have the same shard, the higher epoch is right, and the
-  other node stops its shard. Another message says that a shard has stopped.
-- **Between the copies of a shard:** messages of Raft, in the format of the library
-  [raft](https://github.com/tikv/raft-rs), which is Protocol Buffers. The numbers of the copies are those of
-  their nodes. An entry has one frame of the log. The messages get lost when the connection breaks, and Raft
-  sends again what is still needed. Votes and answers to new entries can overtake messages with entries. So can signs of life of a leader
-  with the context `early`, which it sends besides the usual ones, and the answers to them. They only say that
-  the other copy is there. While a leader is busy with something that takes long, its node repeats them for up to 2 seconds. A rejection with the context `lost` says that a copy
-  [has lost frames](log-format.md#repairing-a-copy). The leader of a shard is the one who says that the shard runs on its node,
-  and the epoch is its term.
-- **Where the copies are:** each node says what it knows about that after a new connection, with the number of
-  the frame that says so, and again when it changes for a copy that leads, or when a copy begins to lead. A node with a copy that isn't
-  needed any more deletes it then.
-- **Changing where the copies are:** a node asks the leader to let it join, and later to count its copy.
-  The leader answers how far that is, and whoever asked asks again until it is done. A node whose copy has lost its vote
-  asks the leader to [let it join again](log-format.md#repairing-a-copy).
-- **Moving a shard** that only one node can have: the new node asks for parts of the log, and then for the shard itself. If a node
-  has given a shard away and the other one may not have it yet, it says so after each new connection.
-  `src/cluster/moving.rs` describes the steps.
-- **Between shards:** the messages that `src/shard.rs` describes. They get lost when the connection
-  breaks, and the shards send them again.
-- **Requests** of clients who are connected to another node than the one with the shard. Each has a
-  number, and its response has the same one. If the connection breaks first, the client hears that the
-  outcome is unknown.
-- **Pings** with the time of the sender's clock, once per second. A node that sends nothing for five
-  seconds counts as gone. If the clocks of two nodes differ by more than ten seconds, they don't talk.
+After the handshake, each frame is a 4-byte length prefix followed by [postcard](https://postcard.jamesmunns.com/wire-format)
+bytes (`src/cluster/wire.rs`, max `256 MiB`). Any change to message types, log records, or replica promises requires
+bumping `VERSION` (since version 60, a newly started copy refuses to elect anyone for about a second).
 
-An operator's program connects in the same way, but says that it is node 0. It can ask where the shards
-are, ask a node to take a shard or a copy, ask the node of a shard to let others have copies, and ask a leader
-to hand over or to let a copy go.
+Messages larger than `PART = 256 KiB` are split into chunks so pings and urgent Raft messages never stall behind large
+query results or log transfers:
+
+- Each chunk carries its own 4-byte length with the highest bit (`IS_PART`, `1 << 31`) set.
+- The final chunk also sets the second highest bit (`IS_LAST`, `1 << 30`).
+- `Ping` and urgent Raft messages may interleave between chunks, but chunks of two large messages never interleave.
+
+::: details Message families on the wire
+- **What runs where (`Running`, `Stopped`, `Given`):** after reconnecting, the first non-ping message lists active
+  shards and epochs. If two nodes claim the same shard, the higher epoch wins and the other stops.
+- **Between copies of a shard (`Copy`):** Raft messages encoded by [raft](https://github.com/tikv/raft-rs) (Protocol
+  Buffers). Copy IDs equal node IDs; each Raft entry is one log frame. Votes, append responses, and `early` leader
+  heartbeats (repeated up to 2 s while a leader is busy) can overtake chunked frames. A rejection with context `lost`
+  signals [missing frames](log-format.md#repairing-a-copy).
+- **Where copies are (`Members`):** exchanged on reconnect and whenever membership changes for a leader or a new leader
+  takes over. Nodes drop unneeded copies upon learning they were removed.
+- **Changing membership:** nodes ask the leader to join as a learner and later promote to voter, polling until done.
+  A copy that lost its vote file asks to [join again](log-format.md#repairing-a-copy).
+- **Moving a single-copy shard:** the destination pulls log chunks and then live state (`src/cluster/moving.rs`).
+- **Between shards (`Peer`):** cross-shard protocol messages from `src/shard.rs`, retried automatically on drop.
+- **Client forwarding (`Request` / `Response`):** numbered requests forwarded to the shard's node; a broken link reports
+  outcome unknown (`08007`).
+- **Liveness (`Ping`):** sent every `1 s` with the sender's clock. `5 s` of silence marks the peer gone; skew over
+  `10 s` drops the connection.
+:::
+
+An operator CLI connects over the same protocol identifying itself as node `0` (`OPERATOR`). It can inspect shard
+placement, move shards or copies, promote replication factor, hand off leadership, or remove a copy.
