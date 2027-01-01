@@ -3,8 +3,11 @@
 A transaction never holds a lock while your application thinks. It keeps its writes until `COMMIT`, and sends them all at once. If somebody
 else got in its way, the `COMMIT` says so, and you send the transaction again. This page is about doing that right.
 
+![Transaction lifecycle showing buffered writes, single-shard, same-node journal, and cross-node commit paths, conflict detection, retry loop on 40001, and idempotent recovery on 08007](../diagrams/transaction-flow.excalidraw)
+
 ## The rule
 
+> [!IMPORTANT]
 > Run each transaction in a loop. If any statement, including `COMMIT`, fails with **40001**, send `ROLLBACK` and run the whole
 > transaction again, with new reads.
 
@@ -175,6 +178,10 @@ ERROR:  40001: could not serialize access due to read/write dependencies among t
   the transactions in which they fit.
 - While a `COMMIT` across several shards checks what the transaction has read, others that want to change that wait for it. This only
   takes as long as the `COMMIT`.
+
+> [!TIP]
+> With `SERIALIZABLE`, read-only transactions still need no conflict check, never fail with `40001` for read/write
+> dependencies, and never block writers.
 
 `SET default_transaction_isolation = 'serializable'` does this for all later transactions of a connection.
 

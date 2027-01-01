@@ -2,6 +2,8 @@
 
 ## Sizes
 
+<div class="filterable" data-label="Filter limits">
+
 | What | At most |
 | --- | --- |
 | What a transaction writes | 24 MiB, which is a few hundred thousand short rows. [`COPY` can commit in parts](../guides/load-data.md#more-than-one-transaction) |
@@ -19,6 +21,8 @@
 | Time for a subquery that runs again and again | 5 minutes |
 | Copies of a shard | 5 |
 | Difference between the clocks of the machines | 10 seconds |
+
+</div>
 
 The number of shards is fixed when a database is created.
 
